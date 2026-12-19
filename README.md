@@ -5,15 +5,14 @@
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)
 
-**cortex** 是一个**开源、自托管**的亚马逊运营命令行智能体：把搜索词 / 广告数据变成**可执行、可审计**的优化动作——**确定性规则引擎打底、LLM 只做复核**，所有写操作走**审核制 + 护栏**，数据与密钥全部留在你自己的机器。
+**cortex** 是一个**开源、自托管**的亚马逊运营命令行智能体：把搜索词和广告数据变成**可执行、可审计**的优化动作。确定性规则引擎打底，LLM 只做复核；所有写操作都走**审核制 + 护栏**；数据和密钥始终留在你自己的机器上。
 
-它同时内置对话式交互、通用代码工程、长期记忆、Skill / 知识库与多模型接入，既能当亚马逊运营助手，也能当你的本地终端 Agent。纯 Python（≥3.9），无需 Node / 数据库，装完任意目录敲 `cortex` 即用。
+它同时内置对话式交互、通用代码工程、长期记忆、Skill 与知识库、多模型接入，既能当亚马逊运营助手，也能当你的本地终端 Agent。纯 Python（≥3.9），不依赖 Node 或数据库，装好后在任意目录敲 `cortex` 即可使用。
 
 > 设计哲学：**证据驱动 + 标签化结论、确定性护栏不交给模型判断、写操作永远经人工审批、数据私有**。
 
-- **门户网站**：<https://agent.ivyea.com>
 - **仓库**：<https://github.com/agertonganjacc698-ctrl/cortex-agent>
-- **最新 Release**：`v1.4.1`（`main` 分支可能包含尚未打包的新改动）
+- **发布版本**：见 [Releases](https://github.com/agertonganjacc698-ctrl/cortex-agent/releases)
 
 ---
 
@@ -39,7 +38,7 @@
 - [安全与护栏](#安全与护栏)
 - [配置与数据目录](#配置与数据目录)
 - [文档](#文档)
-- [请作者喝杯咖啡](#-请作者喝杯咖啡)
+- [支持](#-支持)
 
 ---
 
