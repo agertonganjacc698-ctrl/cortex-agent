@@ -1,46 +1,28 @@
-# cortex · 自托管亚马逊运营 CLI Agent
+<div align="center">
+
+# cortex
+
+**KLIEOP 内置的亚马逊运营智能体 · 开源 · 自托管 · 纯 Python**
 
 [![Release](https://img.shields.io/github/v/release/agertonganjacc698-ctrl/cortex-agent?label=release)](https://github.com/agertonganjacc698-ctrl/cortex-agent/releases/latest)
 [![Stars](https://img.shields.io/github/stars/agertonganjacc698-ctrl/cortex-agent?style=flat&logo=github)](https://github.com/agertonganjacc698-ctrl/cortex-agent/stargazers)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
 ![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)
 
-**cortex** 是一个**开源、自托管**的亚马逊运营命令行智能体：把搜索词和广告数据变成**可执行、可审计**的优化动作。确定性规则引擎打底，LLM 只做复核；所有写操作都走**审核制 + 护栏**；数据和密钥始终留在你自己的机器上。
+[核心特性](#核心特性) · [安装](#三分钟安装) · [广告闭环](#广告优化闭环) · [对话模式](#对话模式) · [模型配置](#配置模型与登录) · [代码工程](#代码工程能力) · [记忆](#记忆与检索) · [Skill 与知识库](#skill-与知识库) · [MCP](#mcp-互操作) · [程序化运行](#程序化--无人值守运行) · [嵌入 KLIEOP](#嵌入-klieop) · [安全](#安全与护栏) · [数据目录](#配置与数据目录) · [文档](#文档) · [许可证](#许可证)
+
+</div>
+
+## 概述
+
+cortex 是 KLIEOP 工作台内置的亚马逊运营智能体，也可以单独当命令行工具用。它把搜索词和广告数据变成**可执行、可审计**的优化动作：确定性规则引擎打底，LLM 只做复核；所有写操作走**审核制 + 护栏**；数据和密钥始终留在你自己的机器上。
 
 它同时内置对话式交互、通用代码工程、长期记忆、Skill 与知识库、多模型接入，既能当亚马逊运营助手，也能当你的本地终端 Agent。纯 Python（≥3.9），不依赖 Node 或数据库，装好后在任意目录敲 `cortex` 即可使用。
-
-> 设计哲学：**证据驱动 + 标签化结论、确定性护栏不交给模型判断、写操作永远经人工审批、数据私有**。
 
 - **仓库**：<https://github.com/agertonganjacc698-ctrl/cortex-agent>
 - **发布版本**：见 [Releases](https://github.com/agertonganjacc698-ctrl/cortex-agent/releases)
 
----
-
-## 交流与反馈
-
-反馈 Bug、交流使用经验或提改进建议（功能需求、交互优化、文档纠错都行），请到 GitHub 提 [Issue](https://github.com/agertonganjacc698-ctrl/cortex-agent/issues) / PR。
-
----
-
-## 目录
-
-- [核心特性](#核心特性)
-- [三分钟安装](#三分钟安装)
-- [广告优化闭环](#广告优化闭环核心)
-- [对话模式](#对话模式)
-- [配置模型与登录](#配置模型与登录)
-- [代码工程能力](#代码工程能力)
-- [记忆与检索](#记忆与检索)
-- [Skill 与知识库](#skill-与知识库)
-- [MCP 互操作](#mcp-互操作)
-- [程序化 / 无人值守运行](#程序化--无人值守运行)
-- [嵌入 KLIEOP](#嵌入-klieop)
-- [安全与护栏](#安全与护栏)
-- [配置与数据目录](#配置与数据目录)
-- [文档](#文档)
-- [支持](#-支持)
-
----
+> 设计哲学：**证据驱动 + 标签化结论、确定性护栏不交给模型判断、写操作永远经人工审批、数据私有**。
 
 ## 核心特性
 
@@ -52,8 +34,6 @@
 - **多模型可选**：OpenAI 兼容（DeepSeek 等）、Claude、Gemini、国产模型、订阅 OAuth 登录随意切，带自动重试 + 降级链。
 - **可深度思考、会自我校验**：可调思考深度、完成前自动跑校验门禁、支持自我批判复核。
 - **跨平台**：Linux / macOS / Windows 全支持，纯 Python，无需 Node / 数据库。
-
----
 
 ## 三分钟安装
 
@@ -79,7 +59,7 @@ cortex chat
 
 ```bash
 # 固定某个 Release
-curl -fsSL https://raw.githubusercontent.com/agertonganjacc698-ctrl/cortex-agent/main/scripts/install.sh | CORTEX_VERSION=v1.4.1 bash
+curl -fsSL https://raw.githubusercontent.com/agertonganjacc698-ctrl/cortex-agent/main/scripts/install.sh | CORTEX_VERSION=v1.16.13 bash
 # 国内镜像加速
 curl -fsSL .../install.sh | PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple bash
 # 手动（pipx）
@@ -90,11 +70,10 @@ pipx install ./cortex-agent && cortex config
 常用环境变量：`CORTEX_VERSION`（固定 Release）、`CORTEX_REF`（从分支/tag 装）、`CORTEX_LOCAL`（本地源码）、`GITHUB_TOKEN`（私有仓库）、`CORTEX_AUTO_INSTALL=0`（只检查不自动装环境）、`CORTEX_WHEELHOUSE`（离线依赖目录）。
 
 团队 / 离线环境可在发版机 `python scripts/build_offline_bundle.py` 生成含 `wheelhouse/` 的离线包，用户解压后 `bash install.sh` 即装，不再下载依赖。完整安装、升级、离线与内网部署见 [docs/部署指南.md](docs/部署指南.md)。
+
 </details>
 
----
-
-## 广告优化闭环（核心）
+## 广告优化闭环
 
 一条数据 → 一份可执行、可审计的优化方案。数据源三选一：
 
@@ -119,7 +98,7 @@ cortex audit rollback <审计ID>      # 一键回滚（否词→归档；调 bid
 
 **硬护栏（违反即阻断，不交给模型判断）**：不否品牌词 / 竞品词 / 核心品类词 / 保护词；置信度低不自动执行；单次调 bid ≤20%；小类目核心词不降 bid。
 
-### 影子模式（先攒收益，看准了再动手）
+### 影子模式
 
 ```bash
 cortex shadow on                       # 只记建议、不写广告
@@ -139,8 +118,6 @@ cortex offer audit   --price 39.99 --margin-rate 0.30 --inventory-days 9 --spend
 cortex competitor audit --own-terms "..." --search-terms "..." --category-terms "..."
 cortex weekly review   # 周度账户复盘：聚合动作队列 / 记忆 / Scorecard / trace / 影子台账
 ```
-
----
 
 ## 对话模式
 
@@ -173,8 +150,6 @@ cortex chat --task-id <task-id>
 cortex task resume <task-id>
 ```
 
----
-
 ## 配置模型与登录
 
 先看 provider，再看模型、认证与可用性；密钥存 `~/.cortex/.env`（权限 600）。
@@ -202,8 +177,6 @@ cortex model auth google-gemini-cli --login
 
 `--login` / `--device-code` / `--token` 只在本机保存凭证；`--probe` 才发起真实请求验证模型 / 权限 / 配额，且不会打印 token。**健壮性**：provider 对 429/5xx/网络错误自动重试 + 指数退避；主脑挂了自动切到 `config set fallback_models <id,…>` 的备用模型继续。
 
----
-
 ## 代码工程能力
 
 cortex 内置一套完整的本地代码工作流：先理解项目，再规划修改，再用结构化 patch + 测试 + 审查门禁收口。CLI 与对话里都能用，写操作默认 dry-run 且经人工审批。
@@ -218,8 +191,6 @@ cortex 内置一套完整的本地代码工作流：先理解项目，再规划�
 | **确定性审查** | `cortex code review` / `codereview` | 扫 diff：疑似密钥、危险 shell、宽异常、无测试改动 |
 
 对话里同样可用代码导航（`grep` / `code_search` / `code_symbols` / `code_impact`）、结构化改代码闭环（`code_apply_patch` → `run_tests` → `code_repair`）、只读并行**子 agent**（`dispatch_subagent` 铺开多角度调研、不污染主线）、以及**完成前自验证门禁**。写文件需要 `--execute`，提交 / 推送 / 发版永远不会被自动触发。
-
----
 
 ## 记忆与检索
 
@@ -264,18 +235,14 @@ cortex memory reindex          # 重建中文分词索引（升级后或提示�
 
 对话里直接说「记住…」「回忆…」「更新一下某某记忆」也都可以。
 
-**语义检索**：装完就有，不用配任何东西。
-
-包里带了一个 24MB 的 bge-small-zh（ONNX int8），装 cortex-agent 时一并装好，
-**不需要 API key、不需要联网、不需要 torch**。换个说法提问也能召回：
+**语义检索**：装完就有，不用配任何东西。包里带了一个 24MB 的 bge-small-zh（ONNX int8），装 cortex-agent 时一并装好，**不需要 API key、不需要联网、不需要 torch**。换个说法提问也能召回：
 
 ```bash
 cortex retrieval embeddings          # 看它是否真的生效
 cortex memory embed                  # 预热：把现有记忆一次性向量化（首次建议跑一下）
 ```
 
-实测（153 条口语化提问 / 52 篇中文记忆，问题措辞由模型改写、不含原文词）：
-MRR 0.381 → 0.483（+27%），关键词检索召不回的 64 条里净多召回 9 条。
+实测（153 条口语化提问 / 52 篇中文记忆，问题措辞由模型改写、不含原文词）：MRR 0.381 → 0.483（+27%），关键词检索召不回的 64 条里净多召回 9 条。
 
 <details><summary>想要更强 / 想关掉</summary>
 
@@ -293,6 +260,7 @@ cortex retrieval embeddings --backend sentence-transformers --model-path <模型
 # 只要关键词检索
 cortex retrieval embeddings --backend sparse
 ```
+
 </details>
 
 ```bash
@@ -301,8 +269,6 @@ cortex retrieval search "高点击 零单 是否否词"
 ```
 
 持久索引这一层用的是零成本的词频稀疏向量（上千个分块，用真模型编码一遍要几分钟，不适合在搜索里同步做）；语义发生在记忆检索那条路径上，见上文。
-
----
 
 ## Skill 与知识库
 
@@ -343,8 +309,6 @@ cortex schedule set knowledge-quality knowledge_quality --every-hours 24
 
 广告分析只计算有明确定义的 CTR/CPC/CVR/ACoS/ROAS；零分母返回空值。报表必须保留产品、类型、窗口、时区、币种、归因和销售范围，流量实验会检查变更隔离、窗口可比性和混杂因素，并始终阻断“账户现象＝官方算法”。完整路线见 [Amazon 专业知识库推进方案](docs/Amazon专业知识库推进方案.md)。
 
----
-
 ## MCP 互操作
 
 **作为客户端**接入任意 MCP 数据源（协议覆盖 tools + resources + prompts，http / sse / stdio）：
@@ -356,25 +320,20 @@ cortex mcp doctor            # 检查 transport / dataSource / writeActions / �
 
 配置写 `~/.cortex/mcp.json`（权限 600），由你配的 `dataSource` 映射驱动、不绑死厂商工具名。
 
-> **stdio server 的环境变量**：子进程默认能读到本机全部环境变量（含各家 API key）。
-> 想收紧不用改配置文件，用命令：
+> **stdio server 的环境变量**：子进程默认能读到本机全部环境变量（含各家 API key）。想收紧不用改配置文件，用命令：
+>
 > ```bash
 > cortex mcp doctor                          # 看谁还能读到全部
 > cortex mcp env 某服务器 --secure            # 收紧到白名单（PATH/HOME/LANG/TZ/TEMP…）
 > cortex mcp env 某服务器 --pass GITHUB_TOKEN  # 再放行它确实需要的
 > cortex mcp env 某服务器 --set KEY=值         # 或者直接给值
 > ```
-> `cortex mcp add` 新加的服务器会问一句需要哪些变量，**默认就是收紧的**。
-> **升级上来的老服务器一律保持原样**（只有写了 `"inherit_env": false` 才收紧），
-> 不需要任何设置，不会因为升级突然不工作。
 >
-> hook 同理，`~/.cortex/hooks.json` 的条目支持同样三个字段。
+> `cortex mcp add` 新加的服务器会问一句需要哪些变量，**默认就是收紧的**。**升级上来的老服务器一律保持原样**（只有写了 `"inherit_env": false` 才收紧），不需要任何设置，不会因为升级突然不工作。hook 同理，`~/.cortex/hooks.json` 的条目支持同样三个字段。
 
 对话里 agent 能自主 `mcp_list_tools` / `mcp_call_tool` 等：计划模式拒绝写、标 `"trusted": true` 免审、否则逐次审批。
 
 **反过来 cortex 也能作为只读 MCP server**（`cortex mcp serve`），把知识卡暴露为 resources、Skill 暴露为 prompts、只读能力暴露为 tools，供其它 MCP 客户端接入；不暴露任何写 / 执行能力。
-
----
 
 ## 程序化 / 无人值守运行
 
@@ -394,8 +353,6 @@ cortex schedule set weekly-review weekly --every-hours 168
 cortex schedule set amazon-updates knowledge_sync --every-hours 6
 ```
 
----
-
 ## 嵌入 KLIEOP
 
 cortex 既能独立当 CLI，也能作为 [KLIEOP](https://github.com/agertonganjacc698-ctrl/klieop) 工作台的本地智能底座启动：
@@ -406,16 +363,12 @@ cortex serve --host 127.0.0.1 --port 8765     # 默认仅监听 localhost
 
 本地 API 提供健康检查、能力矩阵、只读对话（含 SSE 流式）、持久会话、知识 / Skill / 检索、长任务 resume、运行时间线、workspace 与代码 Agent 只读能力，以及自发现契约（manifest / OpenAPI / stdio MCP 配置）。绑定 `0.0.0.0` 必须显式 `--allow-remote` 且提供 `--api-token`，避免误暴露。完整端点见 [docs/使用与操作文档.md](docs/使用与操作文档.md)。
 
----
-
 ## 安全与护栏
 
 - **数据私有**：密钥、记忆、配置全在 `~/.cortex/`（`.env` / `mcp.json` / `auth.json` 权限 600），不出本机、工具展示与 trace 自动脱敏 API key / token / secret。
 - **写操作审核制**：广告写入、文件写、命令执行默认 dry-run，逐条人工审批；确定性硬护栏不交给模型。
 - **本地安全策略**：`~/.cortex/policy.json` 可配文件读写目录白名单、命令 allow/deny；内置拒绝明显高风险命令（`rm -rf /`、`git reset --hard` 等），`cortex policy explain-command` 给风险分级。
 - **沙箱**：`run_command` / `run_python` 在 *nix 上加资源限额（内存 / CPU / 文件 / 禁 core）+ cwd 限制 + 超时 + 输出截断。
-
----
 
 ## 配置与数据目录
 
@@ -439,7 +392,14 @@ cortex serve --host 127.0.0.1 --port 8765     # 默认仅监听 localhost
 cortex self status / backup / upgrade / uninstall   # 安装识别 / 备份 / 升级 / 卸载（默认 dry-run）
 ```
 
----
+## 架构
+
+| 部分 | 说明 |
+| --- | --- |
+| 命令行入口 | `cortex`（对话、巡检、配置、代码工程、记忆、知识库、MCP） |
+| 本地服务 | `cortex serve`，默认 `127.0.0.1:8765`，供 KLIEOP 或其它程序调用 |
+| 数据与配置 | `~/.cortex/`，与代码分离 |
+| 与 KLIEOP 的关系 | 作为独立运行时依赖随 KLIEOP 分发；KLIEOP 通过本地 API 和工具桥驱动它 |
 
 ## 文档
 
@@ -447,9 +407,15 @@ cortex self status / backup / upgrade / uninstall   # 安装识别 / 备份 / �
 - [docs/使用与操作文档.md](docs/使用与操作文档.md) —— 各命令与本地 API 详解
 - [docs/cortex产品化路线图.md](docs/cortex产品化路线图.md) —— 产品规划
 
-如有问题，欢迎到 [Issues](https://github.com/agertonganjacc698-ctrl/cortex-agent/issues) 反馈，或扫码进群交流。
+有问题请到 [Issues](https://github.com/agertonganjacc698-ctrl/cortex-agent/issues) 反馈。
 
----
+## 贡献
+
+欢迎提 Issue 和 Pull Request。开发前先读仓库里的协作规约 `AGENTS.md`。
+
+## 安全
+
+安全问题请私下报告，不要在公开 Issue 里贴密钥或业务数据。
 
 ## 许可证
 
@@ -459,6 +425,6 @@ cortex self status / backup / upgrade / uninstall   # 安装识别 / 备份 / �
 
 ---
 
-## ☕ 支持
+## 支持
 
 cortex 一直是免费开源的。如果感觉对你起到了帮助，点个 Star 就是很大的支持。
