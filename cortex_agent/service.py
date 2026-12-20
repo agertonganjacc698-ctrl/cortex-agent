@@ -1101,27 +1101,60 @@ def system_bootstrap() -> dict[str, Any]:
     return data
 
 
-def system_service_status(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def _management_port(body: dict[str, Any], default: int = DEFAULT_PORT) -> int | None:
+    # Invalid service-control requests must never silently target the default process.
+    raw = body.get("port", default)
+    if isinstance(raw, str) and raw.isascii() and raw.isdecimal() and len(raw) <= 5:
+        raw = int(raw)
+    return raw if type(raw) is int and 1 <= raw <= 65535 else None
+
+
+def system_service_status(payload: dict[str, Any] | None = None, *,
+                          listener: tuple[str, int] | None = None) -> dict[str, Any]:
     body = payload or {}
-    return {
-        "ok": True,
-        "service": self_manage.service_status(
-            host=str(body.get("host") or DEFAULT_HOST),
-            port=_int(body.get("port"), DEFAULT_PORT),
-            probe=body.get("probe") if isinstance(body.get("probe"), bool) else True,
-        ),
-    }
+    host = str(body.get("host") or (listener[0] if listener else DEFAULT_HOST))
+    port = _management_port(body, listener[1] if listener else DEFAULT_PORT)
+    if port is None:
+        return {"ok": False, "error": "invalid_port"}
+    probe = body.get("probe") if isinstance(body.get("probe"), bool) else True
+    # The authenticated handler can report its own health directly. Never send
+    # the parent bearer token to a host or port supplied by the HTTP caller.
+    own = listener is not None and _matches_listener(body, listener)
+    state = self_manage.service_status(host, port, probe=probe and not own)
+    if own and probe:
+        snapshot = health()
+        ready = snapshot.get("ok") is True
+        state.update(health=snapshot, health_running=ready, running=ready or state["pid_running"])
+    return {"ok": True, "service": state}
 
 
 def system_service_logs(lines: int = 80) -> dict[str, Any]:
     return {"ok": True, "logs": self_manage.service_log_tail(lines=lines)}
 
 
-def system_service_start(payload: dict[str, Any]) -> dict[str, Any]:
+def _matches_listener(payload: dict[str, Any], listener: tuple[str, int]) -> bool:
+    host, port = listener
+    requested = payload.get("host", host)
+    return (_management_port(payload, port) == port and
+            (requested == host or (requested == "localhost" and host == "127.0.0.1")))
+
+
+def system_service_start(payload: dict[str, Any], *,
+                         listener: tuple[str, int] | None = None) -> dict[str, Any]:
+    port = _management_port(payload, listener[1] if listener else DEFAULT_PORT)
+    if port is None:
+        return {"ok": False, "error": "invalid_port"}
+    if listener and port == listener[1]:
+        if not _matches_listener(payload, listener):
+            return {"ok": False, "error": "listener_mismatch"}
+        state = system_service_status(listener=listener)["service"]
+        ready = state["health_running"]
+        return {"ok": ready, "result": {"ok": ready, "already_running": True, "service": state}}
     result = self_manage.service_start(
         host=str(payload.get("host") or DEFAULT_HOST),
-        port=_int(payload.get("port"), DEFAULT_PORT),
-        allow_remote=bool(payload.get("allow_remote")),
+        port=port,
+        from_http=True,
+        allow_remote=payload.get("allow_remote") is True,
         api_token=str(payload.get("api_token") or ""),
         wait=payload.get("wait") if isinstance(payload.get("wait"), bool) else True,
         timeout=float(payload.get("timeout") or 10),
@@ -1130,10 +1163,13 @@ def system_service_start(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def system_service_stop(payload: dict[str, Any]) -> dict[str, Any]:
+    port = _management_port(payload)
+    if port is None:
+        return {"ok": False, "error": "invalid_port"}
     result = self_manage.service_stop(
         timeout=float(payload.get("timeout") or 10),
-        force=bool(payload.get("force")),
-        port=int(payload.get("port") or DEFAULT_PORT),
+        force=payload.get("force") is True,
+        port=port,
     )
     return {"ok": bool(result.get("ok")), "result": result}
 
@@ -2803,18 +2839,21 @@ def make_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, api_token: s
     return server
 
 
-def run(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, api_token: str = "") -> None:
+def run(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, api_token: str = "", *,
+        allow_self_stop: bool = False) -> None:
     from .stdio_utf8 import force_utf8
     force_utf8()   # 下面这些 print 里有 ✓ 和中文；stdout 被重定向到文件/NUL 时
                    # Windows 默认按 GBK 编码，编不出来就整个进程崩在这儿。
     server = make_server(host, port, api_token=api_token)
+    server.allow_self_stop = allow_self_stop  # type: ignore[attr-defined]
     actual_host, actual_port = server.server_address
     print(f"cortex API listening on http://{actual_host}:{actual_port}")
 
     # 巡检节拍器与飞书长连接跟着 serve 一起起来 —— 用户不必再单独装两个系统服务。
     # 外部已有同类服务在跑时会自动让位（跑两份 = 早报推两遍、按钮执行两遍）。
     from . import serve_workers
-    for name, info in serve_workers.start_all().items():
+    worker_stop = threading.Event()
+    for name, info in serve_workers.start_all(stop=worker_stop).items():
         mark = "✓" if info.get("started") else "·"
         print(f"  {mark} {name}: {info.get('reason', '')}")
     # 策展 markdown → FTS 索引对齐。CLI 启动时做（cli._sys_msg 之前那一行），
@@ -2837,6 +2876,7 @@ def run(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, api_token: str = "")
     except KeyboardInterrupt:
         print("\ncortex API stopped.")
     finally:
+        worker_stop.set()
         server.server_close()
 
 
@@ -2905,10 +2945,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, system_bootstrap())
             return
         if parsed.path == "/v1/system/service/status":
-            self._json(200, system_service_status({
-                "host": _first(qs, "host") or DEFAULT_HOST,
-                "port": _int(_first(qs, "port"), DEFAULT_PORT),
-            }))
+            target = {key: _first(qs, key) for key in ("host", "port") if key in qs}
+            self._json(200, system_service_status(target, listener=self.server.server_address))
             return
         if parsed.path == "/v1/system/service/logs":
             self._json(200, system_service_logs(lines=_int(_first(qs, "lines"), 80)))
@@ -3127,7 +3165,15 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         parsed = urlparse(self.path)
-        body = self._read_json()
+        lifecycle = parsed.path in ("/v1/system/service/start", "/v1/system/service/stop")
+        if lifecycle and self.headers.get_content_type() != "application/json":
+            self._json(400, {"ok": False, "error": "json_required"})
+            return
+        try:
+            body = self._read_json(strict=lifecycle)
+        except ValueError:
+            self._json(400, {"ok": False, "error": "invalid_json"})
+            return
         if parsed.path == "/v1/chat/stream":
             self._sse_begin()
             # 心跳：单个慢工具（如市场调研 MCP）可能几分钟不产出任何 SSE 事件，
@@ -3394,10 +3440,21 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(code, data)
             return
         if parsed.path == "/v1/system/service/start":
-            self._json(200, system_service_start(body))
+            self._json(200, system_service_start(body, listener=self.server.server_address))
             return
         if parsed.path == "/v1/system/service/stop":
-            self._json(200, system_service_stop(body))
+            # Only a standalone CLI owns the listener's lifetime. A request
+            # handler must never signal a PID or shut down an embedding host.
+            if not getattr(self.server, "allow_self_stop", False):
+                self._json(409, {"ok": False, "error": "managed_by_host"})
+                return
+            if not _matches_listener(body, self.server.server_address):
+                self._json(409, {"ok": False, "error": "listener_mismatch"})
+                return
+            self._json(202, {"ok": True, "result": {"ok": True, "accepted": True}})
+            self.wfile.flush()
+            # ThreadingHTTPServer runs this handler outside serve_forever().
+            self.server.shutdown()
             return
         if parsed.path == "/v1/system/service/autostart":
             self._json(200, system_service_autostart(body))
@@ -3532,16 +3589,18 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._json(404, {"ok": False, "error": "not_found", "path": parsed.path})
 
-    def _read_json(self) -> dict[str, Any]:
+    def _read_json(self, *, strict: bool = False) -> dict[str, Any]:
         length = _int(self.headers.get("Content-Length"), 0)
-        if length <= 0:
-            return {}
-        raw = self.rfile.read(length)
+        raw = self.rfile.read(length) if length > 0 else b""
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            return {}
-        return data if isinstance(data, dict) else {}
+            data = None
+        if isinstance(data, dict):
+            return data
+        if strict:
+            raise ValueError("expected JSON object")
+        return {}
 
     def _authorized(self) -> bool:
         token = str(getattr(self.server, "api_token", "") or "")

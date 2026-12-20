@@ -175,7 +175,7 @@ def test_service_stop_finds_a_serve_it_did_not_start(cortex_home, monkeypatch):
     (cortex_home / "run" / "cortex-agent.pid").write_text(
         json.dumps({"pid": 999999, "port": 8765}), encoding="utf-8")
 
-    monkeypatch.setattr(self_manage, "_probe_health", lambda h, p: {"ok": True})
+    monkeypatch.setattr(self_manage, "_probe_health", lambda h, p, **kw: {"ok": True})
     monkeypatch.setattr(self_manage, "_discover_service_pid", lambda port: 4242)
 
     killed: list = []
@@ -202,7 +202,7 @@ def test_service_stop_refuses_to_lie_when_it_cannot_find_the_process(cortex_home
     from cortex_agent import self_manage
 
     monkeypatch.setattr(self_manage, "_pid_running", lambda pid: False)
-    monkeypatch.setattr(self_manage, "_probe_health", lambda h, p: {"ok": True})
+    monkeypatch.setattr(self_manage, "_probe_health", lambda h, p, **kw: {"ok": True})
     monkeypatch.setattr(self_manage, "_discover_service_pid", lambda port: 0)
 
     res = self_manage.service_stop(timeout=1)
@@ -214,7 +214,7 @@ def test_service_stop_still_reports_already_stopped_when_truly_down(cortex_home,
     from cortex_agent import self_manage
 
     monkeypatch.setattr(self_manage, "_pid_running", lambda pid: False)
-    monkeypatch.setattr(self_manage, "_probe_health", lambda h, p: {"ok": False})
+    monkeypatch.setattr(self_manage, "_probe_health", lambda h, p, **kw: {"ok": False})
     monkeypatch.setattr(self_manage, "_discover_service_pid", lambda port: 0)
 
     res = self_manage.service_stop(timeout=1)

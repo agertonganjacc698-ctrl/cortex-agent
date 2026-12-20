@@ -12,6 +12,13 @@
 
 ## [Unreleased]
 
+### 修复
+
+- HTTP 服务管理默认识别当前监听端口。重复启动本服务会返回当前就绪状态。独立运行的 `cortex serve` 会先回复停止请求已受理，再结束当前监听。嵌入式服务由宿主控制，HTTP 请求不能关闭其他端口。
+
+- 启用 API 令牌后，命令行可通过本机健康检查确认服务已就绪。令牌错误、端口不符或未就绪时，服务管理命令会报告失败。健康检查不使用代理、不跟随重定向，HTTP 管理请求也不会把父服务的令牌传给其他端口。
+- `self service-start` 和 `self service-stop` 默认等待 10 秒，可用 `--timeout` 调整。指定非回环网卡地址时，使用 `--allow-remote --no-wait` 并显式配置令牌，启动后单独确认服务状态。
+
 ### 新增
 
 - 导入会话时可以传 `if_absent: true`，只创建新记录。若同名记录已存在，接口返回 `ok: false` 和 `error: "session_exists"`，原对话保持不变。省略此参数时仍可覆盖更新。调用方可以通过 `/v1/manifest` 中的 `capabilities.chat_import_if_absent` 确认服务是否支持这项保护。
