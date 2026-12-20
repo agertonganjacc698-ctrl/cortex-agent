@@ -100,10 +100,17 @@ def test_write_action_rejects_unsafe_path_and_bad_tag(tmp_path):
 
 
 def test_parse_github_remote():
-    assert git_workflow.parse_github_remote("https://github.com/agertonganjacc698-ctrl/cortex-agent.git") == ("Hector-xue", "cortex-agent")
-    assert git_workflow.parse_github_remote("git@github.com:agertonganjacc698-ctrl/cortex-agent.git") == ("Hector-xue", "cortex-agent")
-    assert git_workflow.parse_github_remote("ssh://git@github.com/agertonganjacc698-ctrl/cortex-agent.git") == ("Hector-xue", "cortex-agent")
+    expected = ("agertonganjacc698-ctrl", "cortex-agent")
+    assert git_workflow.parse_github_remote("https://github.com/agertonganjacc698-ctrl/cortex-agent.git") == expected
+    assert git_workflow.parse_github_remote("git@github.com:agertonganjacc698-ctrl/cortex-agent.git") == expected
+    assert git_workflow.parse_github_remote("ssh://git@github.com/agertonganjacc698-ctrl/cortex-agent.git") == expected
     assert git_workflow.parse_github_remote("https://example.com/agertonganjacc698-ctrl/cortex-agent.git") is None
+
+
+def test_parse_github_remote_for_another_organization():
+    assert git_workflow.parse_github_remote("https://github.com/Example-Org/sample.repo/") == (
+        "Example-Org", "sample.repo"
+    )
 
 
 def test_github_repo_from_remote(tmp_path):
