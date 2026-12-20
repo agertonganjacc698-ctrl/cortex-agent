@@ -9,6 +9,7 @@ import json
 import os
 import re as _re
 import secrets
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -93,12 +94,36 @@ _TURN_TIMES_MAX = 2000
 _SKILL_MATCH_MAX = 200
 
 
+class SessionExists(FileExistsError):
+    """An exclusive import lost a race or found an existing transcript."""
+
+
+def _publish_new(path: Path, payload: str) -> None:
+    # 进程锁只覆盖本进程。写完并关闭临时文件后，由文件系统原子判定目标是否存在。
+    # POSIX rename 会覆盖目标，不能拿它作为不支持硬链接时的回退。
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", mode="w",
+                                         encoding="utf-8", delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(payload)
+        try:
+            if os.name == "nt":
+                tmp.rename(path)  # Windows rename 拒绝覆盖
+            else:
+                os.link(tmp, path)
+        except FileExistsError as exc:
+            raise SessionExists from exc
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def save(sid: str, messages: list[dict], *, model: str = "", usage: Optional[dict] = None,
          created: Optional[float] = None, origin: Optional[str] = None,
-         cwd: Optional[str] = None) -> None:
+         cwd: Optional[str] = None, if_absent: bool = False) -> None:
     with _lock_for(sid):
         _save(sid, messages, model=model, usage=usage, created=created,
-              origin=origin, cwd=cwd)
+              origin=origin, cwd=cwd, if_absent=if_absent)
 
 
 def _save(sid: str, messages: list[dict], *, model: str = "", usage: Optional[dict] = None,
@@ -106,7 +131,8 @@ def _save(sid: str, messages: list[dict], *, model: str = "", usage: Optional[di
           skill_matches: Optional[list[dict]] = None,
           stats: Optional[dict] = None,
           turn_times: Optional[list[dict]] = None,
-          origin: Optional[str] = None, cwd: Optional[str] = None) -> None:
+          origin: Optional[str] = None, cwd: Optional[str] = None,
+          if_absent: bool = False) -> None:
     p = path_for(sid)
     # steps/skill_matches/stats/turn_times/origin/cwd 没传时**沿用盘上那份**，不能当成"清空"：
     # `save()` 是整份覆盖语义（CLI 每轮就这么写），它不知道也不关心这些，但不该顺手把它们抹掉。
@@ -117,7 +143,7 @@ def _save(sid: str, messages: list[dict], *, model: str = "", usage: Optional[di
     # 于是左栏的「终端」标记时有时无 —— 这种"偶尔不对"最难查。
     if (steps is None or skill_matches is None or stats is None or turn_times is None
             or origin is None or cwd is None):
-        prev = load(sid) or {}
+        prev = {} if if_absent else load(sid) or {}
         if steps is None:
             steps = list(prev.get("steps") or [])
         if skill_matches is None:
@@ -154,6 +180,9 @@ def _save(sid: str, messages: list[dict], *, model: str = "", usage: Optional[di
             # 自动建工作区等于静默把访问面开出去。
             "origin": str(origin or ""),
             "cwd": str(cwd or "")}
+    if if_absent:
+        _publish_new(p, json.dumps(data, ensure_ascii=False))
+        return
     # 临时文件名带进程号和随机后缀。固定成 `<id>.json.tmp` 的话，两个**进程**同时
     # 写同一条会话（比如工作台的 serve 和一个 `cortex chat`）会写进同一个临时文件，
     # 互相踩出半截 JSON。进程内的会话锁管不到跨进程。

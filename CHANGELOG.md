@@ -12,6 +12,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 导入会话时可以传 `if_absent: true`，只创建新记录。若同名记录已存在，接口返回 `ok: false` 和 `error: "session_exists"`，原对话保持不变。省略此参数时仍可覆盖更新。调用方可以通过 `/v1/manifest` 中的 `capabilities.chat_import_if_absent` 确认服务是否支持这项保护。
+
 ## [v1.16.13] - 2026-12-16
 
 ### 新增

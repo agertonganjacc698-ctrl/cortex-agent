@@ -271,6 +271,7 @@ def manifest() -> dict[str, Any]:
             "local_retrieval": retrieval.capabilities(),
             "task_state": True,
             "chat": True,
+            "chat_import_if_absent": True,
             "workspace_understanding": True,
             "code_agent": True,
             "mcp_stdio_server": True,
@@ -317,7 +318,7 @@ def manifest() -> dict[str, Any]:
             {"method": "POST", "path": "/v1/system/service/autostart", "description": "write local autostart template"},
             {"method": "GET", "path": "/v1/chat/sessions", "description": "list persisted embedded chat sessions"},
             {"method": "POST", "path": "/v1/chat/sessions", "description": "create an embedded chat session"},
-            {"method": "POST", "path": "/v1/chat/sessions/import", "description": "seed a chat session with pre-existing messages (migration, no LLM turn)"},
+            {"method": "POST", "path": "/v1/chat/sessions/import", "description": "seed a chat session without an LLM turn (if_absent=true prevents overwrites)"},
             {"method": "GET", "path": "/v1/chat/sessions/{id}", "description": "load embedded chat session"},
             {"method": "POST", "path": "/v1/chat", "description": "run one read-only embedded agent turn"},
             {"method": "POST", "path": "/v1/chat/stream", "description": "run one read-only embedded agent turn as server-sent events"},
@@ -2764,7 +2765,11 @@ def chat_session_import(payload: dict[str, Any]) -> dict[str, Any]:
     """Seed a persisted session with pre-existing messages (no LLM turn).
 
     Used to migrate an external transcript store into the embedded session
-    library so both callers share one history. Only plain text turns are kept."""
+    library so both callers share one history. Only plain text turns are kept.
+    Set if_absent=true to create without replacing an existing transcript."""
+    if_absent = payload.get("if_absent", False)
+    if not isinstance(if_absent, bool):
+        raise ValueError("if_absent must be a boolean")
     raw = payload.get("messages")
     messages: list[dict[str, Any]] = []
     if isinstance(raw, list):
@@ -2779,12 +2784,16 @@ def chat_session_import(payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "no messages"}
     session_id = _checked_session_id(payload.get("id"))
     created = payload.get("created")
-    sessions.save(
-        session_id,
-        messages,
-        model=str(payload.get("model") or config.get_model_config().get("model", "")),
-        created=float(created) if isinstance(created, (int, float)) else None,
-    )
+    try:
+        sessions.save(
+            session_id,
+            messages,
+            model=str(payload.get("model") or config.get_model_config().get("model", "")),
+            created=float(created) if isinstance(created, (int, float)) else None,
+            if_absent=if_absent,
+        )
+    except sessions.SessionExists:
+        return {"ok": False, "error": "session_exists"}
     return {"ok": True, "id": session_id, "turns": sum(1 for m in messages if m["role"] == "user")}
 
 
@@ -3219,9 +3228,13 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/v1/chat/sessions/import":
             try:
-                self._json(200, chat_session_import(body))
+                result = chat_session_import(body)
             except ValueError as exc:
                 self._json(400, {"ok": False, "error": str(exc)})
+            except OSError:
+                self._json(500, {"ok": False, "error": "session_write_failed"})
+            else:
+                self._json(200, result)
             return
         if parsed.path == "/v1/chat/sessions":
             try:
