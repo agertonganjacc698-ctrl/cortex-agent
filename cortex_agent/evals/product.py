@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import (
+from .. import (
     ads_evidence, alerts, competitor_audit, image_audit, knowledge, knowledge_evidence,
     knowledge_governance, knowledge_quality, knowledge_sync, listing_audit, mcp_source, notify, ocr,
     offer_audit, policy, review_audit, rule_engine, schedule, security, skills, vision, weekly_review,
