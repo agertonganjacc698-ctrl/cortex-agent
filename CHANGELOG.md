@@ -30,6 +30,8 @@
 
 - 新增 `cortex_agent/amazon/calc_profit.py`：纯标准库 `Decimal` 的单件利润确定性核算（4 位小数、`ROUND_HALF_UP`，零外部依赖）。输入售价、采购成本、头程、FBA、佣金比例，可选退货率（默认 0，收入与佣金按 `1 - return_rate` 折算、成本按每发出件全额计入）与目标 ACOS（默认 0.30）；输出 `referral_fee`、`product_cost`、`unit_profit`、`profit_margin`、`breakeven_acos`（毛利 / 售价）、`ad_cost_per_unit`、`target_profit_after_ads` 与 `is_profitable`。售价 ≤0、负数成本、比例越界、NaN/Infinity、非数字与布尔入参统一返回 `{"ok": false, "error", "fix_hint"}` 结构化信封，绝不抛除零或 Traceback。配套 `cortex_agent/evals/test_calc_profit.py` 覆盖 E13：基于 `config/profiles/demo.json` 精确断言单件净利 12.1715、毛利率/盈亏平衡 ACOS 0.4059、扣 30% 目标 ACOS 广告后净利 3.1745，并验证函数作为确定性工具可直接调用、同输入同输出且结果 JSON 可序列化；另覆盖价格 0/负数不除零、退货率默认与非零、目标 ACOS 边界（0 / 1）、零成本与全额佣金边界及亏损单品负毛利场景。独立审核修复：入参绝对值上限 1e12，超大数量级（如 1e30 / 10**400）返回结构化错误而非 `decimal.InvalidOperation`，比率溢出同样收敛为结构化错误；`is_profitable` 改用取整后的 `unit_profit` 判定，与展示口径一致；补 `ROUND_HALF_UP` tie 回归用例。
 
+- 新增 `cortex_agent/amazon/inventory_guard.py`：纯标准库的库存天数（DOS）与放量硬闸。`calc_days_of_supply` 按库存 / 日均销量计算，日销为 0 返回 `inf` 不除零，负库存 / 负日销 / NaN / 非数字等非法输入保守返回 `0.0`、绝不抛异常；`check_inventory_action` 在 `dos < min_dos`（默认 14）时硬拦 `scale_up` 与加预算（`adjust_budget` 且 `change_pct > 0`，缺省方向未知按加预算保守处理），降预算 / 否词 / 暂停等收缩动作放行，拦截统一返回 `{"allowed": false, "reason", "fix_hint"}`，非法动作或 DOS 同样 fail-closed。配套 `cortex_agent/evals/test_inventory_guard.py` 覆盖 E08：库存剩 10 天时高转化词的放量 / 加预算被硬拦且带修复提示，降预算与否词放行；另覆盖 14 天边界、自定义 `min_dos`、`change_pct` 方向契约、零日销 `inf` 与非法输入确定性。
+
 ### 修复
 
 - HTTP 服务管理默认识别当前监听端口。重复启动本服务会返回当前就绪状态。独立运行的 `cortex serve` 会先回复停止请求已受理，再结束当前监听。嵌入式服务由宿主控制，HTTP 请求不能关闭其他端口。
