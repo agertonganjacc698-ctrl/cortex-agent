@@ -21,10 +21,10 @@ _ACTION_HINT = "使用受支持的动作：negative_exact / reduce_bid / scale_u
 
 
 def normalize_target(target: object) -> str:
-    """搜索词归一化：strip + lower + 压缩空白；非字符串返回空串。"""
-    if not isinstance(target, str):
+    """搜索词归一化：strip + lower + 压缩空白；None 为空串，其余转字符串避免不同目标合并。"""
+    if target is None:
         return ""
-    return " ".join(target.split()).lower()
+    return " ".join(str(target).split()).lower()
 
 
 def _key_text(value: object, *, lower: bool = False) -> str:
@@ -39,11 +39,11 @@ def dedup_key(record: Mapping[str, Any]) -> tuple[str, str, str, str]:
             normalize_target(source.get("target")), _key_text(source.get("action_type"), lower=True))
 
 
-def deduplicate_records(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """按 dedup_key 去重，保留首次出现；非 Mapping 记录直接跳过，绝不崩溃。"""
+def deduplicate_records(records: Iterable[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
+    """按 dedup_key 去重，保留首次出现；None 视为空，非 Mapping 记录跳过，绝不崩溃。"""
     seen: set[tuple[str, str, str, str]] = set()
     kept: list[dict[str, Any]] = []
-    for record in records:
+    for record in records or ():
         if isinstance(record, Mapping) and (key := dedup_key(record)) not in seen:
             seen.add(key)
             kept.append(dict(record))
@@ -93,16 +93,18 @@ def _eval_negative(target_acos: object, after_spend: object, after_orders: objec
     if target is None or spend is None or orders is None or (after_acos is not None and acos is None):
         return _invalid(action, currency, "target_acos 须为正、after_spend/after_orders/after_acos 须为有限非负数",
                         "invalid_negative_exact_metrics")
-    if spend == 0:
+    if spend == 0 and orders == 0:
         return _result(NEUTRAL, action, currency, "after_spend == 0：无流量，无法验收")
     if orders == 0:
         return _result(WIN, action, currency, f"否词后仍花费 {spend:g} {currency} 且 0 单，计入净省",
                        net_saved=spend)
+    if spend == 0:
+        return _invalid(action, currency, "出单但 after_spend == 0：花费数据缺失，无法验收", "missing_after_spend")
     if acos is None:
-        return _result(NEUTRAL, action, currency, "出单但缺少 after_acos，无法判定是否误否")
+        return _invalid(action, currency, "出单但缺少 after_acos，无法判定是否误否", "missing_after_acos")
     if acos <= target * 1.2:
         return _result(LOSS, action, currency,
-                       f"误否：否词后仍出单且 ACOS {acos:.4f} <= 目标×1.2", missed=int(orders))
+                       f"误否：否词后仍出单且 ACOS {acos:.4f} <= 目标×1.2", missed=math.ceil(orders))
     return _result(NEUTRAL, action, currency, "出单但 ACOS 超过目标×1.2，不构成误否")
 
 
@@ -185,7 +187,8 @@ def summarize_shadow_report(results: Iterable[Mapping[str, Any]]) -> dict[str, d
 
     evaluated 为有效验收总数（WIN + LOSS + NEUTRAL），invalid 单列不混入指标。win_rate =
     WIN / (WIN + LOSS)，分母为 0 返回 0.0。false_negative_rate = 判 LOSS 的 negative_exact
-    动作数 / 全部 negative_exact 验收数（分母含 WIN 与 NEUTRAL，防幸存者偏差），分母为 0 返回 0.0。
+    动作数 / 全部有效 negative_exact 验收数（分母含 WIN 与 NEUTRAL，防幸存者偏差），分母为 0 返回 0.0。
+    missed_orders 逐条向上取整后累计，正数订单绝不因截断记成 0。
     """
     groups: dict[str, dict[str, Any]] = {}
     for result in results or ():
@@ -204,7 +207,7 @@ def summarize_shadow_report(results: Iterable[Mapping[str, Any]]) -> dict[str, d
             if status == LOSS:
                 row["false_negative_actions"] += 1
         row["net_saved_amount"] += _number(result.get("net_saved_amount"), minimum=0) or 0.0
-        row["missed_orders"] += int(_number(result.get("missed_orders"), minimum=0) or 0)
+        row["missed_orders"] += math.ceil(_number(result.get("missed_orders"), minimum=0) or 0)
 
     for row in groups.values():
         row["net_saved_amount"] = round(row["net_saved_amount"], 2)

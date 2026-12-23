@@ -47,11 +47,13 @@ def test_e09_false_negative_is_loss_with_missed_orders_and_visible_rate():
     assert loss["net_saved_amount"] == 0
 
     win = _neg(after_spend=8.0, after_orders=0)
-    summary = summarize_shadow_report([loss, win])["USD"]
+    neutral = _neg(after_spend=6.0, after_orders=2, after_acos=TARGET * 1.5)
+    assert neutral["status"] == "NEUTRAL"
+    summary = summarize_shadow_report([loss, win, neutral])["USD"]
     assert summary["missed_orders"] == 3
     assert summary["false_negative_actions"] == 1
-    assert summary["negative_exact_total"] == 2
-    assert summary["false_negative_rate"] == 0.5
+    assert summary["negative_exact_total"] == 3
+    assert summary["false_negative_rate"] == pytest.approx(1 / 3, abs=1e-4)
     assert summary["win_rate"] == 0.5
 
 
@@ -88,7 +90,7 @@ def test_normalize_target_strips_lowercases_and_collapses_whitespace():
     assert normalize_target("  Blue\tMUG \n") == "blue mug"
     assert normalize_target("蓝 色 杯 子") == "蓝 色 杯 子"
     assert normalize_target(None) == ""
-    assert normalize_target(123) == ""
+    assert normalize_target(123) == "123"
 
 
 def test_dedup_key_is_normalized_and_merges_variants():
@@ -102,6 +104,14 @@ def test_dedup_key_is_normalized_and_merges_variants():
 
 def test_deduplicate_ignores_non_mapping_records():
     assert deduplicate_records([None, "x", 1, BASE_RECORD]) == [BASE_RECORD]
+    assert deduplicate_records(None) == []
+
+
+def test_non_string_targets_are_stringified_and_never_merge():
+    first = {**BASE_RECORD, "target": 123}
+    second = {**BASE_RECORD, "target": 456}
+    assert dedup_key(first) != dedup_key(second)
+    assert len(deduplicate_records([first, second])) == 2
 
 
 # ---- negative_exact：WIN / LOSS / NEUTRAL 与 1.2 倍边界 ------------------------
@@ -113,9 +123,9 @@ def test_deduplicate_ignores_non_mapping_records():
         (10.0, 0, None, "WIN", 10.0, 0),
         (10.0, 3, TARGET * 1.2, "LOSS", 0.0, 3),  # 恰好 1.2 倍 → 仍算误否
         (10.0, 3, TARGET * 1.2 + 0.001, "NEUTRAL", 0.0, 0),  # 超过 → 不算误否
+        (10.0, 0.9, TARGET, "LOSS", 0.0, 1),  # 小数订单向上取整，绝不截断成 0
+        (10.0, 3.7, TARGET, "LOSS", 0.0, 4),
         (0.0, 0, None, "NEUTRAL", 0.0, 0),  # 无流量
-        (0.0, 2, 0.1, "NEUTRAL", 0.0, 0),  # spend==0 优先于出单
-        (10.0, 1, None, "NEUTRAL", 0.0, 0),  # 出单但缺 ACOS，无法判定误否
     ],
 )
 def test_negative_exact_branches(spend, orders, acos, status, saved, missed):
@@ -124,6 +134,21 @@ def test_negative_exact_branches(spend, orders, acos, status, saved, missed):
     assert result["net_saved_amount"] == saved
     assert result["missed_orders"] == missed
     assert result["valid"] is True
+
+
+def test_orders_without_after_acos_is_invalid_and_not_counted_as_negative_exact():
+    result = _neg(after_spend=10.0, after_orders=1, after_acos=None)
+    assert result["status"] == "NEUTRAL" and result["valid"] is False
+    assert result["error"] == "missing_after_acos"
+    row = summarize_shadow_report([result])["USD"]
+    assert row["negative_exact_total"] == 0
+    assert row["false_negative_rate"] == 0.0
+
+
+def test_zero_spend_with_orders_is_invalid_instead_of_claiming_no_traffic():
+    result = _neg(after_spend=0.0, after_orders=2, after_acos=0.1)
+    assert result["valid"] is False
+    assert "无流量" not in result["reason"]
 
 
 # ---- reduce_bid：三分支与 -20 / -40 / -60 边界 --------------------------------
@@ -137,6 +162,7 @@ def test_negative_exact_branches(spend, orders, acos, status, saved, missed):
         (0.4, 0.3, -39.9, 0, "NEUTRAL"),
         (0.4, 0.3, -40, 0, "LOSS"),  # 恰好 -40% 算暴跌
         (0.4, 0.5, 0, -60, "LOSS"),  # 曝光恰好 -60% 算骤降
+        (0.4, 0.3, -10, -60, "LOSS"),  # 曝光骤降优先于 ACOS 下降的 WIN
         (0.4, 0.5, 0, -59.9, "NEUTRAL"),
         (0.4, 0.4, -10, 0, "NEUTRAL"),  # ACOS 未下降
         (0.4, 0.5, -39.9, 0, "NEUTRAL"),
