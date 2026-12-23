@@ -1,5 +1,4 @@
 """资金安全状态机：审批 → 执行 → 熔断 → 回滚（02 架构第 4 节 / 第 5 节补丁 #2）。
-
 PENDING -> APPROVED -> EXECUTED | FAILED | PENDING_VERIFY | ROLLED_BACK 全走 store CAS；执行前
 policy 硬闸 -> operate 写开关 -> sha256 幂等键；真实快照、熔断、超时不重试；严禁 import amazon/。
 """
@@ -16,7 +15,6 @@ PENDING, APPROVED, EXECUTED = "PENDING", "APPROVED", "EXECUTED"
 FAILED, PENDING_VERIFY, ROLLED_BACK = "FAILED", "PENDING_VERIFY", "ROLLED_BACK"
 APPROVAL_TTL_SECONDS, MAX_OPERATE_MINUTES = 24 * 60 * 60, 480  # 审批 24h；写开关旧上限 480 分钟
 
-
 def idempotency_key(proposal, now=None) -> str:
     """sha256(sid|campaign_id|target|action_type|UTC date)：同一天同一动作只写一次。"""
     p = proposal if isinstance(proposal, ActionProposal) else ActionProposal.model_validate(proposal)
@@ -24,11 +22,8 @@ def idempotency_key(proposal, now=None) -> str:
     raw = "|".join((p.sid, p.campaign_id, p.target, p.action_type, day))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-
 def _envelope(ok, *, reason="", state="", error="", fix_hint="", **extra):
-    """统一 ACI 信封：失败必带可自愈的 fix_hint，绝不抛原始 Traceback。"""
     return {"ok": ok, "reason": reason, "state": state, "error": error, "fix_hint": fix_hint, **extra}
-
 
 class ApprovalManager:
     """单个 Store 上的审批状态机；写接口/回滚/线上读取由 adapters 注入，core 不认识领星。"""
@@ -42,11 +37,13 @@ class ApprovalManager:
         self._read_current_fn, self._clock = read_current_fn, clock or time.time
         ttl = int(operate_ttl_minutes or self.policy.operate_ttl_minutes)
         self._ttl_seconds = min(ttl, MAX_OPERATE_MINUTES) * 60
-        # 写开关目前只在进程内生效；跨进程持久化需在 store 增加 settings 表，留给后续切片。
-        self._operate_expires_at = 0.0
-    # ---- 写开关（默认关闭，开启后 TTL 自动失效） ----
+        self._operate_expires_at = 0.0  # 写开关目前只在进程内生效，跨进程持久化留给后续切片。
     def operate_on(self, minutes=None, now=None) -> dict:
-        want = self._ttl_seconds // 60 if minutes is None else int(minutes)
+        try:
+            want = self._ttl_seconds // 60 if minutes is None else int(minutes)
+        except (TypeError, ValueError):
+            return _envelope(False, reason="invalid_minutes", error=f"写开关时长必须是整数分钟：{minutes!r}",
+                             fix_hint=f"传入 1~{MAX_OPERATE_MINUTES} 的整数分钟，如 operate_on(minutes=120)。")
         if want > MAX_OPERATE_MINUTES:
             return _envelope(False, reason="operate_ttl_exceeds_limit", error=f"写开关时长 {want} 分钟超过上限",
                              fix_hint=f"把 minutes 调到 {MAX_OPERATE_MINUTES} 以内再开启。")
@@ -56,14 +53,17 @@ class ApprovalManager:
         self._operate_expires_at = 0.0
         return {"ok": True, "active": False}
     def operate_active(self, now=None) -> bool:
-        """TTL 到期即自动失效并清零，绝不允许残留时间戳复燃。"""
-        if self._operate_expires_at <= self._now(now):
+        if self._operate_expires_at <= self._now(now):  # TTL 到期即失效清零，绝不允许残留时间戳复燃
             self._operate_expires_at = 0.0
             return False
         return True
     def _now(self, now=None) -> float:
         return float(self._clock() if now is None else now)
-    # ---- PENDING：入单 ----
+    def _cas_conflict(self, approval_id, action) -> dict:
+        current = self.store.get_approval(approval_id)  # CAS 抢占失败：如实回报状态，绝不假装已提交
+        return _envelope(False, reason="cas_lost", state=current["status"] if current else "",
+                         error=f"{action}时状态已被并发修改，未写入本状态",
+                         fix_hint="刷新后查看当前状态；外部动作已发出时先核对线上值，不要重复执行。")
     def enqueue(self, proposal, approval_id=None) -> dict:
         try:
             p = proposal if isinstance(proposal, ActionProposal) else ActionProposal.model_validate(proposal)
@@ -83,10 +83,10 @@ class ApprovalManager:
         exp = row["expires_at"]
         return not exp or int(exp) <= int(self._now())  # 无有效期也按过期处理（fail-closed）
     def _expire(self, approval_id, row) -> dict:
-        self.store.cas_update_approval(approval_id, row["status"], FAILED, detail="expired")
+        if not self.store.cas_update_approval(approval_id, row["status"], FAILED, detail="expired"):
+            return self._cas_conflict(approval_id, "标记过期")
         return _envelope(False, reason="expired", state=FAILED, error="审批已超过有效期",
                          fix_hint="重新发起提案并审批；过期单必须重新入单。")
-    # ---- PENDING -> APPROVED：CAS 消费第一次点击 ----
     def approve(self, approval_id: str) -> dict:
         row = self.store.get_approval(approval_id)
         if row is None:
@@ -98,7 +98,6 @@ class ApprovalManager:
             return _envelope(False, reason="already_resolved", state=current["status"] if current else "",
                              error="该审批已被处理过（重复点击无效）", fix_hint="先查看当前状态再决定下一步。")
         return {"ok": True, "approval_id": approval_id, "state": APPROVED}
-    # ---- APPROVED -> EXECUTED | FAILED | PENDING_VERIFY ----
     def execute(self, approval_id: str) -> dict:
         row = self.store.get_approval(approval_id)
         if row is None:
@@ -154,42 +153,45 @@ class ApprovalManager:
         try:
             result = self._execute_fn(p)
         except TimeoutError as exc:
-            self._settle(ledger_id, approval_id, PENDING_VERIFY, f"写接口超时，待回查：{exc}")
-            return self._envelope_timeout(f"写接口超时，结果未知：{exc}")
+            return self._envelope_timeout(
+                f"写接口超时，结果未知：{exc}",
+                self._settle(ledger_id, approval_id, PENDING_VERIFY, f"写接口超时，待回查：{exc}"))
         except Exception as exc:  # noqa: BLE001 - 业务异常一律熔断
             self.operate_off()
-            self._settle(ledger_id, approval_id, FAILED, f"写接口异常：{exc}")
+            extra = self._settle(ledger_id, approval_id, FAILED, f"写接口异常：{exc}")
             return _envelope(False, reason="exception", state=FAILED, error=f"写接口异常：{exc}",
-                             fix_hint="写开关已自动关闭；核对线上值后可 rollback 快照。")
+                             fix_hint="写开关已自动关闭；核对线上值后可 rollback 快照。", **extra)
         if isinstance(result, dict) and result.get("timeout"):
-            self._settle(ledger_id, approval_id, PENDING_VERIFY, "写接口超时，待回查")
-            return self._envelope_timeout("写接口超时，结果未知")
+            return self._envelope_timeout(
+                "写接口超时，结果未知",
+                self._settle(ledger_id, approval_id, PENDING_VERIFY, "写接口超时，待回查"))
         if not isinstance(result, dict) or not result.get("ok"):
             status = result.get("status") if isinstance(result, dict) else None
             detail = str(result.get("detail") or "写入失败") if isinstance(result, dict) else str(result)
             detail = f"HTTP {status}：{detail}" if status else detail
             self.operate_off()
-            self._settle(ledger_id, approval_id, FAILED, detail)
+            extra = self._settle(ledger_id, approval_id, FAILED, detail)
             return _envelope(False, reason="write_failed", state=FAILED, error=detail,
-                             fix_hint="写开关已自动关闭；核对线上值后可 rollback 快照。")
+                             fix_hint="写开关已自动关闭；核对线上值后可 rollback 快照。", **extra)
         audit_id = str(result.get("audit_id") or "")
         detail = str(result.get("detail") or "written")
         done = dict(snapshot, audit_id=audit_id)
         if p.action_type == "add_negative_exact" or result.get("target_ids"):
             done["target_ids"] = list(result.get("target_ids") or [])
-        self.store.cas_update_approval(approval_id, APPROVED, EXECUTED, audit_id=audit_id,
-                                       detail=detail, snapshot=done)
+        if not self.store.cas_update_approval(approval_id, APPROVED, EXECUTED, audit_id=audit_id,
+                                             detail=detail, snapshot=done):
+            return self._cas_conflict(approval_id, "记录执行成功")
         return {"ok": True, "approval_id": approval_id, "state": EXECUTED,
                 "audit_id": audit_id, "detail": detail, "snapshot": done}
-    def _settle(self, ledger_id, approval_id, new_status, detail) -> None:
-        self.store.cas_update_ledger(ledger_id, "PENDING_CHECK", new_status)
-        self.store.cas_update_approval(approval_id, APPROVED, new_status, detail=detail)
+    def _settle(self, ledger_id, approval_id, new_status, detail) -> dict:
+        ledger_ok = bool(self.store.cas_update_ledger(ledger_id, "PENDING_CHECK", new_status))
+        approval_ok = bool(self.store.cas_update_approval(approval_id, APPROVED, new_status, detail=detail))
+        return {} if ledger_ok and approval_ok else {"ledger_updated": ledger_ok, "approval_updated": approval_ok}
     @staticmethod
-    def _envelope_timeout(error: str) -> dict:
+    def _envelope_timeout(error: str, extra=None) -> dict:
         return _envelope(False, reason="timeout", state=PENDING_VERIFY, error=error,
-                         fix_hint="严禁自动重试；先回查线上当前值，再决定回滚或放行。")
-    # ---- EXECUTED / FAILED / PENDING_VERIFY -> ROLLED_BACK ----
-    def rollback(self, approval_id: str) -> dict:
+                         fix_hint="严禁自动重试；先回查线上当前值，再决定回滚或放行。", **(extra or {}))
+    def rollback(self, approval_id: str) -> dict:  # EXECUTED / FAILED / PENDING_VERIFY -> ROLLED_BACK
         row = self.store.get_approval(approval_id)
         if row is None:
             return self._unknown()
@@ -218,10 +220,10 @@ class ApprovalManager:
             return _envelope(False, reason="cas_lost", state=current["status"] if current else "",
                              error="状态已被其他操作改变", fix_hint="刷新后查看当前状态。")
         ledger = self.store.get_ledger(approval_id)
-        if ledger is not None:
-            self.store.cas_update_ledger(ledger["id"], ledger["status"], ROLLED_BACK)
+        if ledger is not None and not self.store.cas_update_ledger(ledger["id"], ledger["status"], ROLLED_BACK):
+            return _envelope(False, reason="ledger_cas_lost", state=ROLLED_BACK,
+                             error="审批已回滚但账本状态被并发修改", fix_hint="核对账本后人工同步；不要重复回滚。")
         return {"ok": True, "approval_id": approval_id, "state": ROLLED_BACK, "snapshot": snapshot}
-    # ---- 查询与内部工具 ----
     def status(self, approval_id: str):
         row = self.store.get_approval(approval_id)
         if row is None:
@@ -241,7 +243,7 @@ class ApprovalManager:
         return {"approval_id": approval_id, "proposal_id": p.proposal_id, "sid": p.sid, "asin": p.asin,
                 "campaign_id": p.campaign_id, "action_type": p.action_type, "target": p.target,
                 "before": current, "proposed_value": p.proposed_value, "change_pct": p.change_pct,
-                "captured_at": int(self._now())}, "", ""
+                "currency": p.evidence.currency, "captured_at": int(self._now())}, "", ""
     @staticmethod
     def _unknown() -> dict:
         return _envelope(False, reason="unknown", error="审批项不存在或已被清理",
