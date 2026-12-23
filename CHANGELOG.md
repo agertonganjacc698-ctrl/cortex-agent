@@ -16,6 +16,8 @@
 
 - 启动 Amazon 垂直化就地重构：新增 `docs/refactor/` 重构规范、`cortex_agent/` 内 `core` / `amazon` / `adapters` / `config` / `evals` 分层骨架、`config/policy.json` 与 `config/profiles/demo.json`，以及机器门禁 `scripts/check_constitution.py`；清理根目录 18 个误入库的 `cortex_test_*` 临时目录并将临时产物加入 `.gitignore`。
 
+- 新增 `cortex_agent/core/store.py`：SQLite 单库持久化，建 `traces` / `approvals` / `loop_ledger` / `rejection_guard` 四表，提供轨迹落盘、审批与账本的 CAS 原子状态更新（返回受影响行数）、负反馈冷却期查询与拦截记录写入；配套 `cortex_agent/evals/test_store.py` 覆盖建表、CAS 防重与冷却期命中/过期。
+
 ### 修复
 
 - HTTP 服务管理默认识别当前监听端口。重复启动本服务会返回当前就绪状态。独立运行的 `cortex serve` 会先回复停止请求已受理，再结束当前监听。嵌入式服务由宿主控制，HTTP 请求不能关闭其他端口。
