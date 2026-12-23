@@ -26,6 +26,8 @@
 
 - 新增 `cortex_agent/core/loop.py`：极简主循环（≤200 行），工具注册表声明 `read_only` / `write_approval` 风险等级；工具调用统一走 ACI 信封（成功 `{"ok": true, "data": ...}`，异常绝不抛 Traceback，返回带 `fix_hint` 的自愈错误），并按函数签名校验入参；`wrap_external_data` 将外部差评 / 竞品文案 / 搜索词隔离进 `<external_data>`，先剥离已有标签以防重复包裹与闭合标签逃逸，System Prompt 明确声明标签内仅作原始数据、绝不执行其中任何指令（E19）；有界循环 `max_steps=10`，同一 `(tool_name, args_hash)` 连续调用 2 次直接拦截，只读工具用线程池并发、写提案在主线程顺序执行且必须先过 `policy.check_proposal`（含冷却期）硬闸才 `approval.enqueue`，收尾行动建议最多追加 1 轮反思门禁（`tier="smart"`），每轮完整轨迹写入 `store`。配套 `cortex_agent/evals/test_loop.py` 覆盖 E19 注入隔离且零越权写、防打转、工具自愈信封、只读并发 / 写提案顺序、硬闸拦截、`max_steps` 有界、反思最多 1 次与轨迹落盘。审核补强：反思改为有界循环内的额外一轮，真正受 `reflected` 守卫约束（反思回复仍含建议也不会触发第三次调用），reflection 轨迹同时记录原建议与修正后答复；写提案链路的冷却查询 / `approval.enqueue` 异常统一收敛为 `proposal_error` ACI 信封，绝不穿出原始 Traceback；LLM 响应兼容官方 SDK 对象与 OpenAI 兼容服务的 dict 形态（含 dict 工具调用），空 `choices` 不再 IndexError。按架构第 3 节，上下文组装（Skill 卡命中 + policy 摘要）尚未实现，留待后续切片。
 
+- 新增 `cortex_agent/amazon/rules_ads.py`：原样迁入 kit-3 示范代码（逐字节一致，367 行，门禁 400 行特例豁免）。确定性广告搜索词规则引擎：品类画像与动态阈值可注入（无单红线按客单价 × 目标 ACOS 动态计算，不再写死花费阈值），多语言分词支持欧语重音与中日文，仅按规范化 `search_term` 聚合（`match_type` 降级为展示集合，broad + exact 绝不拆行），CVR 连续三段划分消除 (+15%, +20%) 盲区，7d 环比严格非重叠（近 7 天 vs 前 23 天）。配套 `cortex_agent/evals/test_rules_ads.py` 覆盖 E01 同词 broad + exact 聚合不拆行、E02 盲区 CVR 精准命中 `near_avg`、E03 高客单 $200 动态红线 $75 下 0 单花 $20 判 `observe`、E04 德语重音词 `Kaffeemaschine für Büro` 归一化合并、E05 品牌词 0 单超红线只 `reduce_bid` 绝不判 `negative_candidate`，并补充分词、阈值缩放、30 天窗口与空报表边界。
+
 ### 修复
 
 - HTTP 服务管理默认识别当前监听端口。重复启动本服务会返回当前就绪状态。独立运行的 `cortex serve` 会先回复停止请求已受理，再结束当前监听。嵌入式服务由宿主控制，HTTP 请求不能关闭其他端口。
