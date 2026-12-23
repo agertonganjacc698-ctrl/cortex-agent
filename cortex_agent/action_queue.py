@@ -96,9 +96,7 @@ def to_action(item: dict[str, Any]) -> Action:
     return Action(**payload)
 
 
-def set_status(item_id: str, status: str) -> bool:
-    if status not in ("pending", "approved", "denied", "done"):
-        raise ValueError("status must be pending/approved/denied/done")
+def _update_item(item_id: str, status: str, *, detail: str = "") -> bool:
     rows = _read()
     changed = False
     now = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -106,11 +104,19 @@ def set_status(item_id: str, status: str) -> bool:
         if r.get("id") == item_id:
             r["status"] = status
             r["updated"] = now
+            if detail:
+                r["result"] = detail
             changed = True
             break
     if changed:
         _write(rows)
     return changed
+
+
+def set_status(item_id: str, status: str) -> bool:
+    if status not in ("pending", "approved", "denied", "done"):
+        raise ValueError("status must be pending/approved/denied/done")
+    return _update_item(item_id, status)
 
 
 def set_many_status(status: str, *, from_status: str = "pending", limit: int = 50,
@@ -136,20 +142,7 @@ def set_many_status(status: str, *, from_status: str = "pending", limit: int = 5
 
 
 def mark_done(item_id: str, detail: str = "") -> bool:
-    rows = _read()
-    changed = False
-    now = time.strftime("%Y-%m-%d %H:%M:%S")
-    for r in rows:
-        if r.get("id") == item_id:
-            r["status"] = "done"
-            r["updated"] = now
-            if detail:
-                r["result"] = detail
-            changed = True
-            break
-    if changed:
-        _write(rows)
-    return changed
+    return _update_item(item_id, "done", detail=detail)
 
 
 def clear(status: str = "") -> int:

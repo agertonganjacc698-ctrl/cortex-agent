@@ -7,15 +7,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import config, security
+from . import config, security, session_store
 
 TASK_DIR = config.CORTEX_DIR / "tasks"
 TASK_STATUSES = {"pending", "in_progress", "blocked", "completed", "cancelled"}
 STEP_STATUSES = {"pending", "in_progress", "blocked", "completed", "skipped"}
 
 
-def _now() -> float:
-    return time.time()
+_now = session_store.now
 
 
 def _slug(text: str) -> str:

@@ -47,15 +47,23 @@ def _save(d: Path, data: dict[str, Any]) -> None:
     tmp.replace(d / "manifest.json")
 
 
+def _context_turn_dir(ctx: Any) -> tuple[str, Path] | None:
+    sid = getattr(ctx, "session_id", "") or ""
+    turn = getattr(ctx, "checkpoint_turn", None)
+    if not sid or turn is None or not sessions.is_safe_id(sid):
+        return None
+    return str(sid), _root(sid) / f"{int(turn):06d}"
+
+
 def capture(ctx: Any, path: str | Path) -> None:
     """改文件之前调一次。失败绝不能挡住写入本身。"""
-    sid, turn = getattr(ctx, "session_id", "") or "", getattr(ctx, "checkpoint_turn", None)
-    if not sid or turn is None or not sessions.is_safe_id(sid):
+    target = _context_turn_dir(ctx)
+    if target is None:
         return
+    sid, d = target
     try:
         with _lock:
             p = Path(path).expanduser().resolve()
-            d = _root(sid) / f"{int(turn):06d}"
             d.mkdir(parents=True, exist_ok=True)
             data = _load(d)
             files = data.setdefault("files", {})
@@ -79,13 +87,13 @@ def capture(ctx: Any, path: str | Path) -> None:
 
 def committed(ctx: Any, path: str | Path) -> None:
     """写完之后记下结果的指纹，回退时据此判断"之后有没有被别人动过"。"""
-    sid, turn = getattr(ctx, "session_id", "") or "", getattr(ctx, "checkpoint_turn", None)
-    if not sid or turn is None or not sessions.is_safe_id(sid):
+    target = _context_turn_dir(ctx)
+    if target is None:
         return
+    _, d = target
     try:
         with _lock:
             p = Path(path).expanduser().resolve()
-            d = _root(sid) / f"{int(turn):06d}"
             data = _load(d)
             rec = (data.get("files") or {}).get(str(p))
             if rec is not None:
