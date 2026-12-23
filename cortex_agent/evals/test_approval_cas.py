@@ -21,10 +21,14 @@ from cortex_agent.core.approval import (
     PENDING,
     PENDING_VERIFY,
     ROLLED_BACK,
+    ApprovalManager,
 )
 from cortex_agent.core.store import Store
 from cortex_agent.evals.approval_fakes import (
+    POLICY,
+    PROTECTED,
     T0,
+    FakeReader,
     FakeRollback,
     FakeWriter,
     make_manager,
@@ -203,6 +207,53 @@ def test_rollback_ledger_cas_loss_is_exposed(racing_store, clock):
     assert racing_store.get_approval("APR-1")["status"] == ROLLED_BACK
     assert racing_store.get_ledger("APR-1")["status"] == "PENDING_CHECK"
 
+
+# ---- FAILED 流转的 CAS rowcount：失败必须真的落库才算失败 -------------------
+
+def test_guardrail_failed_cas_loss_is_reported_as_conflict(racing_store, clock):
+    m = make_manager(racing_store, clock)  # 写开关保持关闭，硬闸仍须先判
+    m.enqueue(proposal_data(change_pct=-30.0), approval_id="APR-1")
+    m.approve("APR-1")
+    racing_store.lose_approval_to = FAILED
+
+    result = m.execute("APR-1")
+
+    assert result["ok"] is False
+    assert result["reason"] == "cas_lost"
+    assert result["state"] == APPROVED
+    assert racing_store.get_approval("APR-1")["status"] == APPROVED
+
+
+def test_no_executor_failed_cas_loss_is_reported_as_conflict(racing_store, clock):
+    m = ApprovalManager(racing_store, policy=POLICY, protected_terms=PROTECTED,
+                        read_current_fn=FakeReader(), clock=lambda: clock["now"])
+    m.operate_on()
+    m.enqueue(proposal_data(), approval_id="APR-1")
+    m.approve("APR-1")
+    racing_store.lose_approval_to = FAILED
+
+    result = m.execute("APR-1")
+
+    assert result["ok"] is False
+    assert result["reason"] == "cas_lost"
+    assert result["state"] == APPROVED
+    assert racing_store.get_approval("APR-1")["status"] == APPROVED
+
+
+def test_invalid_proposal_failed_cas_loss_is_reported_as_conflict(racing_store, clock):
+    m = make_manager(racing_store, clock)
+    m.enqueue(proposal_data(), approval_id="APR-1")
+    m.approve("APR-1")
+    racing_store.conn.execute("UPDATE approvals SET proposal = 'not json' WHERE id = 'APR-1'")
+    racing_store.conn.commit()
+    racing_store.lose_approval_to = FAILED
+
+    result = m.execute("APR-1")
+
+    assert result["ok"] is False
+    assert result["reason"] == "cas_lost"
+    assert result["state"] == APPROVED
+    assert racing_store.get_approval("APR-1")["status"] == APPROVED
 
 # ---- ACI 防呆与快照完整性 --------------------------------------------------
 
