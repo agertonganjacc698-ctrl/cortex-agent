@@ -51,6 +51,9 @@ systemctl restart cortex-agent        # 生产 serve（127.0.0.1:8765）改完�
 
 - **当前若处于 Stage A（减肥期）**：
   - 只允许做「切除无关模块、合并双胞胎文件、修复已实锤源码硬伤、补齐 19 条基础 Eval」。
+  - Stage A 共 13 张任务卡：前 12 张「迁新不动旧」（新旧并存，门禁用 `--new-only` 过渡模式），
+    Card 13 统一清理旧模块与旧 `tests/`、移除 `LEGACY_STAGE_A_EXCLUDE`，跑全仓门禁终验并本地打
+    `v2.0-clean-baseline` 标签（不 push）。
   - **严禁**提前读取飞书 SOP（`04_FEISHU_WIKI_MAPPING.md`、`07_CODEX_FEISHU_INGEST_PROMPT.md` 等），
     **严禁**顺手增加任何新业务需求。
   - 只有当 Stage A 全部验收通过并打上 `v2.0-clean-baseline` 标签后，才允许进入 Stage B。

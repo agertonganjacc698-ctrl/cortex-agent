@@ -3,9 +3,9 @@
 scripts/check_constitution.py — Amazon Cortex v2 自动化宪法门禁脚本
 
 用途：把 00_AGENTS_CONSTITUTION.md 的人工红线变成机器硬检查。
-用法：
-    python scripts/check_constitution.py              # 检查宪法红线 + 自动跑 pytest cortex_agent/evals/
-    python scripts/check_constitution.py --skip-tests # 仅检查宪法红线（不跑 pytest）
+用法：python scripts/check_constitution.py [--skip-tests] [--new-only]
+    --skip-tests 只查宪法红线；--new-only 过渡模式仅查新架构（Card 06–12 用，当前等价默认）。
+    默认模式在 Card 13 清理前仍按 LEGACY_STAGE_A_EXCLUDE 排除旧仓路径，清理后转为全仓严查。
 """
 
 from __future__ import annotations
@@ -51,9 +51,8 @@ SCAN_SKIP_DIRS = {
     ".git", ".venv", "venv", "__pycache__", "tmp", ".astra", "build", "dist", ".pytest_cache",
 }
 
-# Stage A 清理切片之前的旧路径豁免：旧模块与旧 tests/ 仍留在仓库中，
-# 尚未到删除切片（见 docs/refactor/01_CUT_AND_KEEP_MATRIX.md）。
-# 清理切片完成后必须删除本豁免表，让禁止文件名扫描覆盖全仓。
+# Stage A 清理切片之前的旧路径豁免：旧模块与旧 tests/ 仍留在仓库中，尚未到删除切片
+# （见 docs/refactor/01_CUT_AND_KEEP_MATRIX.md）；Card 13 清场后必须删除本表，让禁止文件名扫描覆盖全仓。
 LEGACY_STAGE_A_EXCLUDE = (
     "tests/",  # 旧测试套件，仍指向旧模块
     "scripts/build_onnx_embedding.py",  # 旧 ONNX 嵌入构建脚本
@@ -261,6 +260,7 @@ def run_pytest(root: Path) -> tuple[bool, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Amazon Cortex v2 宪法与测试自动门禁")
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="待检查仓库根目录")
+    parser.add_argument("--new-only", action="store_true", help="过渡模式：仅查新架构目录（当前等价默认）")
     parser.add_argument("--skip-tests", action="store_true", help="跳过 pytest，仅检查代码宪法")
     args = parser.parse_args()
 
@@ -272,7 +272,8 @@ def main() -> int:
     errors.extend(check_structure_and_lines(root, code_files))
     errors.extend(check_imports_and_placeholders(root, code_files))
 
-    print(f"=== Amazon Cortex v2 宪法门禁检查 ({root}) ===")
+    mode_label = "--new-only 过渡模式（仅查新架构）" if args.new_only else "默认模式（Stage A 过渡期）"
+    print(f"=== Amazon Cortex v2 宪法门禁检查 [{mode_label}] ({root}) ===")
     print(f"已扫描核心代码文件：{len(code_files)} 个（含 __init__.py）")
 
     if errors:

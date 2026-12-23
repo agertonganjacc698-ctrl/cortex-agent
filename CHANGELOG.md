@@ -14,7 +14,7 @@
 
 ### 重构
 
-- 启动 Amazon 垂直化就地重构：新增 `docs/refactor/` 重构规范、`cortex_agent/` 内 `core` / `amazon` / `adapters` / `config` / `evals` 分层骨架、`config/policy.json` 与 `config/profiles/demo.json`，以及机器门禁 `scripts/check_constitution.py`；清理根目录 18 个误入库的 `cortex_test_*` 临时目录并将临时产物加入 `.gitignore`。门禁脚本收敛到 300 行红线内，`__init__.py` 纳入单向依赖扫描（不再有导入盲区），`workspace` 列入禁止文件名关键词（现存 `cortex_agent/workspace.py` 暂列 Stage A 清理豁免）。
+- 启动 Amazon 垂直化就地重构：新增 `docs/refactor/` 重构规范、`cortex_agent/` 内 `core` / `amazon` / `adapters` / `config` / `evals` 分层骨架、`config/policy.json` 与 `config/profiles/demo.json`，以及机器门禁 `scripts/check_constitution.py`；清理根目录 18 个误入库的 `cortex_test_*` 临时目录并将临时产物加入 `.gitignore`。门禁脚本收敛到 300 行红线内，`__init__.py` 纳入单向依赖扫描（不再有导入盲区），`workspace` 列入禁止文件名关键词（现存 `cortex_agent/workspace.py` 暂列 Stage A 清理豁免）。任务卡对齐 kit-3：Stage A 共 13 张卡，前 12 张迁新不动旧，Card 13 统一清场并跑全仓终验；门禁脚本新增 `--new-only` 过渡模式（当前等价于默认行为，清场后无参数模式转为全仓严查）。
 
 - 新增 `cortex_agent/core/store.py`：SQLite 单库持久化，建 `traces` / `approvals` / `loop_ledger` / `rejection_guard` 四表，提供轨迹落盘、审批与账本的 CAS 原子状态更新（返回受影响行数）、负反馈冷却期查询与拦截记录写入；配套 `cortex_agent/evals/test_store.py` 覆盖建表、CAS 防重与冷却期命中/过期。
 
