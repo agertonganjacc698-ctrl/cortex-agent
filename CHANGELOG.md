@@ -22,6 +22,8 @@
 
 - 新增 `cortex_agent/core/policy.py`：用 pydantic v2 定义 `ActionProposal`（必填字段、四种写动作枚举、有限数值）与 `PolicyConfig` 强契约；`check_proposal` 按「负反馈冷却 → 保护词 → 幅度」顺序执行资金硬闸，`max_change_pct`（小数 0.20）与 `change_pct`（百分数）正确换算，越界统一返回带 `fix_hint` 的结构化信封；配套 `cortex_agent/evals/test_policy.py` 覆盖 E06 单次降价 -30% 拦死与 E07 否定受保护核心词硬拦并提示 observe / 小幅 adjust_bid。审核补强：`ActionProposal` / `PolicyConfig` 冻结为不可变实例，杜绝构造后改字段（如改成 NaN）绕过硬闸；保护词归一化扩展到连字符、下划线、逗号等分隔符与 `neckfan` 这类复合拼写；`protected_terms` 为 None 时按空序列处理，非法类型统一返回结构化 ACI 信封，不再抛 Traceback。
 
+- 新增 `cortex_agent/core/approval.py`：资金安全审批状态机 `PENDING → APPROVED → EXECUTED | FAILED | PENDING_VERIFY | ROLLED_BACK`，审批与执行全程走 `store` 的 CAS 原子更新防重复点击；执行前依次过硬闸（`policy.check_proposal`，越界直接 FAILED）→ 写开关（默认关闭，开启后 120 分钟 TTL 自动失效，关闭时保持 APPROVED 可重试）→ `sha256(sid|campaign_id|target|action_type|date)` 幂等键；写前快照，写接口 500/业务异常立刻熔断关开关并支持 `rollback`，超时严禁重试、直接标 `PENDING_VERIFY` 待回查线上值；配套 `cortex_agent/evals/test_approval.py` 覆盖 E14 连续审批只执行一次、E15 500 熔断与快照回滚、E16 超时不重试。
+
 ### 修复
 
 - HTTP 服务管理默认识别当前监听端口。重复启动本服务会返回当前就绪状态。独立运行的 `cortex serve` 会先回复停止请求已受理，再结束当前监听。嵌入式服务由宿主控制，HTTP 请求不能关闭其他端口。
