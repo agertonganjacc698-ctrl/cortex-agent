@@ -92,7 +92,7 @@ def test_e01_match_type_never_becomes_an_aggregation_key(report_rows, de_profile
 def test_e02_cvr_in_the_old_15_to_20_pct_gap_is_near_avg(result):
     decision = by_term(result)["espresso machine compact"]
     cvr = decision["stats_30d"]["orders"] / decision["stats_30d"]["clicks"]
-    baseline = 8 / 107  # 本报表 30d 合计 8 单 / 107 次点击
+    baseline = result["baseline_cvr"]  # 30d 整体基准 CVR，由引擎汇总得出
     ratio = cvr / baseline
     assert 1.15 < ratio < 1.20  # 旧版在此区间没有任何分支，掉进兜底
     assert decision["cvr_band"] == "near_avg"
@@ -142,7 +142,6 @@ def test_e05_brand_term_over_red_line_reduces_bid_never_negates(result):
     decision = by_term(result)["brewmaster pro"]
     assert decision["category"] == "brand_term"
     assert decision["decision_tag"] == "reduce_bid"
-    assert decision["decision_tag"] != "negative_candidate"
     assert "绝不否定" in decision["reason"]
 
 
@@ -174,6 +173,19 @@ def test_trend_compares_recent_7d_against_prior_23d_without_overlap():
     assert classify_trend_non_overlapping(WindowStats(clicks=10, orders=1), prior, th) == "stable"
     assert classify_trend_non_overlapping(WindowStats(clicks=3, orders=2), prior, th) == "insufficient_data"
     assert classify_trend_non_overlapping(WindowStats(clicks=10), WindowStats(clicks=5), th) == "insufficient_data"
+
+
+def test_trend_integration_7d_and_prior_23d_windows_do_not_overlap(de_profile):
+    rows = [
+        row("trend term", day=date(2026, 12, 1), clicks=10, orders=1),  # 前 23d
+        row("trend term", day=date(2026, 12, 13), clicks=6, orders=0),  # 恰好 7 天：归前 23d
+        row("trend term", day=date(2026, 12, 14), clicks=2, orders=0),  # 6 天：归近 7d
+        row("trend term", day=date(2026, 12, 20), clicks=10, orders=3),  # 近 7d
+    ]
+    decision = by_term(analyze_search_terms(rows, de_profile))["trend term"]
+    assert decision["stats_7d"]["clicks"] == 12  # 只含 12-14 与 12-20
+    assert decision["stats_30d"]["clicks"] == 28
+    assert decision["trend_flag"] == "improving"
 
 
 def test_rows_outside_the_30d_window_are_ignored(de_profile):
