@@ -20,6 +20,8 @@
 
 - 新增 `cortex_agent/core/llm.py`：官方 OpenAI SDK 薄封装，按 `fast` / `smart` 分层路由，主模型失败自动降级一层 `fallback_model`；按 `usage` 累计单次与当日 Token 成本，超过 `max_cost_per_run` / `max_daily_cost` 或单次耗时上限立即抛出 `CostCircuitBreakerError` 并触发可选告警回调；配套 `cortex_agent/evals/test_llm.py` 覆盖 E17 单日超限停机且不再发起模型调用。审核补强：告警回调异常被隔离记录、不掩盖熔断错误；`usage` 同时兼容 SDK 对象与 dict；降级时按实际使用的 fallback 模型计价（未知模型按已知最高价保守计费）；显式关闭 SDK 默认重试，并在降级前校验剩余时限，避免总时限被放大。
 
+- 新增 `cortex_agent/core/policy.py`：用 pydantic v2 定义 `ActionProposal`（必填字段、四种写动作枚举、有限数值）与 `PolicyConfig` 强契约；`check_proposal` 按「负反馈冷却 → 保护词 → 幅度」顺序执行资金硬闸，`max_change_pct`（小数 0.20）与 `change_pct`（百分数）正确换算，越界统一返回带 `fix_hint` 的结构化信封；配套 `cortex_agent/evals/test_policy.py` 覆盖 E06 单次降价 -30% 拦死与 E07 否定受保护核心词硬拦并提示 observe / 小幅 adjust_bid。
+
 ### 修复
 
 - HTTP 服务管理默认识别当前监听端口。重复启动本服务会返回当前就绪状态。独立运行的 `cortex serve` 会先回复停止请求已受理，再结束当前监听。嵌入式服务由宿主控制，HTTP 请求不能关闭其他端口。

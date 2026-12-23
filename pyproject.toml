@@ -54,6 +54,8 @@ dependencies = [
     "httpx>=0.27",
     # core/llm.py 只用官方 SDK 调模型（分层路由 + 成本熔断），不手搓 HTTP。
     "openai>=1.50.0",
+    # core/policy.py 的 ActionProposal / PolicyConfig 强契约（pydantic v2 API）。
+    "pydantic>=2.7.0",
     "prompt_toolkit>=3.0",
     "Pygments>=2.17",
     "cryptography>=42",
