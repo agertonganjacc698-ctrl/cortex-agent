@@ -13,6 +13,8 @@ from __future__ import annotations
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 _Q4 = Decimal("0.0001")
+# 金额量级上限：超过后 quantize 会超出 Decimal 上下文精度并抛 InvalidOperation。
+_MAX_ABS = Decimal("1e12")
 
 # 比例字段合法区间 (下界, 上界, 上界是否开区间)；小数语义：0.15 即 15%。
 _RANGES = {
@@ -40,6 +42,8 @@ def _parse(field: str, raw: object) -> tuple[Decimal | None, dict | None]:
         return None, _error(field, f"无法解析为数字（{raw!r}）", f"传入 {field} 的数值，例如 0.15")
     if not number.is_finite():
         return None, _error(field, "必须是有限数字", f"传入有限的 {field} 数值，不接受 NaN / Infinity")
+    if abs(number) > _MAX_ABS:
+        return None, _error(field, "数量级过大", f"{field} 绝对值需 <= 1e12，请检查是否误传了超大数")
     return number, None
 
 
@@ -90,17 +94,20 @@ def calc_profit(
     unit_profit = price * keep - referral_fee - product_cost
     ad_cost = price * values["target_acos"]
 
-    return {
-        "ok": True,
-        "product_price": _q4(price),
-        "referral_fee": _q4(referral_fee),
-        "product_cost": _q4(product_cost),
-        "unit_profit": _q4(unit_profit),
-        "profit_margin": _q4(unit_profit / price),
-        "breakeven_acos": _q4(unit_profit / price),
-        "target_acos": _q4(values["target_acos"]),
-        "ad_cost_per_unit": _q4(ad_cost),
-        "target_profit_after_ads": _q4(unit_profit - ad_cost),
-        "return_rate": _q4(values["return_rate"]),
-        "is_profitable": unit_profit > 0,
+    metrics = {
+        "product_price": price,
+        "referral_fee": referral_fee,
+        "product_cost": product_cost,
+        "unit_profit": unit_profit,
+        "profit_margin": unit_profit / price,
+        "breakeven_acos": unit_profit / price,
+        "target_acos": values["target_acos"],
+        "ad_cost_per_unit": ad_cost,
+        "target_profit_after_ads": unit_profit - ad_cost,
+        "return_rate": values["return_rate"],
     }
+    try:
+        rounded = {field: _q4(value) for field, value in metrics.items()}
+    except InvalidOperation:
+        return _error("product_price", "数值量级超出可计算范围", "售价过小或金额过大导致比率溢出，请传入常规美元金额")
+    return {"ok": True, **rounded, "is_profitable": rounded["unit_profit"] > 0}

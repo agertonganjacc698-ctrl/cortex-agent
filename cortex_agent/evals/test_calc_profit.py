@@ -181,3 +181,35 @@ def test_loss_making_unit_has_negative_margin_and_breakeven_but_no_crash():
     assert d(result["profit_margin"]) == Decimal("-499.15")
     assert d(result["breakeven_acos"]) == Decimal("-499.15")
     assert result["is_profitable"] is False
+
+
+# ---- 极端量级：绝不抛 decimal.InvalidOperation --------------------------------
+
+@pytest.mark.parametrize("price", [1e30, Decimal("1e30"), 10**400])
+def test_extreme_price_magnitude_returns_error_not_exception(price):
+    result = calc_profit(price, 5.0, 1.0, 2.0, 0.15)
+    assert result["ok"] is False
+    assert "product_price" in result["error"]
+    assert result["fix_hint"]
+    assert "unit_profit" not in result
+
+
+def test_tiny_price_ratio_overflow_returns_error_not_exception():
+    result = calc_profit(Decimal("1e-400"), 5.0, 0, 0, 0)
+    assert result["ok"] is False
+    assert result["fix_hint"]
+    assert "unit_profit" not in result
+
+
+# ---- 取整口径：is_profitable 与展示的 4 位小数 unit_profit 一致 --------------
+
+def test_is_profitable_matches_displayed_rounded_unit_profit():
+    result = assert_valid(calc_profit(1e-9, 0, 0, 0, 0))
+    assert result["unit_profit"] == 0.0
+    assert result["is_profitable"] is False
+
+
+def test_rounding_is_half_up_at_exact_tie():
+    result = assert_valid(calc_profit(1, 0, 0, 0, 0.12345))
+    # 0.12345 恰为 tie：HALF_UP -> 0.1235；HALF_EVEN 或截断会得到 0.1234
+    assert d(result["referral_fee"]) == Decimal("0.1235")
