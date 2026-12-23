@@ -86,7 +86,6 @@ def test_e18_ten_day_old_report_is_stale_and_blocks_realtime_bid_adjust(tmp_path
 def test_freshness_boundary_is_strictly_greater_than_seven_days(tmp_path, day, stale):
     path = write_csv(tmp_path, report(cn_row(day=day, clicks=12, spend=8.0)))
     result = load_search_term_csv(path, today=TODAY)
-
     assert result["stale"] is stale
     assert result["allow_realtime_bid_adjust"] is (not stale)
 
@@ -97,11 +96,9 @@ def test_chinese_and_english_header_aliases_are_mapped(tmp_path):
     cn = load_search_term_csv(write_csv(tmp_path, report(cn_row(term="咖啡机"))), today=TODAY)
     en = load_search_term_csv(write_csv(tmp_path, report(en_row(term="coffee machine"), header=EN_HEADER),
                                          name="en.csv"), today=TODAY)
-
     assert cn["mapped_columns"]["search_term"] == "客户搜索词"
     assert cn["rows"][0]["search_term"] == "咖啡机" and cn["rows"][0]["campaign_id"] == "C1"
-    assert en["mapped_columns"]["date"] == "Start Date"
-    assert en["mapped_columns"]["orders"] == "7 Day Total Orders (#)"
+    assert en["mapped_columns"]["date"] == "Start Date" and en["mapped_columns"]["orders"] == "7 Day Total Orders (#)"
     assert en["rows"][0]["report_date"] == "2026-12-20" and en["rows"][0]["clicks"] == 10
 
 
@@ -109,20 +106,16 @@ def test_bom_and_whitespace_in_headers_are_cleaned(tmp_path):
     raw = "\ufeff 日期 , 客户搜索词 , 点击量 , 花费 \n2026-12-20,neck fan,3,1.50\n"
     path = tmp_path / "bom.csv"
     path.write_bytes(raw.encode("utf-8"))  # 显式 BOM + 表头空白
-
     result = load_search_term_csv(path, today=TODAY)
-    assert result["ok"] is True
-    assert result["mapped_columns"]["date"] == " 日期 "
+    assert result["ok"] is True and result["mapped_columns"]["date"] == " 日期 "
     assert result["rows"][0]["search_term"] == "neck fan"
 
 
 def test_numeric_cells_strip_commas_currency_and_percent_and_treat_dashes_as_zero(tmp_path):
     header = "日期,客户搜索词,展示量,点击量,花费,7天总订单数(#),7天总销售额,点击率 (CTR)\n"
     path = write_csv(tmp_path, header + '2026-12-20,neck fan,"1,000","$1,234","€12.50",--,,2.5%\n')
-
     row = load_search_term_csv(path, today=TODAY)["rows"][0]
-    assert row["impressions"] == 1000
-    assert row["clicks"] == 1234
+    assert row["impressions"] == 1000 and row["clicks"] == 1234
     assert row["spend"] == 12.5
     assert row["orders"] == 0 and row["sales"] == 0.0 and row["ctr"] == 2.5
 
@@ -131,29 +124,23 @@ def test_common_date_formats_are_parsed_and_bad_dates_are_skipped(tmp_path):
     rows = (cn_row(day="2026/12/20", term="a") + cn_row(day="12/20/2026", term="b")
             + cn_row(day="not-a-date", term="c"))
     result = load_search_term_csv(write_csv(tmp_path, report(rows)), today=TODAY)
-
-    assert [r["report_date"] for r in result["rows"]] == ["2026-12-20", "2026-12-20"]
-    assert result["row_count"] == 2
+    assert [r["report_date"] for r in result["rows"]] == ["2026-12-20", "2026-12-20"] and result["row_count"] == 2
     assert any("日期无法解析" in w for w in result["warnings"])
 
 
 def test_missing_core_fields_return_structured_error(tmp_path):
     path = write_csv(tmp_path, "日期,客户搜索词,点击量\n2026-12-20,neck fan,3\n")
     result = load_search_term_csv(path, today=TODAY)
-
     assert result["ok"] is False
     assert "spend" in result["error"]
-    assert result["fix_hint"]
-    assert "rows" not in result
+    assert result["fix_hint"] and "rows" not in result
 
 
 def test_gb18030_report_falls_back_from_utf8(tmp_path):
     text = report(*(cn_row(term="便携式颈挂风扇", clicks=12, spend=8.0) for _ in range(4)))
     path = write_csv(tmp_path, text, encoding="gb18030")
     result = load_search_term_csv(path, today=TODAY)
-
-    assert result["ok"] is True
-    assert result["encoding"] != "utf-8-sig"
+    assert result["ok"] is True and result["encoding"] != "utf-8-sig"
     assert result["rows"][0]["search_term"] == "便携式颈挂风扇"
 
 
@@ -171,10 +158,8 @@ def test_two_or_more_consecutive_zero_days_raise_a_gap_alert(tmp_path):
     path = write_csv(tmp_path, report(zero_day("2026-12-18"), zero_day("2026-12-19"),
                                       zero_day("2026-12-20"), active_day("2026-12-21")))
     result = load_search_term_csv(path, today=TODAY)
-
     gap = next(a for a in result["alerts"] if a["code"] == "zero_traffic_gap")
-    assert gap["days"] == 3
-    assert gap["dates"] == ["2026-12-18", "2026-12-19", "2026-12-20"]
+    assert gap["days"] == 3 and gap["dates"] == ["2026-12-18", "2026-12-19", "2026-12-20"]
 
 
 def test_single_or_non_consecutive_zero_days_do_not_alert(tmp_path):
@@ -187,13 +172,26 @@ def test_single_or_non_consecutive_zero_days_do_not_alert(tmp_path):
         assert "zero_traffic_gap" not in codes
 
 
+def test_exactly_two_consecutive_zero_days_alert_but_a_missing_middle_day_does_not(tmp_path):
+    two = write_csv(tmp_path, report(zero_day("2026-12-18"), zero_day("2026-12-19"), active_day("2026-12-20")), name="two.csv")
+    hole = write_csv(tmp_path, report(zero_day("2026-12-18"), zero_day("2026-12-20")), name="hole.csv")
+    gap = next(a for a in load_search_term_csv(two, today=TODAY)["alerts"] if a["code"] == "zero_traffic_gap")
+    assert gap["days"] == 2
+    assert "zero_traffic_gap" not in [a["code"] for a in load_search_term_csv(hole, today=TODAY)["alerts"]]
+
+
 def test_48h_attribution_reminder_is_always_attached(tmp_path):
     fresh = load_search_term_csv(write_csv(tmp_path, report(cn_row())), today=TODAY)
     stale = load_search_term_csv(write_csv(tmp_path, report(cn_row(day="2026-12-01")), name="old.csv"), today=TODAY)
 
     for result in (fresh, stale):
-        assert result["attribution_delay_hours"] == 48
-        assert "48" in result["reminder"] and "否词" in result["reminder"]
+        assert result["attribution_delay_hours"] == 48 and "48" in result["reminder"] and "否词" in result["reminder"]
+
+
+def test_future_dated_report_is_flagged_not_silently_fresh(tmp_path):
+    result = load_search_term_csv(write_csv(tmp_path, report(cn_row(day="2026-12-30"))), today=TODAY)
+
+    assert next(a for a in result["alerts"] if a["code"] == "future_date")["days_old"] == -7
 
 
 # ---- main.py 全链路 smoke ---------------------------------------------------
@@ -219,6 +217,14 @@ def test_main_pipeline_writes_passed_and_blocked_proposals(tmp_path):
     assert "cheap tea kettle" in first_user
 
 
+@pytest.mark.parametrize("override", [{"product_price": True}, {"brand_tokens": "mybrand"}, {"core_tokens": ["ok", 3]}])
+def test_profile_rejects_bool_price_and_non_string_tokens(tmp_path, override):
+    result = run_pipeline(write_csv(tmp_path, report(cn_row())), profile_path=write_profile(tmp_path, **override),
+                          db_path=tmp_path / "c.db", offline=True, today=TODAY)
+
+    assert result["ok"] is False and result["fix_hint"]
+
+
 def test_stale_report_blocks_every_proposal_including_bid_adjust(tmp_path):
     llm = FakeLLM("复核完成。")
     result = run_pipeline(write_csv(tmp_path, SMOKE_CSV), profile_path=write_profile(tmp_path),
@@ -239,7 +245,7 @@ def test_cli_defaults_to_dry_run_and_live_is_explicit():
     assert parser.parse_args(["--csv", "x.csv", "--live"]).dry_run is False
 
 
-def test_cli_returns_nonzero_with_structured_error_not_traceback(tmp_path, capsys):
+def test_cli_returns_nonzero_with_structured_error_not_traceback(tmp_path, capsys, monkeypatch):
     assert main(["--csv", str(tmp_path / "missing.csv"), "--offline"]) == 2
     err = capsys.readouterr().err
     assert "fix_hint" in err and "Traceback" not in err
@@ -248,6 +254,14 @@ def test_cli_returns_nonzero_with_structured_error_not_traceback(tmp_path, capsy
     bad_profile.write_text("{}", encoding="utf-8")
     csv_path = write_csv(tmp_path, report(cn_row()))
     assert main(["--csv", str(csv_path), "--profile", str(bad_profile), "--offline"]) == 2
+
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")
+    assert main(["--csv", str(csv_path), "--profile", str(write_profile(tmp_path)), "--offline",
+                 "--output", str(blocker / "out.jsonl"), "--db", str(tmp_path / "c.db")]) == 2
+    monkeypatch.setattr("cortex_agent.main.run_pipeline", lambda *a, **k: 1 / 0)
+    assert main(["--csv", str(csv_path)]) == 2
+    assert "Traceback" not in capsys.readouterr().err
 
 
 def test_cli_offline_run_succeeds_and_writes_jsonl(tmp_path, capsys):
@@ -261,12 +275,19 @@ def test_cli_offline_run_succeeds_and_writes_jsonl(tmp_path, capsys):
     assert len(read_jsonl(out)) == 3
 
 
+def test_default_profile_and_output_resolve_from_any_cwd(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)  # 不污染真实 tmp/：默认 --output/--db 都落在临时 cwd 下
+    assert main(["--csv", str(write_csv(tmp_path, SMOKE_CSV)), "--offline", "--today", "2026-12-23"]) == 0
+
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["profile"] == "B09X7K2M1P" and (tmp_path / "tmp" / "proposals.jsonl").exists()
+
+
 # ---- Skill 卡 --------------------------------------------------------------
 
 def test_negative_keyword_skill_card_matches_the_template():
     text = SKILL_CARD.read_text(encoding="utf-8")
     lines = text.splitlines()
-
     assert len(lines) <= 30
     assert lines[0] == "---" and "---" in lines[1:]
     front = text.split("---")[1]

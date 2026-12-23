@@ -1,6 +1,7 @@
 """亚马逊搜索词 CSV 适配层：编码回退、表头别名、数值清洗与新鲜度体检。
 
 失败一律返回 {"ok": False, "error", "fix_hint"}，绝不抛原始异常；非法数值保守按 0 并记 warning。
+百分比字段（ctr/cvr/acos）按百分点存（15% → 15.0），roas 是倍数，消费方需自行换算。
 最新数据日期距今 >7 天才算 stale（恰好 7 天不算），stale 拒绝实时调价；始终提醒 48h 归因延迟。
 """
 from __future__ import annotations
@@ -83,12 +84,10 @@ def map_headers(raw_headers: list[str]) -> dict[str, str]:
             lookup.setdefault(_clean(raw).lower(), raw)
     mapping, used = {}, set()
     for canonical, aliases in FIELD_ALIASES.items():
-        for alias in aliases:
-            raw = lookup.get(alias.lower())
-            if raw is not None and raw not in used:
-                mapping[canonical] = raw
-                used.add(raw)
-                break
+        raw = next((lookup[a.lower()] for a in aliases if a.lower() in lookup and lookup[a.lower()] not in used), None)
+        if raw is not None:
+            mapping[canonical] = raw
+            used.add(raw)
     return mapping
 
 
@@ -135,8 +134,7 @@ def _normalize_row(raw: dict, header_to_field: dict[str, str], row_no: int,
     row["campaign_id"] = row["campaign_id"] or row["campaign_name"] or "UNKNOWN"
     row.update({field: _to_number(cells.get(field), field, row_no, warnings)
                 for field in NUMERIC_FIELDS if field in mapping})
-    for field in ("impressions", "clicks", "orders"):
-        row[field] = int(round(row.get(field, 0)))
+    row.update({field: int(round(row.get(field, 0))) for field in ("impressions", "clicks", "orders")})
     row["spend"], row["sales"] = float(row.get("spend", 0.0)), float(row.get("sales", 0.0))
     return row
 
@@ -145,15 +143,12 @@ def _zero_gap_runs(by_day: dict[date, dict]) -> list[list[date]]:
     zero_days = sorted(day for day, stats in by_day.items()
                        if stats["clicks"] == stats["spend"] == stats["orders"] == 0)
     runs: list[list[date]] = []
-    current: list[date] = []
     for day in zero_days:
-        if current and (day - current[-1]).days == 1:
-            current.append(day)
+        if runs and (day - runs[-1][-1]).days == 1:
+            runs[-1].append(day)
         else:
-            if len(current) >= ZERO_GAP_MIN_DAYS:
-                runs.append(current)
-            current = [day]
-    return runs + ([current] if len(current) >= ZERO_GAP_MIN_DAYS else [])
+            runs.append([day])
+    return [run for run in runs if len(run) >= ZERO_GAP_MIN_DAYS]
 
 
 def _freshness(rows: list[dict], today: date) -> dict:
@@ -167,6 +162,10 @@ def _freshness(rows: list[dict], today: date) -> dict:
     days_old = (today - (latest := max(by_day))).days
     stale = days_old > STALE_AFTER_DAYS
     alerts: list[dict] = []
+    if days_old < 0:  # 未来日期不判过期，但绝不静默当新鲜数据
+        alerts.append({"code": "future_date", "severity": "warning", "latest_date": latest.isoformat(), "days_old": days_old,
+                       "message": f"最新数据日期 {latest.isoformat()} 晚于基准日 {today.isoformat()}，请核对时区或报表日期。",
+                       "fix_hint": "确认报表日期列与系统时区；未来日期不能作为新鲜度依据。"})
     if stale:
         alerts.append({
             "code": "stale_report", "severity": "error", "latest_date": latest.isoformat(),
@@ -182,9 +181,7 @@ def _freshness(rows: list[dict], today: date) -> dict:
             "message": f"连续 {len(run)} 天全 0 断流（{run[0].isoformat()} ~ {run[-1].isoformat()}），请核对称量与报表完整性。",
             "fix_hint": "确认真实断流还是导出缺失；断流期间不要据此做否词或放量。",
         })
-    reminder = REMINDER
-    if stale:
-        reminder = f"{REMINDER} 当前报表已过期（{days_old} 天），已拒绝实时调价。"
+    reminder = REMINDER if not stale else f"{REMINDER} 当前报表已过期（{days_old} 天），已拒绝实时调价。"
     return {"latest_date": latest.isoformat(), "stale": stale, "days_old": days_old,
             "allow_realtime_bid_adjust": not stale, "alerts": alerts, "reminder": reminder}
 
