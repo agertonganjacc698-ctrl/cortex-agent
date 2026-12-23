@@ -44,6 +44,9 @@ def test_e11_not_broken_works_great_is_never_high_risk():
         "It wasn't broken, works great.",
         "I have never broken it.",
         "It arrived without broken parts.",
+        "It wasn't yet broken.",
+        "It isn't yet broken.",
+        "It is not yet broken.",
     ],
 )
 def test_e11_negation_within_three_words_suppresses_defect(sentence):
@@ -55,6 +58,21 @@ def test_e11_negation_beyond_three_word_window_still_reports():
     result = good_listing(reviews="No doubt at all it is broken.")
     assert review_risks(result)
     assert review_risks(result)[0]["level"] == "high"
+
+
+def test_e11_window_and_comma_boundaries():
+    assert review_risks(good_listing(reviews="It is not a b broken.")) == []
+    assert review_risks(good_listing(reviews="It is not a b c broken."))
+    assert review_risks(good_listing(reviews="It isn't a b broken.")) == []
+    assert review_risks(good_listing(reviews="It isn’t a b c broken."))
+    assert review_risks(good_listing(reviews="No instructions, broken handle."))
+    assert review_risks(good_listing(reviews="not waterproof, broken screen"))
+
+
+def test_e11_contraction_negations_suppress():
+    for sentence in ("It doesn't have broken parts.", "It didn't come broken.", "It can't be broken.",
+                     "It won't be broken.", "It hasn't been broken."):
+        assert review_risks(good_listing(reviews=sentence)) == []
 
 
 def test_e11_plain_defect_comment_is_reported():
@@ -108,6 +126,12 @@ def test_chinese_contrast_clause_resets_negation_scope():
     assert review_risks(result)
 
 
+def test_chinese_negation_distance_window_and_double_negation():
+    assert review_risks(good_listing(reviews="本来没有期待结果用了三天就坏了"))
+    assert review_risks(good_listing(reviews="不是没有质量差"))
+    assert review_risks(good_listing(reviews="没有破损")) == []
+
+
 # ---- 词边界：car 绝不命中 scarf ---------------------------------------------
 
 
@@ -122,6 +146,17 @@ def test_word_boundary_car_matches_real_word():
     result = audit(title="Car phone mount", bullets="Fits dashboard.", search_terms=["car"])
     assert result["coverage"][0]["matched"] == ["car"]
     assert result["coverage"][0]["coverage"] == 1.0
+    assert audit(title="car手机支架", bullets="Sturdy.", search_terms=["car"])["coverage"][0]["matched"] == ["car"]
+
+
+def test_accented_words_are_not_broken_by_word_boundary():
+    assert audit(title="Café corner", bullets="Nice.", search_terms=["café"])["coverage"][0]["matched"] == ["café"]
+    assert audit(title="Das Büro ist klein", bullets="Nice.", search_terms=["Büro"])["coverage"][0]["matched"] == ["büro"]
+
+
+def test_search_terms_set_is_sorted_deterministically():
+    result = audit(title=GOOD_TITLE, bullets=GOOD_BULLETS, aplus=GOOD_APLUS, search_terms={"wireless charger", "car mount"})
+    assert [row["term"] for row in result["coverage"]] == ["car mount", "wireless charger"]
 
 
 # ---- 正常覆盖逻辑 -----------------------------------------------------------

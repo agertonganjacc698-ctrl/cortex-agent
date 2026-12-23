@@ -1,9 +1,8 @@
 """amazon/rules_listing.py — Listing 与差评词边界审计（纯标准库 re + dataclasses，零外部依赖）。
 
-- audit 永不抛异常；search_terms 为空或缺少 title / bullets 时 risk_level="high" 并列出缺失字段，绝不输出“覆盖尚可”。
-- 英文关键词与缺陷词一律 \\b 词边界匹配；缺陷词前 3 个词内有否定词则不计风险（"not broken" 不误报 high）。
-- 中文按标点/空白切句，句内缺陷词前有否定词（没有/并不/不会/不是）同样不计风险。
-- 返回 risk_level / missing_fields / risks / coverage / gaps / tasks / ad_guidance 结构化 dict；render 提供可读输出。
+- audit 永不抛异常；search_terms 为空或缺少 title / bullets 时 risk_level="high" 并列出缺失字段。
+- 英文缺陷词前 3 个词内有否定词不计风险（not yet 不算转折）；中文只看缺陷词前 6 字内单个否定词。
+- 返回 risk_level / risks / coverage / gaps / tasks / ad_guidance 结构化 dict；render 提供可读输出。
 """
 
 from __future__ import annotations
@@ -13,10 +12,12 @@ from dataclasses import dataclass
 from typing import Any
 
 _CJK = re.compile(r"[\u4e00-\u9fff]")
-_WORD = re.compile(r"[a-z0-9]+(?:[+'’.-][a-z0-9]+)*")
-_EN_CLAUSE = re.compile(r"[.!?;:\n]+|\b(?:but|however|yet|although|though)\b")
+_WORD = re.compile(r"[a-z0-9\u00c0-\u024f]+(?:[+'’.-][a-z0-9\u00c0-\u024f]+)*")
+_EN_CLAUSE = re.compile(r"[.!?;:,\n]+|\b(?:but|however|yet|although|though)\b")
+_NOT_YET = re.compile(r"\b(not|never|isn'?t|wasn'?t)\s+yet\b")
 _ZH_CLAUSE = re.compile(r"[。！？；，、,.!?;\s]+|但是|不过|可是|然而|但|却")
-_EN_NEGATIONS = frozenset({"not", "no", "never", "isn't", "wasn't", "without", "isnt", "wasnt"})
+_EN_NEGATIONS = frozenset({"not", "no", "never", "without", "isn't", "wasn't", "isnt", "wasnt",
+                           "don't", "doesn't", "didn't", "hasn't", "can't", "won't"})
 _ZH_NEGATIONS = ("没有", "并不", "不会", "不是")
 _EN_DEFECTS = ("broken", "defective", "damaged", "leaks", "poor quality", "doesn't work", "not working", "not work")
 _ZH_DEFECTS = ("质量差", "不耐用", "坏了", "破损", "漏水", "无法使用")
@@ -56,13 +57,8 @@ def _text(value: object) -> str:
 
 
 def _terms(value: object) -> list[str]:
-    items = [value] if isinstance(value, str) else value if isinstance(value, (list, tuple, set)) else []
-    out: list[str] = []
-    for item in items:
-        cleaned = item.strip() if isinstance(item, str) else ""
-        if cleaned and cleaned not in out:
-            out.append(cleaned)
-    return out
+    items = [value] if isinstance(value, str) else sorted(value, key=str) if isinstance(value, set) else list(value) if isinstance(value, (list, tuple)) else []
+    return list(dict.fromkeys(item.strip() for item in items if isinstance(item, str) and item.strip()))
 
 
 def _number(value: object) -> float | None:
@@ -86,10 +82,10 @@ def _tokens(text: str) -> tuple[str, ...]:
 
 
 def _present(token: str, text_low: str) -> bool:
-    # 英文/数字必须词边界；中文无词边界概念，按子串。
+    # 中文无词边界，按子串；英文用 ASCII 边界，兼容 "car手机支架" 又不命中 scarf。
     if _CJK.search(token):
         return token in text_low
-    return re.search(rf"\b{re.escape(token)}\b", text_low) is not None
+    return re.search(rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])", text_low) is not None
 
 
 def _coverage(terms: list[str], text: str) -> tuple[Coverage, ...]:
@@ -103,7 +99,8 @@ def _coverage(terms: list[str], text: str) -> tuple[Coverage, ...]:
 
 def _review_hits(reviews: str) -> list[str]:
     hits: list[str] = []
-    for clause in _EN_CLAUSE.split(reviews.replace("’", "'").lower()):
+    text = _NOT_YET.sub(r"\1", reviews.replace("’", "'").lower())
+    for clause in _EN_CLAUSE.split(text):
         for term in _EN_DEFECTS:
             for match in re.finditer(rf"\b{re.escape(term)}\b", clause):
                 window = _WORD.findall(clause[: match.start()])[-3:]
@@ -112,7 +109,7 @@ def _review_hits(reviews: str) -> list[str]:
     for clause in _ZH_CLAUSE.split(reviews):
         for term in _ZH_DEFECTS:
             index = clause.find(term)
-            if index >= 0 and not any(neg in clause[:index] for neg in _ZH_NEGATIONS):
+            if index >= 0 and sum(map(clause[max(0, index - 6):index].count, _ZH_NEGATIONS)) != 1:
                 hits.append(term)
     return list(dict.fromkeys(hits))
 
