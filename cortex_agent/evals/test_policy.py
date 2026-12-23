@@ -1,10 +1,11 @@
 """Card 04：core/policy.py 的 TDD 回归测试。
 
-覆盖四件事：
-- Pydantic 强契约：必填字段、action_type 合法枚举、非法数值被拒；
+覆盖五件事：
+- Pydantic 强契约：必填字段、action_type 合法枚举、非法数值被拒、实例不可变；
 - E06 幅度硬闸：单次降价 -30% 在写开关之前被拦死，并提示缩小幅度；
 - E07 保护词硬闸：否定受保护核心词被硬拦，并给出 observe / 小幅 adjust_bid 替代；
-- 放行面：合法幅度、非保护词、非冷却期必须放行；冷却期与大小写匹配单独锁定。
+- 放行面：合法幅度、非保护词、非冷却期必须放行；冷却期与大小写匹配单独锁定；
+- ACI 防呆：非法 protected_terms / 非有限数值永远返回结构化信封，绝不抛 Traceback。
 """
 from __future__ import annotations
 
@@ -178,3 +179,117 @@ def test_invalid_proposal_returns_structured_aci_error_instead_of_traceback():
     assert result["ok"] is False
     assert result["error"]
     assert "action_type" in result["fix_hint"]
+
+
+# ---- 实例不可变：构造后再改字段不能绕过幅度闸 -------------------------------
+
+def test_action_proposal_rejects_post_construction_mutation():
+    proposal = make_proposal()
+    with pytest.raises(ValidationError):
+        proposal.change_pct = float("nan")
+    assert proposal.change_pct == pytest.approx(-16.67)
+
+
+def test_policy_config_rejects_post_construction_mutation():
+    policy = PolicyConfig(max_change_pct=0.20)
+    with pytest.raises(ValidationError):
+        policy.max_change_pct = float("nan")
+    assert check_proposal(make_proposal(change_pct=-30.0), policy, PROTECTED)["ok"] is False
+
+
+def test_frozen_proposal_cannot_be_loosened_after_the_fact():
+    proposal = make_proposal(change_pct=-30.0)
+    with pytest.raises(ValidationError):
+        proposal.change_pct = 0.0
+    assert check_proposal(proposal, POLICY, PROTECTED)["ok"] is False
+
+
+# ---- 非有限数值与 policy 上界 ----------------------------------------------
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_dict_proposal_with_non_finite_change_pct_is_rejected_with_envelope(bad):
+    result = check_proposal(proposal_data(change_pct=bad), {"max_change_pct": 0.20}, PROTECTED)
+
+    assert result["ok"] is False
+    assert result["error"]
+    assert "change_pct" in result["fix_hint"]
+
+
+@pytest.mark.parametrize("bad", [0, -0.1, 1.01, float("nan"), float("inf")])
+def test_policy_config_rejects_change_limit_outside_the_unit_interval(bad):
+    with pytest.raises(ValidationError):
+        PolicyConfig(max_change_pct=bad)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_dict_policy_with_non_finite_limit_is_rejected_with_envelope(bad):
+    result = check_proposal(make_proposal(change_pct=-5.0), {"max_change_pct": bad}, PROTECTED)
+
+    assert result["ok"] is False
+    assert result["error"]
+    assert "max_change_pct" in result["fix_hint"]
+
+
+# ---- 保护词归一化：分隔符、复合拼写与空白 -----------------------------------
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "portable-neck-fan for travel",
+        "PORTABLE_NECK_FAN",
+        "portable neck, fan",
+        "portable neckfan",
+        "neckfan",
+        "neck, fan",
+        "Portable   Neck\tFan",
+    ],
+)
+def test_protected_terms_match_across_separators_and_whitespace(target):
+    proposal = make_proposal(action_type="add_negative_exact", target=target, change_pct=-5.0)
+    result = check_proposal(proposal, POLICY, PROTECTED)
+
+    assert result["ok"] is False
+    assert "protected" in result["error"]
+
+
+@pytest.mark.parametrize("term", ["Portable-Neck_Fan", "portableneckfan", "neck,fan"])
+def test_protected_term_spellings_are_normalized_too(term):
+    proposal = make_proposal(
+        action_type="add_negative_exact", target="Portable Neck Fan", change_pct=-5.0
+    )
+
+    assert check_proposal(proposal, POLICY, [term])["ok"] is False
+
+
+@pytest.mark.parametrize("target", ["memory foam neck pillow", "portable air conditioner"])
+def test_protected_terms_do_not_match_unrelated_words(target):
+    proposal = make_proposal(action_type="add_negative_exact", target=target, change_pct=-5.0)
+
+    assert check_proposal(proposal, POLICY, PROTECTED)["ok"] is True
+
+
+# ---- protected_terms 类型兜底 ----------------------------------------------
+
+def test_none_protected_terms_is_normalized_to_empty():
+    proposal = make_proposal(action_type="add_negative_exact", target="neck fan", change_pct=-5.0)
+
+    assert check_proposal(proposal, POLICY, None) == {"ok": True, "error": "", "fix_hint": ""}
+
+
+def test_single_string_protected_terms_is_treated_as_one_term():
+    proposal = make_proposal(action_type="add_negative_exact", target="neck fan", change_pct=-5.0)
+    result = check_proposal(proposal, POLICY, "neck fan")
+
+    assert result["ok"] is False
+    assert "protected" in result["error"]
+
+
+@pytest.mark.parametrize("bad", [123, [123], [None], {"neck fan": True}, object()])
+def test_invalid_protected_terms_returns_structural_aci_envelope(bad):
+    proposal = make_proposal(action_type="add_negative_exact", target="neck fan", change_pct=-5.0)
+    result = check_proposal(proposal, POLICY, bad)
+
+    assert set(result) == {"ok", "error", "fix_hint"}
+    assert result["ok"] is False
+    assert result["error"]
+    assert result["fix_hint"]
