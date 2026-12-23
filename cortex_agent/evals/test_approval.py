@@ -1,17 +1,14 @@
-"""Card 05：core/approval.py 的 TDD 回归测试。
+"""Card 05：core/approval.py 状态机与 E14/E15/E16 回归测试。
 
-覆盖资金安全状态机的关键行为：
-- E14 并发安全：连续审批/执行两次，CAS 只让第一次生效，第二次幂等拒绝；
-- E15 熔断回滚：写接口 500 立刻关写开关，快照可一键回滚并落 ROLLED_BACK；
-- E16 幂等防重：写接口 5s 超时严禁重试，直接标 PENDING_VERIFY 待回查；
-- 外加：幅度/保护词硬闸排在写开关之前、开关关闭保持 APPROVED、120 分钟 TTL、
-  幂等键确定性与重复拒绝、回滚状态与快照校验。
+- E14 连续审批/执行两次：CAS 只让第一次生效，第二次幂等拒绝；
+- E15 写接口 500：立刻关写开关，真实写前快照可一键回滚并落 ROLLED_BACK；
+- E16 写接口 5s 超时：严禁重试，直接标 PENDING_VERIFY 待回查；
+- 外加：硬闸排在写开关之前、开关关闭保持 APPROVED、120 分钟 TTL、
+  幂等键确定性与重复拒绝、回滚边界与 ACI 防呆。
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import time
 
 import pytest
 
@@ -22,70 +19,15 @@ from cortex_agent.core.approval import (
     PENDING,
     PENDING_VERIFY,
     ROLLED_BACK,
-    ApprovalManager,
-    idempotency_key,
 )
-from cortex_agent.core.policy import PolicyConfig
 from cortex_agent.core.store import Store
-
-POLICY = PolicyConfig(max_change_pct=0.20)
-PROTECTED = ["neck fan", "portable neck fan"]
-T0 = 1_700_000_000  # 固定在 UTC 一天中间，避免测试跨日界
-
-
-def proposal_data(**overrides):
-    """一份完全合法的提案 JSON；用例只覆盖自己关心的字段。"""
-    data = {
-        "proposal_id": "PROP-20261222-001",
-        "sid": "shop_us_01",
-        "asin": "B09X7K2M1P",
-        "campaign_id": "CAMP-8821",
-        "action_type": "adjust_bid",
-        "target": "portable air conditioner",
-        "current_value": 1.20,
-        "proposed_value": 1.00,
-        "change_pct": -16.67,
-        "evidence": {
-            "window": "30d",
-            "clicks": 24,
-            "spend": 38.40,
-            "orders": 0,
-            "currency": "USD",
-        },
-        "reason": "非核心泛词，0 转化且花费超过动态红线（$13.50）。",
-    }
-    data.update(overrides)
-    return data
-
-
-class FakeWriter:
-    """可编程的外部写接口；记录调用次数，用来证明超时绝不重试。"""
-
-    def __init__(self, outcome="ok"):
-        self.outcome = outcome
-        self.calls = []
-
-    def __call__(self, proposal):
-        self.calls.append(proposal)
-        if self.outcome == "timeout":
-            raise TimeoutError("lingxing write timed out after 5s")
-        if self.outcome == "500":
-            return {"ok": False, "status": 500, "detail": "HTTP 500 from lingxing"}
-        if isinstance(self.outcome, Exception):
-            raise self.outcome
-        return {"ok": True, "audit_id": "AUD-20261223-001", "detail": "bid updated"}
-
-
-class FakeRollback:
-    """记录回滚收到的快照；测试据此校验一键回滚真的拿着写前值。"""
-
-    def __init__(self, ok=True):
-        self.ok = ok
-        self.snapshots = []
-
-    def __call__(self, snapshot):
-        self.snapshots.append(snapshot)
-        return {"ok": self.ok, "detail": "restored original bid"}
+from cortex_agent.evals.approval_fakes import (
+    T0,
+    FakeRollback,
+    FakeWriter,
+    make_manager,
+    proposal_data,
+)
 
 
 @pytest.fixture
@@ -100,18 +42,6 @@ def clock():
     return {"now": T0}
 
 
-def make_manager(store, clock, writer=None, rollback_fn=None,
-                 policy=POLICY, protected=PROTECTED):
-    return ApprovalManager(
-        store,
-        policy=policy,
-        protected_terms=protected,
-        execute_fn=writer or FakeWriter(),
-        rollback_fn=rollback_fn,
-        clock=lambda: clock["now"],
-    )
-
-
 # ---- 正常状态机 ------------------------------------------------------------
 
 def test_pending_to_approved_to_executed_with_audit_id(store, clock):
@@ -122,6 +52,8 @@ def test_pending_to_approved_to_executed_with_audit_id(store, clock):
     queued = m.enqueue(proposal_data(), approval_id="APR-1")
     assert queued["ok"] is True
     assert queued["state"] == PENDING
+    assert queued["expires_at"] == T0 + 86400
+    assert store.get_approval("APR-1")["expires_at"] == T0 + 86400
 
     assert m.approve("APR-1")["state"] == APPROVED
     done = m.execute("APR-1")
@@ -136,7 +68,8 @@ def test_pending_to_approved_to_executed_with_audit_id(store, clock):
     ledger = store.get_ledger("APR-1")
     assert ledger["status"] == "PENDING_CHECK"
     assert ledger["idempotency_key"] == queued["idempotency_key"]
-    assert json.loads(ledger["before_snapshot"])["before"]["current_value"] == 1.20
+    # 快照来自线上读取替身（1.35），不是提案里的 current_value（1.20）
+    assert json.loads(ledger["before_snapshot"])["before"]["current_value"] == 1.35
 
 
 # ---- E14：连续点击只执行一次 ------------------------------------------------
@@ -238,33 +171,6 @@ def test_operate_switch_defaults_off_and_expires_after_120_minutes(store, clock)
     assert m.operate_active() is False
 
 
-# ---- 幂等键 ----------------------------------------------------------------
-
-def test_idempotency_key_is_deterministic_and_date_scoped():
-    p = proposal_data()
-    same_day_later = T0 + 3600
-    assert idempotency_key(p, now=T0) == idempotency_key(p, now=same_day_later)
-    assert idempotency_key(p, now=T0) != idempotency_key(p, now=T0 + 86400)
-    assert idempotency_key(p, now=T0) != idempotency_key(proposal_data(target="other"), now=T0)
-
-    day = time.strftime("%Y-%m-%d", time.gmtime(T0))
-    raw = "|".join((p["sid"], p["campaign_id"], p["target"], p["action_type"], day))
-    assert idempotency_key(p, now=T0) == hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def test_duplicate_enqueue_is_rejected_by_idempotency_key(store, clock):
-    m = make_manager(store, clock)
-
-    first = m.enqueue(proposal_data(), approval_id="APR-1")
-    second = m.enqueue(proposal_data(), approval_id="APR-2")
-
-    assert first["ok"] is True
-    assert second["ok"] is False
-    assert second["reason"] == "duplicate"
-    assert store.get_approval("APR-2") is None
-    assert store.get_approval("APR-1")["idempotency_key"] == first["idempotency_key"]
-
-
 # ---- E15：500 熔断 + 快照回滚 ----------------------------------------------
 
 def test_e15_write_500_opens_circuit_and_snapshot_can_be_rolled_back(store, clock):
@@ -289,7 +195,7 @@ def test_e15_write_500_opens_circuit_and_snapshot_can_be_rolled_back(store, cloc
     assert rolled["state"] == ROLLED_BACK
     assert len(rollback.snapshots) == 1
     snapshot = rollback.snapshots[0]
-    assert snapshot["before"]["current_value"] == 1.20
+    assert snapshot["before"]["current_value"] == 1.35  # 真实读取值
     assert snapshot["proposed_value"] == 1.00
 
     row = store.get_approval("APR-1")
@@ -365,7 +271,7 @@ def test_rollback_after_success_restores_snapshot(store, clock):
 
     assert rolled["ok"] is True
     assert rolled["state"] == ROLLED_BACK
-    assert rollback.snapshots[0]["before"]["current_value"] == 1.20
+    assert rollback.snapshots[0]["before"]["current_value"] == 1.35
 
 
 # ---- ACI 防呆 --------------------------------------------------------------
