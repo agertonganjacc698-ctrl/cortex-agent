@@ -24,79 +24,46 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKAGE_DIR = "cortex_agent"
 
 # 宪法红线配置
-MAX_FILE_LINES = 300
-MAX_LOOP_LINES = 200
-MAX_CORE_TOTAL_LINES = 900
-MAX_CORE_FILES = 5
-MAX_TOTAL_CODE_FILES = 20
+MAX_FILE_LINES, MAX_LOOP_LINES = 300, 200
+MAX_CORE_TOTAL_LINES, MAX_CORE_FILES, MAX_TOTAL_CODE_FILES = 900, 5, 20
 
 # 允许的 core/ 文件白名单
 CORE_WHITELIST = {"loop.py", "policy.py", "approval.py", "store.py", "llm.py"}
 
 # 示范代码特例豁免（原 reference_code/rules_ads.py 共 368 行）
-LINE_LIMIT_EXEMPTIONS = {
-    "cortex_agent/amazon/rules_ads.py": 400,
-}
+LINE_LIMIT_EXEMPTIONS = {"cortex_agent/amazon/rules_ads.py": 400}
 
 # 禁止出现的历史包袱文件名关键词（00_AGENTS_CONSTITUTION.md 第 2 条）
 FORBIDDEN_NAME_KEYWORDS = (
-    "code_agent",
-    "coder_agent",
-    "code_review",
-    "git_workflow",
-    "patcher",
-    "onnx_embedding",
-    "wordpiece",
-    "memory_vectors",
-    "memory_decay",
-    "mcp_pool",
-    "mcp_server",
+    "code_agent", "coder_agent", "code_review", "git_workflow", "patcher", "workspace",
+    "onnx_embedding", "wordpiece", "memory_vectors", "memory_decay", "mcp_pool", "mcp_server",
     "cortex_test_",
 )
 
 # 业务代码目录（参与行数、偷懒检查与核心文件数统计）
-CODE_DIRS = (
-    "cortex_agent/core",
-    "cortex_agent/amazon",
-    "cortex_agent/adapters",
-)
+CODE_DIRS = ("cortex_agent/core", "cortex_agent/amazon", "cortex_agent/adapters")
 
 # 目录白名单中的分层名（用于单向依赖检查）
 DEPENDENCY_LAYERS = ("core", "amazon", "adapters")
 
 # 禁止文件名扫描跳过的生成/运行时目录
 SCAN_SKIP_DIRS = {
-    ".git",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "tmp",
-    ".astra",
-    "build",
-    "dist",
-    ".pytest_cache",
+    ".git", ".venv", "venv", "__pycache__", "tmp", ".astra", "build", "dist", ".pytest_cache",
 }
 
 # Stage A 清理切片之前的旧路径豁免：旧模块与旧 tests/ 仍留在仓库中，
 # 尚未到删除切片（见 docs/refactor/01_CUT_AND_KEEP_MATRIX.md）。
 # 清理切片完成后必须删除本豁免表，让禁止文件名扫描覆盖全仓。
 LEGACY_STAGE_A_EXCLUDE = (
-    # 旧测试套件，仍指向旧模块
-    "tests/",
-    # 旧 ONNX 嵌入构建脚本
-    "scripts/build_onnx_embedding.py",
+    "tests/",  # 旧测试套件，仍指向旧模块
+    "scripts/build_onnx_embedding.py",  # 旧 ONNX 嵌入构建脚本
     # 尚未迁移/裁掉的顶层旧模块
-    "cortex_agent/code_agent.py",
-    "cortex_agent/coder_agent.py",
-    "cortex_agent/code_review.py",
-    "cortex_agent/git_workflow.py",
-    "cortex_agent/patcher.py",
-    "cortex_agent/onnx_embedding.py",
-    "cortex_agent/wordpiece.py",
-    "cortex_agent/memory_vectors.py",
-    "cortex_agent/memory_decay.py",
-    "cortex_agent/mcp_pool.py",
-    "cortex_agent/mcp_server.py",
+    "cortex_agent/code_agent.py", "cortex_agent/coder_agent.py", "cortex_agent/code_review.py",
+    "cortex_agent/git_workflow.py", "cortex_agent/patcher.py",
+    "cortex_agent/workspace.py",  # 旧工作区模块；清理切片时删除并移除本条
+    "cortex_agent/onnx_embedding.py", "cortex_agent/wordpiece.py",
+    "cortex_agent/memory_vectors.py", "cortex_agent/memory_decay.py",
+    "cortex_agent/mcp_pool.py", "cortex_agent/mcp_server.py",
 )
 
 # 弱模型典型偷懒注释特征
@@ -109,16 +76,16 @@ LAZY_COMMENT_PATTERNS = (
 )
 
 
-def iter_python_files(root: Path, subdirs: tuple[str, ...]) -> list[Path]:
+def iter_python_files(root: Path) -> list[Path]:
+    """CODE_DIRS 下全部 .py（含 __init__.py，依赖检查不能有盲区）+ 唯一入口 main.py。"""
     files: list[Path] = []
-    for sub in subdirs:
+    for sub in CODE_DIRS:
         base = root / sub
         if not base.exists():
             continue
         for p in sorted(base.rglob("*.py")):
-            if p.name == "__init__.py" or "__pycache__" in p.parts:
-                continue
-            files.append(p)
+            if "__pycache__" not in p.parts:
+                files.append(p)
     main_py = root / PACKAGE_DIR / "main.py"
     if main_py.exists():
         files.append(main_py)
@@ -148,24 +115,23 @@ def check_forbidden_items(root: Path) -> list[str]:
 
 def check_structure_and_lines(root: Path, code_files: list[Path]) -> list[str]:
     errors: list[str] = []
+    # __init__.py 只参与依赖扫描，不占行数/文件数/白名单额度。
+    modules = [p for p in code_files if p.name != "__init__.py"]
 
-    if len(code_files) > MAX_TOTAL_CODE_FILES:
+    if len(modules) > MAX_TOTAL_CODE_FILES:
         errors.append(
-            f"[文件总数超标] 核心代码文件共 {len(code_files)} 个，超过上限 {MAX_TOTAL_CODE_FILES} 个"
+            f"[文件总数超标] 核心代码文件共 {len(modules)} 个，超过上限 {MAX_TOTAL_CODE_FILES} 个"
         )
 
     core_prefix = f"{PACKAGE_DIR}/core/"
-    core_files = [
-        p for p in code_files if p.relative_to(root).as_posix().startswith(core_prefix)
-    ]
+    core_files = [p for p in modules if p.relative_to(root).as_posix().startswith(core_prefix)]
     if len(core_files) > MAX_CORE_FILES:
         errors.append(f"[core 数量超标] core/ 下有 {len(core_files)} 个 .py 文件，上限 {MAX_CORE_FILES} 个")
 
     core_total_lines = 0
-    for p in code_files:
+    for p in modules:
         rel = p.relative_to(root).as_posix()
-        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        line_count = len(lines)
+        line_count = len(p.read_text(encoding="utf-8", errors="replace").splitlines())
 
         if rel.startswith(core_prefix):
             core_total_lines += line_count
@@ -181,15 +147,13 @@ def check_structure_and_lines(root: Path, code_files: list[Path]) -> list[str]:
         errors.append(
             f"[core 总行数超标] core/ 合计 {core_total_lines} 行，超过 A2 上限 {MAX_CORE_TOTAL_LINES} 行"
         )
-
     return errors
 
 
 def _layer_from_module(raw: str) -> str | None:
     """从导入模块串中识别 core / amazon / adapters 层名。"""
     level = len(raw) - len(raw.lstrip("."))
-    module = raw.lstrip(".")
-    segments = [seg for seg in module.split(".") if seg]
+    segments = [seg for seg in raw.lstrip(".").split(".") if seg]
     if not segments:
         return None
     if level:
@@ -227,6 +191,25 @@ def imported_layers(node: ast.AST) -> list[str]:
     return layers
 
 
+def _is_placeholder_function(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    body = node.body
+    first = body[0] if body else None
+    has_doc = isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str)
+    effective = body[1:] if has_doc else body
+    if len(effective) != 1:
+        return False
+    stmt = effective[0]
+    if isinstance(stmt, ast.Pass):
+        return True
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+        return stmt.value.value is Ellipsis
+    return (
+        isinstance(stmt, ast.Raise)
+        and stmt.exc is not None
+        and "NotImplementedError" in ast.unparse(stmt.exc)
+    )
+
+
 def check_imports_and_placeholders(root: Path, code_files: list[Path]) -> list[str]:
     errors: list[str] = []
 
@@ -235,14 +218,15 @@ def check_imports_and_placeholders(root: Path, code_files: list[Path]) -> list[s
         parts = p.relative_to(root).parts
         layer = parts[1] if len(parts) > 2 and parts[0] == PACKAGE_DIR else None
         text = p.read_text(encoding="utf-8", errors="replace")
+        # __init__.py 必须参与依赖检查，但豁免偷懒注释与假实现检查。
+        is_init = p.name == "__init__.py"
 
-        # 1. 注释/文本级偷懒检测
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            for pat in LAZY_COMMENT_PATTERNS:
-                if pat.search(line):
-                    errors.append(f"[偷懒占位] `{rel}:{lineno}` 命中禁止标记 `{pat.pattern}`")
+        if not is_init:
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                for pat in LAZY_COMMENT_PATTERNS:
+                    if pat.search(line):
+                        errors.append(f"[偷懒占位] `{rel}:{lineno}` 命中禁止标记 `{pat.pattern}`")
 
-        # 2. AST 解析：单向依赖 + 空函数实现检测
         try:
             tree = ast.parse(text, filename=rel)
         except SyntaxError as exc:
@@ -250,46 +234,16 @@ def check_imports_and_placeholders(root: Path, code_files: list[Path]) -> list[s
             continue
 
         for node in ast.walk(tree):
-            # 单向依赖检查
             for mod in imported_layers(node):
                 if layer == "amazon" and mod in {"core", "adapters"}:
-                    errors.append(
-                        f"[依赖违规] `{rel}:{node.lineno}` 处于 amazon/，严禁导入 `{mod}`"
-                    )
+                    errors.append(f"[依赖违规] `{rel}:{node.lineno}` 处于 amazon/，严禁导入 `{mod}`")
                 if layer == "core" and mod == "amazon":
+                    errors.append(f"[依赖违规] `{rel}:{node.lineno}` 处于 core/，严禁导入 `amazon`")
+            if not is_init and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if _is_placeholder_function(node):
                     errors.append(
-                        f"[依赖违规] `{rel}:{node.lineno}` 处于 core/，严禁导入 `amazon`"
+                        f"[假实现] `{rel}:{node.lineno}` 函数 `{node.name}` 仅有占位符，未写完实现"
                     )
-
-            # 空函数体（仅 pass / ... / raise NotImplementedError）检测
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                body = node.body
-                # 忽略 docstring 后的有效语句
-                effective = body[1:] if (
-                    body
-                    and isinstance(body[0], ast.Expr)
-                    and isinstance(body[0].value, ast.Constant)
-                    and isinstance(body[0].value.value, str)
-                ) else body
-
-                if len(effective) == 1:
-                    stmt = effective[0]
-                    is_pass = isinstance(stmt, ast.Pass)
-                    is_ellipsis = (
-                        isinstance(stmt, ast.Expr)
-                        and isinstance(stmt.value, ast.Constant)
-                        and stmt.value.value is Ellipsis
-                    )
-                    is_not_impl = (
-                        isinstance(stmt, ast.Raise)
-                        and stmt.exc is not None
-                        and "NotImplementedError" in ast.unparse(stmt.exc)
-                    )
-                    if is_pass or is_ellipsis or is_not_impl:
-                        errors.append(
-                            f"[假实现] `{rel}:{node.lineno}` 函数 `{node.name}` 仅有占位符，未写完实现"
-                        )
-
     return errors
 
 
@@ -311,7 +265,7 @@ def main() -> int:
     args = parser.parse_args()
 
     root = args.root.resolve()
-    code_files = iter_python_files(root, CODE_DIRS)
+    code_files = iter_python_files(root)
 
     errors: list[str] = []
     errors.extend(check_forbidden_items(root))
@@ -319,7 +273,7 @@ def main() -> int:
     errors.extend(check_imports_and_placeholders(root, code_files))
 
     print(f"=== Amazon Cortex v2 宪法门禁检查 ({root}) ===")
-    print(f"已扫描核心代码文件：{len(code_files)} 个")
+    print(f"已扫描核心代码文件：{len(code_files)} 个（含 __init__.py）")
 
     if errors:
         print(f"\n[FAIL] 宪法检查未通过（共 {len(errors)} 项违规）：")

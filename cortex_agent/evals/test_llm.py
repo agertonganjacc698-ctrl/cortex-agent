@@ -175,3 +175,119 @@ def test_missing_usage_counts_as_zero_cost():
     client.chat([])
     assert client.last_cost == 0.0
     assert client.daily_cost == 0.0
+
+
+# ---- 审核修复补强：计价、usage 形态、告警隔离与时限 -------------------------
+
+def test_smart_tier_is_priced_with_smart_rates():
+    client, _ = make_client(lambda kwargs: reply())
+    client.chat([], tier="smart")
+    # 1K 输入 * 2.0 + 1K 输出 * 2.0（不是 fast 的 1.0/1.0）
+    assert client.last_cost == pytest.approx(4.0)
+
+
+def test_fallback_is_priced_by_the_model_actually_used():
+    def responder(kwargs):
+        if kwargs["model"] == FAST:
+            raise RuntimeError("primary down")
+        return reply()
+
+    pricing = {**PRICING, FALLBACK: (3.0, 3.0)}
+    client, fake = make_client(responder, pricing=pricing)
+    client.chat([])
+
+    assert [c["model"] for c in fake.chat.completions.calls] == [FAST, FALLBACK]
+    # 按真正干活的 fallback 单价计费（3.0 + 3.0），绝不按请求的 fast 原模型算
+    assert client.last_cost == pytest.approx(6.0)
+
+
+def test_unknown_fallback_model_uses_highest_known_price():
+    def responder(kwargs):
+        if kwargs["model"] == FAST:
+            raise RuntimeError("primary down")
+        return reply()
+
+    client, _ = make_client(responder)  # PRICING 里没有 FALLBACK
+    client.chat([])
+    # 明确默认策略：定价表查不到该模型时，按已知最高单价保守计费，绝不少算成本
+    assert client.last_cost == pytest.approx(4.0)
+
+
+def test_usage_as_mapping_is_counted():
+    usage = {"prompt_tokens": 1000, "completion_tokens": 1000}
+    client, _ = make_client(lambda kwargs: SimpleNamespace(choices=[], usage=usage))
+    client.chat([])
+    assert client.last_cost == pytest.approx(2.0)
+    assert client.daily_cost == pytest.approx(2.0)
+
+
+def test_alert_callback_error_never_masks_the_breaker():
+    def boom(_message: str) -> None:
+        raise RuntimeError("feishu down")
+
+    client, _ = make_client(lambda kwargs: reply(), max_daily_cost=1.0, on_alert=boom)
+    with pytest.raises(CostCircuitBreakerError) as excinfo:
+        client.chat([])  # 当日 2.0 > 1.0：必须熔断
+
+    assert excinfo.value.kind == "daily"
+    # 回调异常被隔离记录，熔断错误本身照常抛出
+    assert len(client.alert_errors) == 1
+    assert isinstance(client.alert_errors[0], RuntimeError)
+
+
+def test_fallback_receives_only_the_remaining_time_budget():
+    now = [1000.0]
+
+    def responder(kwargs):
+        if kwargs["model"] == FAST:
+            now[0] += 30.0
+            raise RuntimeError("primary slow failure")
+        return reply()
+
+    client, fake = make_client(responder, clock=lambda: now[0], timeout_seconds=90.0)
+    client.chat([])
+
+    assert [c["model"] for c in fake.chat.completions.calls] == [FAST, FALLBACK]
+    assert fake.chat.completions.calls[0]["timeout"] == 90.0
+    # 总时限不被放大：fallback 只拿到 90 - 30 = 60 秒
+    assert fake.chat.completions.calls[1]["timeout"] == pytest.approx(60.0)
+
+
+def test_timeout_before_fallback_trips_breaker_with_alert():
+    now = [1000.0]
+    alerts: list[str] = []
+
+    def responder(kwargs):
+        now[0] += 120.0
+        raise RuntimeError("primary timed out")
+
+    client, fake = make_client(
+        responder, clock=lambda: now[0], timeout_seconds=90.0, on_alert=alerts.append
+    )
+    with pytest.raises(CostCircuitBreakerError) as excinfo:
+        client.chat([])
+
+    assert excinfo.value.kind == "timeout"
+    assert len(alerts) == 1
+    # 剩余时限已为负：绝不再发起 fallback 调用
+    assert [c["model"] for c in fake.chat.completions.calls] == [FAST]
+
+
+def test_created_openai_client_disables_sdk_retries(monkeypatch):
+    captured: dict = {}
+
+    def fake_openai(**kwargs):
+        captured.update(kwargs)
+        return FakeOpenAI(lambda kwargs: reply())
+
+    monkeypatch.setattr("cortex_agent.core.llm.OpenAI", fake_openai)
+    LLMClient(fast_model=FAST, smart_model=SMART)
+    # SDK 默认重试会叠加 fallback，必须显式关掉
+    assert captured["max_retries"] == 0
+
+
+def test_injected_client_retries_are_disabled_too():
+    fake = FakeOpenAI(lambda kwargs: reply())
+    fake.max_retries = 5
+    LLMClient(client=fake, fast_model=FAST, smart_model=SMART)
+    assert fake.max_retries == 0

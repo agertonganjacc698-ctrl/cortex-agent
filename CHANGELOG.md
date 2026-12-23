@@ -14,11 +14,11 @@
 
 ### 重构
 
-- 启动 Amazon 垂直化就地重构：新增 `docs/refactor/` 重构规范、`cortex_agent/` 内 `core` / `amazon` / `adapters` / `config` / `evals` 分层骨架、`config/policy.json` 与 `config/profiles/demo.json`，以及机器门禁 `scripts/check_constitution.py`；清理根目录 18 个误入库的 `cortex_test_*` 临时目录并将临时产物加入 `.gitignore`。
+- 启动 Amazon 垂直化就地重构：新增 `docs/refactor/` 重构规范、`cortex_agent/` 内 `core` / `amazon` / `adapters` / `config` / `evals` 分层骨架、`config/policy.json` 与 `config/profiles/demo.json`，以及机器门禁 `scripts/check_constitution.py`；清理根目录 18 个误入库的 `cortex_test_*` 临时目录并将临时产物加入 `.gitignore`。门禁脚本收敛到 300 行红线内，`__init__.py` 纳入单向依赖扫描（不再有导入盲区），`workspace` 列入禁止文件名关键词（现存 `cortex_agent/workspace.py` 暂列 Stage A 清理豁免）。
 
 - 新增 `cortex_agent/core/store.py`：SQLite 单库持久化，建 `traces` / `approvals` / `loop_ledger` / `rejection_guard` 四表，提供轨迹落盘、审批与账本的 CAS 原子状态更新（返回受影响行数）、负反馈冷却期查询与拦截记录写入；配套 `cortex_agent/evals/test_store.py` 覆盖建表、CAS 防重与冷却期命中/过期。
 
-- 新增 `cortex_agent/core/llm.py`：官方 OpenAI SDK 薄封装，按 `fast` / `smart` 分层路由，主模型失败自动降级一层 `fallback_model`；按 `usage` 累计单次与当日 Token 成本，超过 `max_cost_per_run` / `max_daily_cost` 或单次耗时上限立即抛出 `CostCircuitBreakerError` 并触发可选告警回调；配套 `cortex_agent/evals/test_llm.py` 覆盖 E17 单日超限停机且不再发起模型调用。
+- 新增 `cortex_agent/core/llm.py`：官方 OpenAI SDK 薄封装，按 `fast` / `smart` 分层路由，主模型失败自动降级一层 `fallback_model`；按 `usage` 累计单次与当日 Token 成本，超过 `max_cost_per_run` / `max_daily_cost` 或单次耗时上限立即抛出 `CostCircuitBreakerError` 并触发可选告警回调；配套 `cortex_agent/evals/test_llm.py` 覆盖 E17 单日超限停机且不再发起模型调用。审核补强：告警回调异常被隔离记录、不掩盖熔断错误；`usage` 同时兼容 SDK 对象与 dict；降级时按实际使用的 fallback 模型计价（未知模型按已知最高价保守计费）；显式关闭 SDK 默认重试，并在降级前校验剩余时限，避免总时限被放大。
 
 ### 修复
 
