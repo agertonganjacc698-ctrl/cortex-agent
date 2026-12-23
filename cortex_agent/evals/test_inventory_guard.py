@@ -73,8 +73,15 @@ def test_e08_budget_decrease_and_negative_keyword_are_allowed_at_10_days():
     assert negation["allowed"] is True
     assert negation["reason"]
 
+    canonical_negation = check_inventory_action("add_negative_exact", LOW_DOS)
+    assert canonical_negation["allowed"] is True
+    assert canonical_negation["reason"]
 
-@pytest.mark.parametrize("action", ["add_negative", "negative_keyword", "reduce_budget", "pause_campaign"])
+
+@pytest.mark.parametrize(
+    "action",
+    ["add_negative_exact", "add_negative", "negative_keyword", "reduce_budget", "pause_campaign"],
+)
 def test_shrink_actions_are_allowed_at_low_dos(action):
     assert check_inventory_action(action, LOW_DOS)["allowed"] is True
 
@@ -117,6 +124,26 @@ def test_adjust_budget_without_direction_is_allowed_when_dos_is_healthy():
     assert check_inventory_action("adjust_budget", 30)["allowed"] is True
 
 
+@pytest.mark.parametrize(
+    "change_pct, allowed_at_low_dos",
+    [(20, False), (0.5, False), (0, True), (-0.5, True), (-20, True), (None, False)],
+)
+def test_adjust_bid_direction_contract(change_pct, allowed_at_low_dos):
+    result = check_inventory_action("adjust_bid", LOW_DOS, change_pct=change_pct)
+    assert result["allowed"] is allowed_at_low_dos
+    assert result["reason"]
+
+
+@pytest.mark.parametrize("action", ["adjust_bid", "adjust_budget"])
+@pytest.mark.parametrize("change_pct", [math.inf, -math.inf, math.nan, "10", True, False])
+def test_non_finite_or_non_numeric_change_pct_is_direction_unknown(action, change_pct):
+    # 方向未知：低库存下保守拦截，库存健康时放行
+    blocked = check_inventory_action(action, LOW_DOS, change_pct=change_pct)
+    assert blocked["allowed"] is False
+    assert blocked["fix_hint"]
+    assert check_inventory_action(action, 30, change_pct=change_pct)["allowed"] is True
+
+
 def test_action_type_is_normalized():
     assert check_inventory_action(" SCALE_UP ", LOW_DOS)["allowed"] is False
     assert check_inventory_action("Add_Negative", LOW_DOS)["allowed"] is True
@@ -142,6 +169,36 @@ def test_invalid_or_unknown_action_type_is_rejected(bad_action):
 
 
 def test_invalid_min_dos_falls_back_to_default_14():
-    for bad in (float("nan"), -3, "x", None):
+    for bad in (float("nan"), math.inf, -3, "x", None, 10**400):
         assert check_inventory_action("scale_up", 10, min_dos=bad)["allowed"] is False
         assert check_inventory_action("scale_up", 14, min_dos=bad)["allowed"] is True
+
+
+def test_unknown_action_fix_hint_uses_canonical_action_names():
+    hint = check_inventory_action("scaleup", 30)["fix_hint"]
+    for name in ("add_negative_exact", "adjust_bid", "adjust_budget", "scale_up"):
+        assert name in hint
+
+
+# ---- 超大 int：float() 溢出绝不崩溃，一律保守处理 ----------------------------
+
+HUGE = 10**400
+
+
+def test_days_of_supply_huge_int_does_not_overflow():
+    assert calc_days_of_supply(HUGE, 5) == 0.0
+    assert calc_days_of_supply(5, HUGE) == 0.0
+
+
+@pytest.mark.parametrize("bad_dos", [HUGE, -HUGE])
+def test_huge_int_dos_is_treated_as_zero_days(bad_dos):
+    blocked = check_inventory_action("scale_up", bad_dos)
+    assert blocked["allowed"] is False
+    assert blocked["fix_hint"]
+    assert check_inventory_action("add_negative_exact", bad_dos)["allowed"] is True
+
+
+@pytest.mark.parametrize("action", ["adjust_bid", "adjust_budget"])
+def test_huge_int_change_pct_is_direction_unknown(action):
+    assert check_inventory_action(action, LOW_DOS, change_pct=HUGE)["allowed"] is False
+    assert check_inventory_action(action, LOW_DOS, change_pct=-HUGE)["allowed"] is False
