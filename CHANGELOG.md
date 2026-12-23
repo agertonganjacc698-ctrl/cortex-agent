@@ -18,6 +18,8 @@
 
 - 新增 `cortex_agent/core/store.py`：SQLite 单库持久化，建 `traces` / `approvals` / `loop_ledger` / `rejection_guard` 四表，提供轨迹落盘、审批与账本的 CAS 原子状态更新（返回受影响行数）、负反馈冷却期查询与拦截记录写入；配套 `cortex_agent/evals/test_store.py` 覆盖建表、CAS 防重与冷却期命中/过期。
 
+- 新增 `cortex_agent/core/llm.py`：官方 OpenAI SDK 薄封装，按 `fast` / `smart` 分层路由，主模型失败自动降级一层 `fallback_model`；按 `usage` 累计单次与当日 Token 成本，超过 `max_cost_per_run` / `max_daily_cost` 或单次耗时上限立即抛出 `CostCircuitBreakerError` 并触发可选告警回调；配套 `cortex_agent/evals/test_llm.py` 覆盖 E17 单日超限停机且不再发起模型调用。
+
 ### 修复
 
 - HTTP 服务管理默认识别当前监听端口。重复启动本服务会返回当前就绪状态。独立运行的 `cortex serve` 会先回复停止请求已受理，再结束当前监听。嵌入式服务由宿主控制，HTTP 请求不能关闭其他端口。
