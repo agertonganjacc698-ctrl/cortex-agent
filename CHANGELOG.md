@@ -32,6 +32,8 @@
 
 - 新增 `cortex_agent/amazon/inventory_guard.py`：纯标准库的库存天数（DOS）与放量硬闸。`calc_days_of_supply` 按库存 / 日均销量计算，日销为 0 返回 `inf` 不除零，负库存 / 负日销 / NaN / 非数字等非法输入保守返回 `0.0`、绝不抛异常；`check_inventory_action` 在 `dos < min_dos`（默认 14）时硬拦 `scale_up` 与加预算（`adjust_budget` 且 `change_pct > 0`，缺省方向未知按加预算保守处理），降预算 / 否词 / 暂停等收缩动作放行，拦截统一返回 `{"allowed": false, "reason", "fix_hint"}`，非法动作或 DOS 同样 fail-closed。配套 `cortex_agent/evals/test_inventory_guard.py` 覆盖 E08：库存剩 10 天时高转化词的放量 / 加预算被硬拦且带修复提示，降预算与否词放行；另覆盖 14 天边界、自定义 `min_dos`、`change_pct` 方向契约、零日销 `inf` 与非法输入确定性。独立审核修复：`float()` 对超大 int（如 `10**400`）溢出不再崩溃，统一按非法 / 方向未知保守处理；动作词表与 `core/policy.py` 的 `ActionType` 对齐，canonical `add_negative_exact` 作为收缩动作放行（旧别名 `add_negative` / `negative_keyword` 兼容），`adjust_bid` 与 `adjust_budget` 同样按 `change_pct` 方向判定（降幅放行、正向或方向未知低库存拦截）；`change_pct` 为 inf / -inf / NaN / 非数字 / bool 时一律视为方向未知保守拦截；补齐超大 int、canonical 动作名与非有限 `change_pct` 回归测试。
 
+- 新增 `cortex_agent/amazon/rules_listing.py`：纯标准库（`re` + `dataclasses`）的 Listing 与差评审计，返回 `risk_level` / `missing_fields` / `risks` / `coverage` / `gaps` / `tasks` / `ad_guidance` 结构化字典，并提供 `render` 可读输出。英文关键词与缺陷词统一 `\b` 词边界（`car` 不再命中 `scarf`），缺陷词前 3 个词内出现否定词（not / no / never / isn't / wasn't / without）不计为负面风险（`not broken, works great` 绝不误报 high）；中文按标点/空白切句并结合否定词（没有 / 并不 / 不会 / 不是）过滤误报；`search_terms` 为空或缺少 `title` / `bullets` 时强制 `risk_level="high"` 并返回缺失字段清单，绝不输出“覆盖尚可”。同时修掉旧 `listing_audit.py` 的 offer 死代码分支（无效价格现在真正进入风险与广告建议）。配套 `cortex_agent/evals/test_rules_listing.py` 覆盖 E11 词边界与否定、E12 空输入高风险、`car` 不命中 `scarf`、否定窗口内外、中文切句与否定、正常/部分覆盖与非法输入不崩溃。
+
 ### 修复
 
 - HTTP 服务管理默认识别当前监听端口。重复启动本服务会返回当前就绪状态。独立运行的 `cortex serve` 会先回复停止请求已受理，再结束当前监听。嵌入式服务由宿主控制，HTTP 请求不能关闭其他端口。
