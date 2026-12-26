@@ -4,99 +4,74 @@
 
 ## 一、按卡复验
 
-**工作目录。** C 为 Cortex 根目录，K 为 KLIEOP 根目录。只在已授权的隔离工作树、空 HOME 和独立临时目录操作。使用合成数据、桩模型、模拟服务及假执行器，禁用真实密钥、生产自动启动与外网。回环测试只监听临时本机端口。脱敏日志与验收报告留在忽略的 `tmp/`。pytest 的 `tmp_path` 夹具用两仓及其他真实项目树外的独立空系统临时目录，每次复验重新分配。先核实两仓版本、变更和解释器。K 的任务必须单独入其队列，C 的批准不授予 K 写权限。
+**工作目录。** 仅在 Cortex 根目录，以隔离工作树、空 HOME 和已具备的本地环境执行。使用合成数据、桩模型、模拟宿主和假执行器，禁用生产自动启动、真实密钥和外网。回环测试只监听临时本机端口。脱敏报告留在忽略的 `tmp/`。pytest 夹具须在真实项目树外新建空系统临时目录，防止目录名干扰项目匹配。缺依赖时记阻断，不自动安装。
 
-以下为 Bash 命令。两个仓库按同级目录演示。运行前确认隔离环境、已有虚拟环境和前端依赖，缺失则记录阻断，不自动安装。先在 C 根目录初始化一次。K、CPY、KPY 可预设为绝对路径。单仓 C 用例不依赖 K，缺宿主环境时跨仓验收仍须标为未验证。
+先在同一 Bash 会话初始化。`CPY` 可指定现有解释器的绝对路径。
 
 ```bash
 PYTEST_DEBUG_TEMPROOT="$(mktemp -d /tmp/pytest-scope.XXXXXXXX)" || exit 1
 export PYTEST_DEBUG_TEMPROOT
 C="$(pwd -P)"
-K="${K:-$C/../klieop}"
 CPY="${CPY:-$C/.venv/bin/python3}"
-KPY="${KPY:-$K/server/.venv/bin/python}"
 test -x "$CPY" || CPY="$(command -v python3)"
-test -x "$KPY" || KPY="$(command -v python3 || command -v python)"
-verify_klieop() (
-    cd "$K" || exit 1
-    selected="$PWD/server/.venv/bin/python"
-    test -x "$selected" || selected="$(command -v python3 || command -v python)" || exit 1
-    fingerprint='import os,sys; print(os.path.realpath(sys.executable), os.path.realpath(sys.prefix))'
-    expected="$("$KPY" -B -c "$fingerprint")" || exit 1
-    actual="$("$selected" -B -c "$fingerprint")" || exit 1
-    test "$expected" = "$actual" || { echo "KPY 与 verify.sh 环境不同" >&2; exit 1; }
-    PYTHONPATH="$C:$K/server" bash scripts/verify.sh "$@"
-)
 cortex_cases() (
     cd "$C" && "$CPY" -B -m pytest -p no:cacheprovider -q "$@"
 )
-klieop_cases() (
-    cd "$K/server" && PYTHONPATH="$C:$K/server" "$KPY" -B -m pytest -p no:cacheprovider -q "$@"
-)
 ```
 
-K 的 `scripts/verify.sh` 优先使用 `server/.venv/bin/python`，再从 PATH 取 `python3` 或 `python`。上面的函数核对解释器和虚拟环境，环境不一致时先对齐再测。C 可单独复验。一次本机 C 专项在项目树内放置夹具时为 545 通过、2 失败、22 跳过，真实项目目录干扰了项目匹配。换到空系统临时目录后同组 547 通过、22 平台跳过。该记录只解释环境选择。
-
-**逐卡命令。** 08 表中 C 卡的 `tests/...` 路径为 `cortex_cases` 参数，K 卡的 `tests/...` 或 `app/tests/...` 路径为 `klieop_cases` 参数。表内列多个测试就全部执行。用以下格式替换测试路径。每片立即跑 C 门禁，另跑本卡和真实消费侧专项，K 片还须执行 K 本仓验证。
+**逐卡命令。** 每片立即跑门禁，再按示例替换为 08 本卡全部测试路径，另跑标明的专项组。逐条记录退出码，任一失败即阻断。
 
 ```bash
 (cd "$C" && "$CPY" -B scripts/check_constitution.py && git diff --check)
 cortex_cases tests/test_service_readiness.py
-klieop_cases app/tests/test_cortex_agent_integration.py
-git -C "$K" diff --check && verify_klieop --quick
 ```
 
-命令中的源码路径用于联调，不能替代实际安装包验证。现有 C 脚本跑新分层结构与 `cortex_agent/evals/`，旧文件扫描仍有过渡豁免。默认模式、`--new-only` 或 `--skip-tests` 都不能独立签发终验结果。
+现有脚本跑新分层结构与 `cortex_agent/evals/`，旧文件扫描仍有过渡豁免。默认模式、`--new-only` 或 `--skip-tests` 都不能独立签发终验结果。
 
 **以下为已有回归入口。** 08 中的行内测试与对应专项组都要跑。测试只证明实际断言的范围。若缺少卡中的正反例，只读卡暂停并另开测试片，其余卡先在指定测试文件补入失败复现，修复后用同一命令复跑。基线卡记录已知差异并断言当前事实，不能把缺陷固定为永久预期。不得通过删用例、放松断言或忽略未收集来放行。
 
 ```bash
 # G1 服务与交互
 cortex_cases tests/test_service_readiness.py tests/test_live_turn.py tests/test_service_stage_events.py tests/test_ask_user_question.py
-klieop_cases app/tests/test_cortex_agent_integration.py tests/test_console_bridge.py tests/test_console_title_and_approvals.py
 
 # G2 记忆、知识、技能与会话
 cortex_cases tests/test_memory_serve_wiring.py tests/test_memory_auto_recall.py tests/test_injection_precision.py tests/test_skills.py tests/test_task_scope.py
-klieop_cases tests/test_schedules.py tests/test_brain_chat_ownership.py tests/test_agent_skills_mount.py app/tests/test_memory_routes.py
 
 # G3–G6 迁移共测，每次迁移前件与对应切换都跑此行及下方 G3 至 G6 全组
 cortex_cases tests/test_parity_rest.py tests/test_subagent.py tests/test_runtime_parity.py tests/test_retrieval_service.py
 
 # G3 工具、人员和任务
 cortex_cases tests/test_use_tools_off.py tests/test_subagent.py tests/test_subagent_roles.py tests/test_subagent_parallel.py tests/test_ops_bridge_v2.py tests/test_mcp_chat_tools.py
-klieop_cases tests/test_bots.py tests/test_shared_layer.py tests/test_ops_tool_discovery.py app/tests/test_capabilities.py
 
 # G4 授权执行、产物与资金
 cortex_cases tests/test_exec_sandbox.py tests/test_tools_general.py tests/test_runtime_parity.py tests/test_approval_flow.py cortex_agent/evals/test_approval_safety.py
-klieop_cases tests/test_agent_console_uploads.py tests/test_audit_paths.py tests/test_audit_cancel.py app/tests/test_ad_audit.py tests/test_ops_tool_lingxing_optimizer.py
 
 # G5 研发解耦
 cortex_cases tests/test_service_code_workspace.py tests/test_code_agent.py tests/test_code_nav_tools.py tests/test_code_edit_tools.py tests/test_subagent_roles.py
-klieop_cases tests/test_cortex_apply_admin.py tests/test_autofix_git.py tests/test_source_fix.py tests/test_bots_triggers_git.py
 
 # G6 兼容、历史、分发
 cortex_cases tests/test_stream_json.py tests/test_stdio_control.py tests/test_session_import.py tests/test_vision_tiers.py tests/test_retrieval_service.py tests/test_auth_web_login.py
-klieop_cases tests/test_frozen_agent_serve.py app/tests/test_agents_cortex.py tests/test_console_import_and_mirror.py tests/test_token_usage_accounting.py tests/test_vision_router_fallback.py tests/test_agent_mcp_sync.py
 ```
 
-**G7 前端与终验。** 涉及事件或交付时先用 K 前端回归，另以真实组件树分别验证原生和外部会话、授权卡、追加、取消、回退、重连与下载。终端改动用真实 pty + pyte 检查渲染和交互。检查每个命令的退出码，任一失败即阻断。
+**G7 本地接口、模拟交接与独立 CLI。** 以下为本仓已有入口，按卡复测涉及的场景。交接断言在 SC28 和 SC35 分别补齐，终验必须全部实跑。禁止用桩伪造 Cortex 的输出。
 
 ```bash
-(
-  cd "$K/client" || exit 1
-  for name in turn-stats console-derive approval-modes session-restore citation-restatement live-reattach
-  do
-    npm_config_offline=true npm_config_yes=false node "e2e/$name.mjs" || exit 1
-  done
-)
+cortex_cases tests/test_live_turn.py tests/test_service_stage_events.py tests/test_ops_bridge_v2.py
+cortex_cases tests/test_approval_flow.py tests/test_tools_general.py
+cortex_cases tests/test_stream_json.py tests/test_stdio_control.py tests/test_approval_tiers_and_context.py
 ```
 
-**G8 全量。** 除 G1–G7 外执行下列命令。对照升级前后 CLI、桌面内置包和真实安装环境，记录加载的版本、路径、健康状态和回退验证。未获批准不安装、不发布。缺实物、跳过必检或只用源码注入均记未验证。
+- 本地调用验证事件、追加、取消、重连和审批。显式授权的旧知识、记忆与视觉共享入口分别测兼容和拒绝，接续任务无需这些入口。
+- SC28 以本端真实执行结果和假外部执行器核对状态。取消不续跑，待处理不冒充成功，结果未知标明待回查。保存模拟执行器计数与原单引用，停用 Cortex 后再次比对。
+- SC35 由模拟宿主接收可直接阅读的结论、来源、产物引用和动作状态。停用 Cortex、封锁私有目录后，让替换 Agent 桩仅凭宿主授权材料复核结论、追溯来源并打开八表 XLSX。只有私有路径、失效链接或缺来源时明确报告缺口，不能判交付成功。
+- 两组交接均检查未传凭证、审批权、私有推理或原始会话。用调用记录与副作用计数断言交接后回调 Cortex 和动作重放均为零。只证明本端契约，不推断真实替换无损，无需 Codex 适配。
+- 无宿主服务和凭据时实测独立 CLI 读取本地合成材料、恢复个人会话、按授权执行临时脚本与后台读停。终端改动以真实 pty + pyte 验证。
+
+**G8 本仓终验。** 除 G1–G7 外执行下列命令。对照本地前后版本的加载路径、服务健康、CLI 和回退。空收集、跳过必检或缺少证据均不能通过。
 
 ```bash
 (cd "$C" && "$CPY" -B -m ruff check . && "$CPY" -B scripts/check_constitution.py)
 cortex_cases tests cortex_agent/evals
-verify_klieop
 ```
 
 ## 二、业务基线与新增验收
@@ -132,12 +107,12 @@ verify_klieop
 - **范围和输入。** 同 ASIN、同名目录，两账号两店铺交叉，旧权限、会话、缓存、工具别名、子任务不得透出私有标记。用桩捕获模型最终请求，区分未查、零结果、成功、失败。统计每轮的来源、版本、工具与调用数，不存私密原文。
 - **执行与取消。** 明确指定外部操作可用临时命令和脚本。验证非预置 CLI、回环 API、后台读停、超时、隔离不足和拒绝后零换路。授权成功与禁止路径都要断言真实的请求计数、退出状态及产物。
 - **任务与资金。** 同一动作最多一次有效提交，失败、取消或超时都检查账本与外部模拟器。区分待核验、失败和成功。双击、旧凭据、线上值未知或已拒绝时不得旁路重发。
-- **交付。** 在原生、其他后端共享和独立 CLI 逐项标出适用路径。对照可读历史、知识引用、审批返回、技能来源、媒体下载与用量。保留脱敏 CSV 端到端提案核验，缺经授权的真实样本时注明仅合成复验。
-- **记录格式。** 每片交付卡号、两仓版本、影响文件、调用证据、复现和修复后结果、命令与退出码、失败与跳过、未测项、上个兼容版本及回退结果。保留旧 `tests/`，退役相关断言须有明确替代和先行审批。
+- **交付。** 逐项区分本端运行、模拟共享请求和独立 CLI。对照可读历史、知识引用、审批返回、技能来源、媒体下载与用量。以合成 CSV 验证端到端提案。
+- **记录格式。** 每片交付卡号、本仓版本与夹具版本、影响文件、调用证据、复现和修复后结果、命令与退出码、失败与跳过、未测项、上个兼容版本及回退结果。保留旧 `tests/`，退役相关断言须有明确替代和先行审批。
 
 ### 轨迹质量
 
-每次改技能或执行已批准的周检时，从获准的 `traces` 抽查 5 条。样本不足单列。检查有无跳过规则引擎、平均工具步数是否 ≤5、引用点击与花费及 ACOS 是否 100% 可溯源、简单任务是否用 `fast`、平均用量是否超预算。本册不创建自动化。
+Stage A 仅用合成轨迹。后续改技能或执行已批准的周检时，从获准的 `traces` 抽查 5 条。样本不足单列。检查有无跳过规则引擎、平均工具步数是否 ≤5、引用点击与花费及 ACOS 是否 100% 可溯源、简单任务是否用 `fast`、平均用量是否超预算。本册不创建自动化。
 
 ## 三、阶段隔离与后续业务指标
 
@@ -147,7 +122,7 @@ verify_klieop
 |---|---|
 | B1 全量通读与规划 | 启动后先按根规约指定入口通读全部 SOP，100% 文件已读打勾并完成映射，不写代码。冲突清单与规划交人类确认 |
 | B2 分片落位 | 确认后按五分法将确定性规则、技能和词表分别落位，不改核心架构。该阶段交付五张各 25 行的内置卡，不限制用户或 KLIEOP 挂载技能。新增场景补 E20 起的回归并通过 |
-| B3 渠道与 L1 | 按授权联调领星、飞书和 KLIEOP，保持 `dry_run=True`，演练审批回滚。经批准可每日早上发送诊断与待办，由人手工操作。记录采纳和拒绝，采纳率 ≥70% 才进 L2 |
+| B3 渠道与 L1 | 另获授权后验证本端领星、飞书和宿主接口兼容，保持 `dry_run=True`，演练审批回滚。经批准可每日早上发送诊断与待办，由人手工操作。记录采纳和拒绝，采纳率 ≥70% 才进 L2 |
 | B4 影子与 L2 | 获准后按[外环](06_DUAL_LOOPING_SYSTEM.md)记录 7 至 14 天影子结果，7 天窗口回查真实净省与误否。未达标不得开真实写入 |
 | B4 灰度与 L3 | 净省为正且下列门槛通过，再单独申请真实写入。先限一个非核心店铺的一个小预算广告组，写窗口 120 分钟，逐条人工卡片审批。稳定两周无回滚事故后才能再申请扩大 |
 
