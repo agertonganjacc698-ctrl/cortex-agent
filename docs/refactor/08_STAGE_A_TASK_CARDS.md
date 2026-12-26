@@ -9,6 +9,16 @@
 - **逐卡复测**按[05 第一节](05_EVALS_AND_MIGRATION.md)运行门禁、行内测试文件和 G 组命令。正反场景须补齐，未全部存在。用同一夹具复现并核验本端实际输出与模拟消费结果，不以测试文件存在或仅收集通过。复测列最后一项为失败处理。回退保留数据、审计和安全限制，禁止自动重放。
 - 依据见[01 取舍表](01_CUT_AND_KEEP_MATRIX.md)与[02 架构](02_TARGET_ARCHITECTURE.md)。下文计数针对合成输入。外部接口用本机桩，禁止读取真实会话、调用收费服务或写店铺。
 
+## 独立子片 · 不计入 58 个主项
+
+每片按队列单独登记与验收。下列文件上限只适用于该子片，不能合并借用。子片通过后仍须在父卡重验。SC17-止写沿用 SC17 行的文件边界和既有迁移共测。
+
+| 子片 | 文件上限 | 正反验收 | 复测与失败处理 |
+|---|---|---|---|
+| SC28-止重发 | `cortex_agent/executor.py`、`tests/test_mcp_write.py` | 按 [SC28 假执行器对照](../tasks/SC28.md) 验证成功去重、发前失败、回执丢失、审计失败、并发和重启。结果未知只回查，禁止换键重发 | G4 及 G7 的未决状态，保留原单并阻断有风险的执行路径 |
+| A02-轻探活 | `cortex_agent/service.py`、`tests/test_service_readiness.py` | 仅对明确请求就绪判断的调用返回轻量结果。核对本监听器直接响应与回环请求，首次及重复轻探均不加载模型、不建库、不触发索引、巡检或调度。未探测能力标未知。保留旧版完整深检 | G1，恢复原深检，禁止虚报就绪 |
+| A02-调用方 | `cortex_agent/self_manage.py`、`tests/test_self_manage.py`、`tests/test_service_readiness.py` | 用临时回环监听器核实启动前检、等待轮询、免等待和已运行分支实际发出的请求及收到的字段。旧服务兼容返回完整快照须单列。拒绝错身份、重定向、鉴权失败和超时绕过 | G1，恢复旧调用路径，禁止重复启动 |
+
 ## 运行时与模型对照
 
 M 卡遵循 [G0](05_EVALS_AND_MIGRATION.md)。先将旧接线正例固定在旧版夹具，再为目标版补正反例，不放松旧断言。旧行为、路径桩和真实效果分栏记录。缺少可比条件就标未验，不另建引擎。
@@ -17,10 +27,10 @@ M 卡遵循 [G0](05_EVALS_AND_MIGRATION.md)。先将旧接线正例固定在旧�
 
 | 编号 | 文件上限 | 正反验收 | 复测与失败处理 |
 |---|---|---|---|
-| M01 | `tests/test_service_routing.py`、`tests/test_use_tools_off.py`、`tests/test_runtime_parity.py` | 先冻结 G0 题目、权限、可达证据、判据和预算。对照两入口、有无桥、跨题缓存和首个请求。区分缺陷复现与目标断言，缺实验臂如实列出 | G0+G1，冻结失败不比较 |
+| M01 | `tests/test_service_routing.py`、`tests/test_use_tools_off.py`、`tests/test_runtime_parity.py` | 冻结 G0 题目、权限、可达证据、判据和预算。用“你好”复核 [F04a](../tasks/F04a-assessment.md) 的非流式 62、流式 0 个工具定义。固定双入口、桥接身份、工具开关与跨题缓存对照。历史数量仅作差距记录，缺实验臂如实列出 | G0+G1，冻结失败不比较 |
 | A01 | `scripts/check_constitution.py`、`tests/test_service_readiness.py` | 以本仓现有工程模块为正例，纠正按文件名禁工程的旧规则。新增分层越界、逆向依赖、超行和扩大豁免仍须报错。禁止靠改名通过 | G1+G5，未对齐停后续改动 |
-| A02 | `cortex_agent/service.py`、`cortex_agent/serve_workers.py`、`tests/test_serve_workers.py` | 记录冷启动加载、线程数和探活时延。连续轻量探活不触发模型、索引、巡检或调度，未探测的能力不得报可用。保留 `health()`、`manifest()` 完整深检与既有调用契约。授权后台任务按需启动一次，取消可停 | G1，回退并停重复工作 |
-| A03 | `cortex_agent/service.py`、`cortex_agent/context.py`、`tests/test_context_sessions.py` | 捕获流式与非流式每次模型请求。问候仅必要规则与相关对话，周转率定义零店铺数据，德国站断货须有目标 SKU、库存和销量窗口，缺在途日期明示未知 | G1+G2，停错误注入 |
+| A02 | `cortex_agent/service.py`、`cortex_agent/serve_workers.py`、`tests/test_serve_workers.py` | 复跑两张探活子片。分开计量进入服务循环前的初始化、轻探、完整深检和首个任务。授权后台按需只启动一次，外部同类服务运行时让位，取消可停。另记索引同步与记忆清理的文件、线程和耗时，需改 memory.py 则停下另批 | G1，恢复安全启动策略并停重复工作 |
+| A03 | `cortex_agent/service.py`、`cortex_agent/context.py`、`tests/test_context_sessions.py` | 按 G0 逐轮捕获双入口模型实收的消息与工具，分别记录定义和实际分派。问候只带必要规则与相关对话，周转率定义零店铺数据，德国站断货须有目标 SKU、库存和销量窗口，缺在途日期明示未知。工具切换归 SC14 | G1+G2，停错误注入 |
 | A04 | `cortex_agent/service.py`、`cortex_agent/agent_tools.py`、`tests/test_task_scope.py` | 按 05 同题夹具验证五层展开，逐次查授权摘要、命中定义、必要字段与引用。跨域取证不因首个关键词被锁死。历史换角、换店、撤权不沿用私有标记，授权内证据可展开 | G2+G3，隔离旧缓存 |
 | A05 | `cortex_agent/agent_loop.py`、`cortex_agent/context.py`、`tests/test_midturn_compaction.py` | 同轮按步重选工具、证据与预算，无关历史和跨店标记为零。超限先去可选例子、无关历史、次要全文与非必要工具。保留安全、来源、取消及待回查，仍超限则停止 | G2+G3，拒绝缺约束请求 |
 | A07 | `cortex_agent/agent_tools.py`、`cortex_agent/patrol.py`、`tests/test_plan_mode.py` | 对照 CSV、MCP 临时 CSV 和模拟领星巡检。只读返回结果或明确拒绝。核查 `rule_engine` 创建输出目录、临时文件、记忆和 `shadow.record` 写调用，新增均须为零，旧报告内容与摘要不变。另验获准留档。超出清单先另批子片，见 [A07](../tasks/A07.md) | G3+G4，关隐写路径 |
@@ -47,7 +57,7 @@ M03 复跑 M01 和 G0 的 `tests/test_service_routing.py`，不修改该文件�
 
 | 测试 ID 与目标 | 测试片范围 | 旧版证据与目标实测 |
 |---|---|---|
-| T14 → SC14 | `test_runtime_parity.py` | 原 31–53 行覆盖工具发现和次轮缓存、嵌入与独立模式。目标简单问答不挂运行器，拒绝越权发现，已授权账户诊断仍可发现 |
+| T14 → SC14 | `test_runtime_parity.py` | 保留工具发现、次轮缓存、嵌入与独立模式的旧正例。用目标桩检出问候多带工具、越权发现及授权诊断缺工具。复用 M01 输入，实装切换由 SC14 验 |
 | T16 → SC16 | `test_runtime_parity.py` | 保留同会话加载与去重，目标授权范围内次轮命中，撤权或换店后发现、缓存、直接调用均拒绝 |
 | T17 → SC17 | `test_subagent_roles.py` | 旧空交集回退只留旧夹具。目标显式空集不得取默认工具，五运营角色可按授权读 |
 | T36 → SC36 | `test_retrieval_service.py`、`test_service_code_workspace.py` | 保留 `code_agent=True`、manifest 与 OpenAPI 中 `/v1/code/bundle` 的正例。能力声明不授予执行权，授权工作区可读，越界拒绝 |
@@ -90,7 +100,7 @@ M03 复跑 M01 和 G0 的 `tests/test_service_routing.py`，不修改该文件�
 
 | 编号 | 文件上限 | 交付与正反验收 | 复测 · 失败处理 |
 |---|---|---|---|
-| SC14 | `cortex_agent/service.py`、`cortex_agent/tool_deferral.py`、`tests/test_use_tools_off.py` | 比较`ACOS`问答有桥25、无桥9旧样本。问答无运行器、研发或无关写入口，跨板块仍可发现授权工具，发现不授予执行权，记录工具数与字符数 | G3，回到最小只读集 |
+| SC14 | `cortex_agent/service.py`、`cortex_agent/tool_deferral.py`、`tests/test_use_tools_off.py` | 复跑 G0 工具矩阵。默认问候双入口零定义、零调用，显式禁工具全题生效。概念问答无运行器、研发或无关写入口，授权跨域任务仍能发现所需工具，发现不授予执行权。ACOS 有桥 25、无桥 9 仅为旧样本 | G0+G3，保留授权正例，关闭越权路径 |
 | SC16 | `cortex_agent/agent_tools.py`、`cortex_agent/tool_deferral.py`、`tests/test_tool_dispatch_result.py` | 发现、缓存与 MCP 别名限授权交集，分派再验动作权限和审批。换店、换任务、撤权后旧命中失效，空集保持空，允许合法跨板块请求 | G3，拒绝失效工具 |
 | SC17 | `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_roles.py` | 保留`researcher`、`data_analyst`、`listing_auditor`、`ads_reviewer`、`knowledge_auditor`。五角色逐项测只读、无递归、无记忆写，显式空集不扩权。`data_analyst` 巡检和提案已复现隐写，止写子片先隔离或拒绝有写风险的调用。T17、SC16、A05、A07、A08 均通过后，仅在 SC17 正式切换时按项复验纯读再开放。缺证继续关闭，保留获准主线 | G3，阻断越权分派 |
 | SC18 | `cortex_agent/bg_agents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_parallel.py` | 独立问题可并发并返回短结论和证据。可查进度、追问、取消。恢复重验主体、店铺、桥及预算，取消后无新调用 | G1+G3，停新派发并留痕 |
@@ -106,7 +116,7 @@ M03 复跑 M01 和 G0 的 `tests/test_service_routing.py`，不修改该文件�
 | SC25 | `cortex_agent/tools_general.py`、`cortex_agent/agent_tools.py`、`tests/test_tools_general.py` | 后台进程绑定账户、会话、所有者、任务和工作区。`bash_output`可读增量，`kill_bash`可按审批停止。跨会话或跨账户均拒绝枚举、增量读取和停止，超时取消后核实真实进程 | G4，停新建并核查存量 |
 | SC26 | `cortex_agent/tools_general.py`、`cortex_agent/ops_bridge.py`、`tests/test_ops_bridge_v2.py` | 宿主拒绝、额度耗尽或待回查时，直接命令、脚本、`MCP`与外部`CLI`均不得重发同一动作。无预置工具的获准操作仍可用 | G3+G4，留原单回查 |
 | SC27 | `cortex_agent/cli.py`、`cortex_agent/permission.py`、`tests/test_approval_tiers_and_context.py` | 独立`CLI`可按本地授权运行临时脚本并读停后台。不继承宿主凭据，不自动全放行。验证审批拒绝后零副作用 | G4+G6，保留本地只读 |
-| SC28 | `cortex_agent/agent_tools.py`、`cortex_agent/executor.py`、`tests/test_approval_flow.py` | 模拟已授权宿主工单，本端不另立单，缺授权拒绝，独立路径仍可预演与核账。幅度、保护词、库存、时效在写开关前检查，重复点击只执行一次，超时待回查。补 G7 未决状态交接 | G4+G7，关闭写开关 |
+| SC28 | `cortex_agent/agent_tools.py`、`cortex_agent/executor.py`、`tests/test_approval_flow.py` | 复验 SC28-止重发。审批认领、会话领星和 MCP 分别验同单防重与未知回查。模拟已授权宿主工单，本端不另立单，缺授权拒绝，独立路径仍可预演与核账。幅度、保护词、库存、时效在写开关前检查，重复点击只执行一次，超时待回查。补 G7 未决状态交接 | G4+G7，关闭写开关 |
 
 ## 本端交付与工程授权
 
@@ -126,7 +136,7 @@ M03 复跑 M01 和 G0 的 `tests/test_service_routing.py`，不修改该文件�
 | 编号 | 文件上限 | 交付与正反验收 | 复测 · 失败处理 |
 |---|---|---|---|
 | SC41 | `tests/test_session_import.py`、`tests/test_session_stats.py`、`tests/test_context_sessions.py` | 只读核查旧会话升级、分页、引用和用量。重复导入不覆盖，损坏记录不得伪造恢复，回退版本仍能读取旧副本 | G6，停止数据迁移 |
-| SC43 | `tests/test_vision_tiers.py`、`tests/test_knowledge_retrieval_fusion.py`、`tests/test_packaging_builtin_model.py` | 只读基准对照同机`CPU`、相同多语样本、无模型与有模型。记录召回、引用、视觉档位、包体、峰值内存、启动、首次使用和任务耗时。显式共享检索和视觉兜底兼容，缺等价性或收益不清不移除 | G6，保留已有实现 |
+| SC43 | `tests/test_vision_tiers.py`、`tests/test_knowledge_retrieval_fusion.py`、`tests/test_packaging_builtin_model.py` | 只读复用 A02 数据。同机 CPU、同多语样本对照有无模型，分测首检索和首图识别、从启动到首个正确结果、峰值与稳定内存、实际包体、召回、引用及视觉降级。保留显式共享检索和视觉兜底，缺等价性或收益不移除 | G6 及 SC43 专项，缺证保留现有实现 |
 | SC44 | `tests/test_mcp_chat_tools.py`、`tests/test_mcp_resources_prompts.py`、`tests/test_skills.py` | 只读检查直连、中转、外部启动器、授权资源和技能挂载。撤权后无调用，孤立`HTTP`零命中不足以下线 | G3+G6，保留协议兼容 |
 | SC45 | `scripts/check_constitution.py`、`tests/test_service_readiness.py` | 全仓终验覆盖旧实现、工程模式、调用契约和全部回归，不放松新分层目录、体量与依赖限制。缺测试、零收集、扩大豁免、仅新层通过均不得成功 | G1+G8，演练不签发 |
 | SC46 | 只读验收 | 只读逐项核销旧豁免，核对工程与运营入口、导入、授权、回归和回退证据。保留合法兼容实现，未解释的豁免阻断终验 | G5+G6，列缺口 |

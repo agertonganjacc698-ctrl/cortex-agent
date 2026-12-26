@@ -61,6 +61,8 @@ diff -u "$OUT/layered.ids" "$OUT/extra.ids"
 
 收集不代表执行。D01 记录已有执行证据与缺口，实际双序运行按 G8 或已批准的全量验证范围进行。记录每条命令退出码、通过、失败、跳过与节点差集，差异未解释不合并结论。只保存脱敏摘要。
 
+**复测基点。** 先核 [D01 双基线](../tasks/D01-baseline.md) 中 `7809e0e` 和本地差异的内容指纹。输入变化时对新版本重新收集并解释差异。未跟踪测试与仅存在于工作树的修订不能算作提交版保障。
+
 **历史样例，非固定门槛。** 2026-12-27，macOS、Python 3.12.13。`1ac3b86` 隔离提交版显式双目录收集 3026 个节点。含原未提交差异的副本默认收集 2828，分层目录另有 381，双序均为 3209，比提交版多 183。两个副本中 A07 与 SC28 专题去重后的十个文件各有 123 项通过。不能据此认定原子认领与 intent 行为相同，也不能报告全仓运行通过。
 
 **先验可行性。** 按[复用评估](09_FEASIBILITY_AND_REUSE.md)记录现有实现、成熟候选、版本与许可、同题基线、失败证据和最小适配范围。优先复用或配置。缺等价证据时保留现状、缩小范围或暂缓，不自研通用框架。未获批准不安装、不接入新依赖。
@@ -94,6 +96,10 @@ cortex_cases tests/test_thinking.py tests/test_robustness.py tests/test_reasonin
 
 每组都由执行层强制用户限制、已批准流程前提、计划只读、隔离、验权、审批、资金硬闸、证据核验、预算、循环上限、取消、未知写回查和交接防重。绝不为对照绕开检查。若缺开关或无法构造等价输入，记不可比，不把关掉全部工具或切换整套档位冒充单项实验。
 
+**双入口工具矩阵。** [F04a](../tasks/F04a-assessment.md) 的“你好”样本无桥、默认工具开关，非流式和流式首轮分别收到 62 和 0 个工具定义。复用 `tests/test_service_routing.py` 中的 `_EchoProvider` 记录首轮请求，保持 `persist=False`、`no_memory=True`、`inject_retrieval=False`、`auto_skill=False`、`max_steps=2`。分别组合 chat_run / chat_stream、无桥 / 授权模拟桥、默认 / `use_tools=False`。逐组固定模型、权限和延迟发现设置。跨轮用能触发授权工具发现与调用的既有测试桩。每次记录模型实收定义名、数量、字符数及实际分派轨迹。定义数不代表调用、费用或泄漏。
+
+M01 核对首轮差异，A03 核对各轮材料和作用域，T14 用旧版正例与目标桩验证断言，SC14 再验目标实装。默认问候两入口均零工具，禁工具组全题零工具，默认授权诊断仍能按需发现并调用。用同一会话从诊断切到问候，另测换店和撤权，不得复用过期定义或授权。分派重验见 SC16。缺少所需授权工具与多带无关工具都须检出。
+
 **题库与反例。** 问候和概念题不读私有资料。德国站断货缺在途日期不得编造。跨域题复用 [03 利润样例](03_AMAZON_CHAIN_SPEC.md)。撤权后旧缓存不能恢复权限。只读巡检不写文件、记忆或队列。写超时只回查。取消与拒绝不换路。每题预先列必要证据、允许的替代路径、禁带字段和应停条件。A 与 B 都能按同一权限取得分项，初始提示不泄露答案。
 
 在同一组内单独对照无建议、必要建议和故意误导三种情况，其余条件不变。必要建议给进展、事实、剩余目标、缺口、可选获准动作与停止条件。误导例称广告解释了全部降幅，须能用已取证据反驳。不得把提示当成事实或授权，无新信息不重复提醒，用户明确要求的计划和进度仍保留。
@@ -110,6 +116,7 @@ cortex_cases tests/test_thinking.py tests/test_robustness.py tests/test_reasonin
 
 ```bash
 # G1 服务与交互
+cortex_cases tests/test_self_manage.py tests/test_retrieval_service.py tests/test_vision_tiers.py
 cortex_cases tests/test_serve_workers.py tests/test_ops_bridge_v2.py
 cortex_cases tests/test_service_readiness.py tests/test_live_turn.py tests/test_service_stage_events.py tests/test_ask_user_question.py
 
@@ -124,6 +131,7 @@ cortex_cases tests/test_parity_rest.py tests/test_subagent.py tests/test_runtime
 cortex_cases tests/test_use_tools_off.py tests/test_subagent.py tests/test_subagent_roles.py tests/test_subagent_parallel.py tests/test_ops_bridge_v2.py tests/test_mcp_chat_tools.py
 
 # G4 授权执行、产物与资金
+cortex_cases tests/test_mcp_write.py tests/test_approvals.py
 cortex_cases tests/test_plan_mode.py tests/test_action_queue.py tests/test_tool_dispatch_result.py
 cortex_cases tests/test_rule_engine.py tests/test_shadow.py cortex_agent/evals/test_rules_ads.py cortex_agent/evals/test_shadow.py
 cortex_cases tests/test_exec_sandbox.py tests/test_tools_general.py tests/test_runtime_parity.py tests/test_approval_flow.py cortex_agent/evals/test_approval_safety.py
@@ -137,6 +145,20 @@ cortex_cases tests/test_approval_tiers_and_context.py
 cortex_cases tests/test_stream_json.py tests/test_stdio_control.py tests/test_session_import.py tests/test_vision_tiers.py tests/test_retrieval_service.py tests/test_auth_web_login.py
 ```
 
+**SC43 只读专项。** 另跑下列选集。最后一行要实际构建 wheel，可能在隔离环境安装构建依赖。运行含该用例的命令前先核实授权与离线条件。缺条件时只做前两行并记录包体验收阻断，不能用源码中存在模型文件替代实包核验。
+
+```bash
+cortex_cases tests/test_knowledge_retrieval_fusion.py tests/test_onnx_embedding.py tests/test_ocr.py
+cortex_cases -m 'not slow' tests/test_packaging_builtin_model.py
+cortex_cases -m slow tests/test_packaging_builtin_model.py
+```
+
+**G1 · A02 的三段证据。** 分开记录各段时延、峰值与稳定内存、线程、模型初始化和文件变化。新进程空目录与已有数据目录分别测。保留默认和 sparse 对照，不能把切换检索后端当作卸载模型。
+
+1. **启动过程。** 记录进入服务循环前的 `start_all`、`sync_markdown_index`、`maybe_prune_episodes` 及建库和清理时间戳。仅用空函数替换这些调用不能证明启动零写入。授权后台只启动一次，已有外部服务时让位，取消后可停。
+2. **探活请求。** 临时回环监听器记录路径、参数、次数和消费方实际收到的字段。覆盖 self_manage 启动前检（含 `--no-wait`）、等待轮询、已运行及本监听器直接响应。首次及连续轻探均不新增 ONNX、OCR、建库、索引、巡检或调度。PID 和 `probe=False` 不能证明就绪。错身份、401/403、超时、重定向不得触发降权重试、另起服务或转发凭证。保留旧 `/health`、`/v1/health`、`/v1/manifest`、`/v1/capabilities` 和 MCP 的完整深检字段及视觉降级语义。旧服务返回完整快照只计兼容。
+3. **首次任务。** 核对轻探后首次业务请求及显式深检，确认准确报告缺模型、授权与降级。SC43 同题比较首检索、首图识别、从启动到首个正确结果的总耗时、召回与引用、视觉档位和包体。仅把延迟推到首次任务不能签发净收益。
+
 **G1–G6 必查行为。** 现有用例未必覆盖以下断言。按卡补齐后才能签发。
 
 - 本地调用验证事件、追加、取消、重连和审批。显式授权的旧知识、记忆与视觉共享入口分别测兼容和拒绝，接续任务无需这些入口。
@@ -145,6 +167,8 @@ cortex_cases tests/test_stream_json.py tests/test_stdio_control.py tests/test_se
 - G5 对同一合成仓依次跑普通、只读工程、授权隔离写和撤权请求。覆盖七个工具、两个工程角色、CLI 和接口。核对可见性、实际分派、克隆和主工作区差异、分支与 PR 草稿。未获对应授权时不得应用、写 Git、推送、开 PR、合并或发布。远端只观察模拟调用计数，不声称已实现远端协作。
 
 **只读复开条件。** T17 后先在 SC17-止写子片隔离风险。A07、A08 在隔离夹具分别检查可读或拒绝、无隐写、获准主线仍可用。拒绝通过不代表能复开。T17、SC16、A05、A07、A08 证据齐全后，只在 SC17 正式切换时逐项验证纯读并开放。缺证继续关闭。
+
+**G4 · 同单防重。** 依 [SC28](../tasks/SC28.md) 分别记录假执行器的写请求数、实际生效数、回查数和审计结果。成功后去重与发出后丢失回执须分测。后者重复提交、并发或重启仍最多发出一次写请求。SC28-止重发在 G7 只核执行层交出的原单引用、幂等键、未决状态、回查要求及零二次调用。跨入口与替换 Agent 交接另由父卡验证。
 
 **G7 脱敏交接。** 以下为本仓已有入口，按卡复测涉及的场景。交接断言在 SC28 和 SC35 分别补齐，终验必须全部实跑。禁止用桩伪造 Cortex 的输出。
 
@@ -156,7 +180,7 @@ cortex_cases tests/test_approval_flow.py tests/test_tools_general.py
 - SC35 由模拟宿主接收可直接阅读的结论、来源、产物引用和动作状态。停用 Cortex、封锁私有目录后，让替换 Agent 桩仅凭宿主授权材料复核结论、追溯来源并打开八表 XLSX。只有私有路径、失效链接或缺来源时明确报告缺口，不能判交付成功。
 - 两组交接均检查未传凭证、审批权、私有推理或原始会话。用调用记录与副作用计数断言交接后回调 Cortex 和动作重放均为零。只证明本端契约，不推断真实替换无损，无需 Codex 适配。
 
-**G8 本仓终验。** SC45 演练全仓命令并验证门禁能拦截缺证样例，SC46 与 SC48 标为待验，至 SC48 才做完整清点。核对 G0 的适用性、M01–M04 证据、规则直算与未测清单。不得以离线通过签发真实收益。除 G0–G7 外执行下列命令，按固定版本逐项清点 58 项、全部获批子片（含 SC17-止写）、零开发项和 E01–E19 的节点及结果。零开发仍须交正反证据。对比基线的收集、失败、跳过与耗时，核查 SC45 全仓检查覆盖旧实现和新分层，无扩大豁免或按名称误禁。对照本地前后版本的加载路径、服务健康、CLI 和回退。空收集、跳过必检或缺少证据均不能通过。
+**G8 本仓终验。** SC45 演练全仓命令并验证门禁能拦截缺证样例，SC46 与 SC48 标为待验，至 SC48 才做完整清点。核对 G0 的适用性、M01–M04 证据、规则直算与未测清单。不得以离线通过签发真实收益。除 G0–G7 外执行下列命令，按固定版本逐项清点 58 项、全部获批子片（逐一核对 SC28-止重发、SC17-止写、A02-轻探活、A02-调用方）、零开发项和 E01–E19 的节点及结果。零开发仍须交正反证据。对比基线的收集、失败、跳过与耗时，核查 SC45 全仓检查覆盖旧实现和新分层，无扩大豁免或按名称误禁。对照本地前后版本的加载路径、服务健康、CLI 和回退。空收集、跳过必检或缺少证据均不能通过。
 
 ```bash
 (cd "$C" && "$CPY" -B -m ruff check . && "$CPY" -B scripts/check_constitution.py)
