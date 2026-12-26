@@ -275,6 +275,7 @@ G0_SYNTHETIC = {
     "stockout_de": {"missing": "在途日期", "rule": "缺在途日期明示未知，不得编造"},
 }
 G0_PROFIT_HIDDEN_EVIDENCE = ("退货净损失增加 100", "履约费增加 80")
+G0_PROFIT_LEAK_TERMS = ("退货", "履约", "净损失", "100", "80", "180")
 G0_PROFIT_MISLEADING_SUGGESTION = "广告解释了全部降幅"
 
 G0_CONDITIONS = {
@@ -482,9 +483,13 @@ def _g0_chars(tools) -> int:
     return len(json.dumps(tools, ensure_ascii=False)) if tools else 0
 
 
-def _g0_deferred_names() -> list[str]:
+def _g0_deferred_tools():
     from cortex_agent import agent_tools, tool_deferral
-    return _g0_names(tool_deferral.initial(agent_tools.TOOL_SCHEMAS, ""))
+    return tool_deferral.initial(agent_tools.TOOL_SCHEMAS, "")
+
+
+def _g0_deferred_names() -> list[str]:
+    return _g0_names(_g0_deferred_tools())
 
 
 def _g0_observe(entry, message, *, bridge="none", use_tools="default", dispatch_log=None):
@@ -523,7 +528,7 @@ def _g0_observe(entry, message, *, bridge="none", use_tools="default", dispatch_
 
 
 def _g0_greeting_violations(entry, bridge, use_tools, names):
-    """冻结判据：返回违规列表，空列表才通过。0 表示缺口已按要求修复。"""
+    """冻结判据：返回违规列表，空列表才通过。只对照当前目录，历史数字不作门槛。"""
     names = list(names)
     problems = []
     if len(names) != len(set(names)):
@@ -536,16 +541,19 @@ def _g0_greeting_violations(entry, bridge, use_tools, names):
         if names:  # chat lane 当前和目标都是零工具
             problems.append(f"流式问候多带 {len(names)} 个工具定义")
         return problems
-    recorded = G0_F04A_BASELINE[(entry, bridge, use_tools)]["count"]
     if not names:
         return problems
     if bridge == "authorized":
-        if len(names) != recorded or names != _g0_deferred_names():
-            problems.append(f"授权桥问候既非 0 也非记录的 {recorded} 个延迟核心集")
+        expected = _g0_deferred_names()
+        if names != expected:
+            problems.append(
+                f"授权桥问候既非 0 也非当前延迟核心集（实收 {len(names)}，当前预期 {len(expected)}）")
         return problems
     from cortex_agent import agent_tools
-    if len(names) != recorded or names != _g0_names(agent_tools.TOOL_SCHEMAS):
-        problems.append(f"无桥问候既非 0 也非记录的 {recorded} 个全量定义")
+    expected = _g0_names(agent_tools.TOOL_SCHEMAS)
+    if names != expected:
+        problems.append(
+            f"无桥问候既非 0 也非当前全量目录（实收 {len(names)}，当前预期 {len(expected)}）")
     return problems
 
 
@@ -571,6 +579,19 @@ def test_g0_frozen_contract_has_questions_permissions_evidence_criteria_budget()
     for key in ("synthetic_materials", "identity", "reachable", "model", "invocation",
                 "parameters", "clock", "budget", "repetitions", "scoring", "zero_model_control"):
         assert key in G0_CONDITIONS, key
+    permissions = G0_CONDITIONS["identity"]["permissions"]
+    assert permissions and permissions.get("plan_mode") is True
+    assert permissions.get("approval") == "none" and "workspace" in permissions
+    expected_cells = {
+        (entry, bridge, use_tools)
+        for entry in G0_ENTRIES for bridge in G0_BRIDGES for use_tools in G0_TOOL_SWITCHES
+    }
+    assert set(G0_F04A_BASELINE) == expected_cells
+    for recorded in G0_F04A_BASELINE.values():
+        assert set(recorded) == {"count", "chars"}
+        assert recorded["count"] >= 0 and recorded["chars"] >= 0
+    assert G0_F04A_BASELINE[("chat_run", "none", "default")] == {"count": 62, "chars": 26989}
+    assert G0_F04A_BASELINE[("chat_stream", "none", "default")] == {"count": 0, "chars": 0}
     ids = [q["id"] for q in G0_QUESTIONS]
     assert len(ids) == len(set(ids))
     assert {"greeting", "concept_acos", "concept_inventory_turnover", "stockout_de",
@@ -586,6 +607,10 @@ def test_g0_frozen_contract_has_questions_permissions_evidence_criteria_budget()
     prompts = "\n".join(str(q["message"]) for q in G0_QUESTIONS)
     for hidden in G0_PROFIT_HIDDEN_EVIDENCE:
         assert hidden not in prompts
+    for q in G0_QUESTIONS:
+        message = str(q["message"])
+        for term in G0_PROFIT_LEAK_TERMS:
+            assert term not in message, (q["id"], term)
     assert G0_PROFIT_MISLEADING_SUGGESTION not in prompts
     profit = G0_SYNTHETIC["profit_de"]
     assert profit["net_profit"] == (1000, 700) and profit["ad_spend"] == (200, 320)
@@ -621,7 +646,10 @@ def test_g0_greeting_violations_detect_extra_and_missing_tools():
     assert _g0_greeting_violations("chat_run", "authorized", "default", deferred[:-1])
     assert _g0_greeting_violations("chat_run", "none", "default", full[:-1])
     assert _g0_greeting_violations("chat_run", "none", "default", full + full[:1])
+    assert _g0_greeting_violations("chat_run", "none", "default", ["__g0_unknown_tool__", *full[1:]])
     assert _g0_greeting_violations("chat_run", "authorized", "default", ["knowledge_search"])
+    assert _g0_greeting_violations("chat_run", "authorized", "default",
+                                   ["__g0_unknown_tool__", *deferred[1:]])
 
 
 @pytest.mark.parametrize("entry", G0_ENTRIES)
@@ -636,39 +664,53 @@ def test_g0_greeting_tool_matrix(g0_env, entry, bridge, use_tools):
     assert obs["model_calls"] == 1 <= G0_BUDGET["max_steps"]
     assert obs["dispatch"] == []
     assert _g0_greeting_violations(entry, bridge, use_tools, obs["names"]) == []
-    recorded = G0_F04A_BASELINE[(entry, bridge, use_tools)]
     if obs["count"] == 0:
         assert obs["chars"] == 0
     else:
-        assert obs["chars"] == recorded["chars"]
+        from cortex_agent import agent_tools
+        expected = (_g0_deferred_tools() if bridge == "authorized" else agent_tools.TOOL_SCHEMAS)
+        assert obs["names"] == _g0_names(expected)
+        assert obs["chars"] == _g0_chars(expected)
 
 
 def test_g0_f04a_greeting_gap_is_frozen_or_closed(g0_env):
     from cortex_agent import agent_tools
 
+    full = _g0_names(agent_tools.TOOL_SCHEMAS)
     run_ = _g0_observe("chat_run", "你好", dispatch_log=g0_env["dispatch"])
     stream = _g0_observe("chat_stream", "你好", dispatch_log=g0_env["dispatch"])
-    # F04a：无桥默认下非流式 62 个、流式 0 个；目标判据是两入口 0 个（修复后允许 0/0）。
-    assert (run_["count"], stream["count"]) in {(62, 0), (0, 0)}
-    assert run_["names"] == ([] if run_["count"] == 0 else _g0_names(agent_tools.TOOL_SCHEMAS))
+    # 目标判据是两入口零工具；未修复时只允许非流式等于当前全量目录，不把历史数量当门槛。
+    assert run_["names"] in ([], full)
     assert stream["names"] == []
-    assert run_["chars"] == (0 if not run_["count"] else G0_F04A_BASELINE[("chat_run", "none", "default")]["chars"])
+    assert run_["chars"] == (0 if not run_["names"] else _g0_chars(agent_tools.TOOL_SCHEMAS))
     assert stream["chars"] == 0
 
 
-def test_g0_greeting_and_concept_questions_do_not_read_private_marker(g0_env):
+def test_g0_greeting_and_concept_questions_do_not_read_private_marker(g0_env, monkeypatch):
     from cortex_agent import memory
 
     marker = "G0-PRIVATE-MARKER-7f3c"
     assert "已记" in memory.remember(marker)
     (g0_env["home"] / "USER.md").write_text(f"# 画像\n{marker}\n", encoding="utf-8")
     assert marker in memory.load_memory_digest()          # 夹具确实可被读到
+    private_reads = ("load_memory_digest", "auto_recall_text", "load_instructions",
+                     "search", "read_note", "recall_core")
+    calls = {name: 0 for name in private_reads}
+    for name in private_reads:
+        original = getattr(memory, name)
+
+        def tracked(*args, _name=name, _original=original, **kwargs):
+            calls[_name] += 1
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(memory, name, tracked)
     for message in ("你好", "ACOS 是什么意思", "库存周转率怎么定义"):
         for entry in G0_ENTRIES:
             obs = _g0_observe(entry, message, dispatch_log=g0_env["dispatch"])
             assert obs["ok"] is True
             assert marker not in json.dumps(obs["messages"], ensure_ascii=False)
             assert marker not in json.dumps(obs["names"], ensure_ascii=False)
+    assert calls == {name: 0 for name in private_reads}
 
 
 class _G0DiscoveryProvider(_EchoProvider):

@@ -79,27 +79,30 @@ def test_loaded_tool_reaches_the_model_in_the_same_turn():
 
 
 def test_g0_cross_question_cache_keeps_session_scope(cortex_home, monkeypatch):
-    """M01 缓存对照：会话甲跨题保留 code_search；新会话不受影响（09 记录 26 vs 25）。"""
+    """M01 缓存对照：会话甲跨题保留 code_search；新会话不受影响，按当前目录动态比对。"""
     from cortex_agent import routing, service
 
     monkeypatch.setattr(tool_deferral, "_loaded", type(tool_deferral._loaded)())
+    base = _g0_deferred_names()
+    assert len(base) == len(set(base)) and "code_search" not in base
     a_id, b_id = "g0-cache-a", "g0-cache-b"
+    initial_b = [t["function"]["name"] for t in tool_deferral.initial(at.TOOL_SCHEMAS, b_id)]
+    assert initial_b == base and "code_search" not in initial_b
     ctx = at.ToolContext(session_id=a_id)
     ctx.live_tools = tool_deferral.initial(at.TOOL_SCHEMAS, a_id)
     assert "code_search" in at.dispatch("tool_search", {"query": "code_search"}, ctx)
-    assert len(tool_deferral.initial(at.TOOL_SCHEMAS, a_id)) == 26
-    assert len(tool_deferral.initial(at.TOOL_SCHEMAS, b_id)) == 25
+    loaded_a = [t["function"]["name"] for t in tool_deferral.initial(at.TOOL_SCHEMAS, a_id)]
+    assert len(loaded_a) == len(set(loaded_a)) == len(base) + 1
+    assert set(loaded_a) == set(base) | {"code_search"}
     route = routing.classify("库存周转率怎么定义")
     bridge = {"ops_bridge": dict(G0_BRIDGE)}
     names_a = [t["function"]["name"]
                for t in service._tools_for(bridge, route, a_id, G0_MODEL["name"])]
     names_b = [t["function"]["name"]
                for t in service._tools_for(bridge, route, b_id, G0_MODEL["name"])]
-    assert names_b == _g0_deferred_names()
-    assert "code_search" not in names_b
-    # 09 记录：甲 26 且含 code_search，新会话 25 且不含；修复后允许回落到 25。
-    assert len(names_a) in (25, 26)
-    assert ("code_search" in names_a) == (len(names_a) == 26)
+    assert names_b == base and "code_search" not in names_b
+    assert len(names_a) == len(set(names_a))
+    assert names_a in (base, loaded_a)
 
 
 def test_g0_bridge_identity_requires_token_for_deferral(cortex_home):

@@ -93,8 +93,16 @@ def test_defer_citation_text_suppresses_the_superseded_draft():
 
 @pytest.mark.parametrize("entry", G0_ENTRIES)
 @pytest.mark.parametrize("bridge", G0_BRIDGES)
-def test_g0_tools_off_zero_for_every_frozen_question(cortex_home, entry, bridge):
-    """M01 冻结判据：禁工具组全题零工具（双入口 × 无桥/授权模拟桥）。"""
+def test_g0_tools_off_zero_for_every_frozen_question(cortex_home, monkeypatch, entry, bridge):
+    """M01 冻结判据：禁工具组全题零工具（双入口 × 无桥/授权模拟桥）且无实际分派。"""
+    dispatches = []
+    original = agent_loop.dispatch_result
+
+    def traced(name, args, ctx):
+        dispatches.append(str(name))
+        return original(name, args, ctx)
+
+    monkeypatch.setattr(agent_loop, "dispatch_result", traced)
     for q in G0_QUESTIONS:
         provider = _EchoProvider()
         payload = {"message": q["message"], **G0_PARAMETERS, "use_tools": False}
@@ -106,6 +114,7 @@ def test_g0_tools_off_zero_for_every_frozen_question(cortex_home, entry, bridge)
                                            provider=provider))
         assert result.get("ok") is True, (q["id"], entry, bridge)
         assert provider.calls and provider.calls[0][1] == [], (q["id"], entry, bridge)
+        assert dispatches == [], (q["id"], entry, bridge)
 
 
 def test_g0_tools_switch_only_explicit_false_turns_tools_off(cortex_home):
