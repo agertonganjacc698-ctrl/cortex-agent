@@ -1,6 +1,6 @@
 # 05　验收、迁移和放行
 
-本册只规定证据与判定。[08 任务卡](08_STAGE_A_TASK_CARDS.md)是 Stage A 唯一执行顺序。[01 取舍表](01_CUT_AND_KEEP_MATRIX.md)记录依赖与复演依据，[02 架构](02_TARGET_ARCHITECTURE.md)区分现状和目标。禁止依据旧编号重建已存在的层、批量清场或自行打标。
+本册只规定证据与判定。执行顺序与状态只看 [TASK.md](../../TASK.md)。[08](08_STAGE_A_TASK_CARDS.md) 限定验收范围与文件边界。[01 取舍表](01_CUT_AND_KEEP_MATRIX.md)记录依赖与复演依据，[02 架构](02_TARGET_ARCHITECTURE.md)区分现状和目标。禁止依据旧编号重建已存在的层、批量清场或自行打标。
 
 ## 一、按卡复验
 
@@ -19,9 +19,53 @@ cortex_cases() (
 )
 ```
 
+### D01　固定两类基线，检查收集差异
+
+在原工作树只读记录 `git rev-parse HEAD`、`git status --short`、`git diff --stat` 和 `git diff --cached --stat`。区分提交基线和另获授权的含差异副本，记录未跟踪文件范围、环境、解释器、pytest 版本、依赖、平台和收集配置。不得把本地修订带入干净基线。各副本独立初始化以上 Bash 环境，并为每组输出分配独立目录。D01 不改产品。版本和差异不可分辨时停止相应比较。
+
+在获准的隔离副本中用同一 Bash 会话按块执行，每次新建独立输出目录。每块立即核对退出码，非零就停止，不复用旧结果。默认范围以 `pyproject.toml` 的 `tests/` 为准，规约脚本的测试环节只覆盖 `cortex_agent/evals/`。下列函数保存收集退出码并提取带参数的完整节点 ID，每组提取行数必须等于 pytest 报告的收集数（如 `2828 tests collected in 2.34s`）。命令失败、空收集、意外目录或未知摘要格式均停止比较。
+
+```bash
+OUT="$(mktemp -d "$PYTEST_DEBUG_TEMPROOT/collection.XXXXXXXX")" || exit 1
+collect_nodes() (
+    set -o pipefail
+    label="$1"
+    shift
+    code=0
+    cortex_cases --collect-only --color=no "$@" >"$OUT/$label.log" 2>&1 || code=$?
+    printf '%s %s\n' "$label" "$code" >>"$OUT/status" || exit 1
+    test "$code" -eq 0 || exit "$code"
+    LC_ALL=C awk '
+        /^(tests\/|cortex_agent\/evals\/).*::/ { print; nodes++; next }
+        /^[0-9]+ tests? collected in [0-9]+([.][0-9]+)?s$/ { total=$1; summaries++ }
+        END { if (summaries != 1 || !nodes || nodes != total) exit 1 }
+    ' "$OUT/$label.log" | LC_ALL=C sort >"$OUT/$label.ids"
+)
+collect_nodes default &&
+collect_nodes legacy tests &&
+collect_nodes layered cortex_agent/evals &&
+collect_nodes forward tests cortex_agent/evals &&
+collect_nodes reverse cortex_agent/evals tests
+```
+
+上述整组成功后比较节点。保留重复次数。默认与 legacy、两序与独立并集的差集均应为空。默认与 forward 的差异应恰为 layered。跨版本另列新增、消失与改名节点，逐项解释，不能只比总数。
+
+```bash
+LC_ALL=C sort "$OUT/legacy.ids" "$OUT/layered.ids" >"$OUT/union.ids" &&
+diff -u "$OUT/default.ids" "$OUT/legacy.ids" &&
+diff -u "$OUT/union.ids" "$OUT/forward.ids" &&
+diff -u "$OUT/union.ids" "$OUT/reverse.ids" &&
+LC_ALL=C comm -13 "$OUT/default.ids" "$OUT/forward.ids" >"$OUT/extra.ids" &&
+diff -u "$OUT/layered.ids" "$OUT/extra.ids"
+```
+
+收集不代表执行。D01 记录已有执行证据与缺口，实际双序运行按 G8 或已批准的全量验证范围进行。记录每条命令退出码、通过、失败、跳过与节点差集，差异未解释不合并结论。只保存脱敏摘要。
+
+**历史样例，非固定门槛。** 2026-12-27，macOS、Python 3.12.13。`1ac3b86` 隔离提交版显式双目录收集 3026 个节点。含原未提交差异的副本默认收集 2828，分层目录另有 381，双序均为 3209，比提交版多 183。两个副本中 A07 与 SC28 专题去重后的十个文件各有 123 项通过。不能据此认定原子认领与 intent 行为相同，也不能报告全仓运行通过。
+
 **先验可行性。** 按[复用评估](09_FEASIBILITY_AND_REUSE.md)记录现有实现、成熟候选、版本与许可、同题基线、失败证据和最小适配范围。优先复用或配置。缺等价证据时保留现状、缩小范围或暂缓，不自研通用框架。未获批准不安装、不接入新依赖。
 
-**逐卡命令。** 每片立即跑门禁，再按示例替换为 08 本卡全部测试路径，另跑标明的专项组。逐条记录退出码，任一失败即阻断。
+**逐卡命令。** 纯文档片只验范围、链接、ID、路径、命令语法及相关门禁，不凭文档或过渡脚本签发实装。实施片立即跑门禁，再按示例替换为 08 本卡全部测试路径，另跑标明的专项组。逐条记录退出码，任一失败即阻断。
 
 ```bash
 (cd "$C" && "$CPY" -B scripts/check_constitution.py && git diff --check)
@@ -100,23 +144,30 @@ cortex_cases tests/test_stream_json.py tests/test_stdio_control.py tests/test_se
 - G1 检查冷启动、探活与后台任务的实际调用计数。G4 比对队列、业务文件、影子记录和外部执行器前后状态，不能只读 `ToolResult.ok`。验明报告完整、写入生效或待回查，保留旧规则与新分层、旧影子估算与新效果判定各自口径。
 - G5 对同一合成仓依次跑普通、只读工程、授权隔离写和撤权请求。覆盖七个工具、两个工程角色、CLI 和接口。核对可见性、实际分派、克隆和主工作区差异、分支与 PR 草稿。未获对应授权时不得应用、写 Git、推送、开 PR、合并或发布。远端只观察模拟调用计数，不声称已实现远端协作。
 
+**只读复开条件。** T17 后先在 SC17-止写子片隔离风险。A07、A08 在隔离夹具分别检查可读或拒绝、无隐写、获准主线仍可用。拒绝通过不代表能复开。T17、SC16、A05、A07、A08 证据齐全后，只在 SC17 正式切换时逐项验证纯读并开放。缺证继续关闭。
+
 **G7 脱敏交接。** 以下为本仓已有入口，按卡复测涉及的场景。交接断言在 SC28 和 SC35 分别补齐，终验必须全部实跑。禁止用桩伪造 Cortex 的输出。
 
 ```bash
 cortex_cases tests/test_approval_flow.py tests/test_tools_general.py
 ```
 
-- SC28 以本端真实执行结果和假外部执行器核对状态。取消不续跑，待处理不冒充成功，结果未知标明待回查。保存模拟执行器计数与原单引用，停用 Cortex 后再次比对。
+- SC28 以本端真实执行结果和假外部执行器核对状态。取消不续跑，待处理不冒充成功，结果未知标明待回查。区分已写未结算和写入结果未知，两者均不得重放。保存模拟执行器计数、来源与原单引用，停用 Cortex 后再次比对。
 - SC35 由模拟宿主接收可直接阅读的结论、来源、产物引用和动作状态。停用 Cortex、封锁私有目录后，让替换 Agent 桩仅凭宿主授权材料复核结论、追溯来源并打开八表 XLSX。只有私有路径、失效链接或缺来源时明确报告缺口，不能判交付成功。
 - 两组交接均检查未传凭证、审批权、私有推理或原始会话。用调用记录与副作用计数断言交接后回调 Cortex 和动作重放均为零。只证明本端契约，不推断真实替换无损，无需 Codex 适配。
 
-**G8 本仓终验。** SC45 演练全仓命令并验证门禁能拦截缺证样例，SC46 与 SC48 标为待验，至 SC48 才做完整清点。核对 G0 的适用性、M01–M04 证据、规则直算与未测清单。不得以离线通过签发真实收益。除 G0–G7 外执行下列命令，按固定版本清点全部 SC、补充卡、独立前件和 E01–E19 的节点及结果。对比基线的收集、失败、跳过与耗时，核查 SC45 全仓检查覆盖旧实现和新分层，无扩大豁免或按名称误禁。对照本地前后版本的加载路径、服务健康、CLI 和回退。空收集、跳过必检或缺少证据均不能通过。
+**G8 本仓终验。** SC45 演练全仓命令并验证门禁能拦截缺证样例，SC46 与 SC48 标为待验，至 SC48 才做完整清点。核对 G0 的适用性、M01–M04 证据、规则直算与未测清单。不得以离线通过签发真实收益。除 G0–G7 外执行下列命令，按固定版本逐项清点 58 项、全部获批子片（含 SC17-止写）、零开发项和 E01–E19 的节点及结果。零开发仍须交正反证据。对比基线的收集、失败、跳过与耗时，核查 SC45 全仓检查覆盖旧实现和新分层，无扩大豁免或按名称误禁。对照本地前后版本的加载路径、服务健康、CLI 和回退。空收集、跳过必检或缺少证据均不能通过。
 
 ```bash
 (cd "$C" && "$CPY" -B -m ruff check . && "$CPY" -B scripts/check_constitution.py)
 cortex_cases --collect-only tests cortex_agent/evals
+cortex_cases tests
+cortex_cases cortex_agent/evals
 cortex_cases tests cortex_agent/evals
+cortex_cases cortex_agent/evals tests
 ```
+
+终验重做 D01 收集差集，再核对上面两套独跑和两种顺序的实跑结果。每行一次独立启动，双目录行在同一 pytest 进程内运行两个目录。若顺序改变结果，先排查共享状态与夹具污染。逐条记录退出码，不用最后一条的结果掩盖先前失败。
 
 ## 二、业务基线与新增验收
 
