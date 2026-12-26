@@ -29,14 +29,16 @@ M 卡遵循 [G0](05_EVALS_AND_MIGRATION.md)。先将旧接线正例固定在旧�
 | A08 待办 | SC17 后 | `cortex_agent/agent_tools.py`、`cortex_agent/action_queue.py`、`tests/test_action_queue.py` | 比较提案前后队列和审计。只读预览不入队，授权入队仅一次，取消和重复调用不新增任务 | G3+G4，停入队并核账 |
 | A06 待办 | SC18 后 | `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_parallel.py` | 按需选授权模板，不固定拆解。子任务只收子问题、范围、证据与额度，只回摘要、引用和缺口。并发任务埋不同标记，禁止整段历史转发、横向泄漏或越权回传 | G2+G3，停派发 |
 | M02 待办 | SC19 后 | `cortex_agent/guard_level.py`、`cortex_agent/agent_loop.py`、`tests/test_progress_narration.py` | 原第 4 条工具结果含提醒的断言留在旧夹具。目标提示单标来源，不改工具事实或用户原话。分别对照计划、回看和利润题下一步建议，允许反驳与改道。只减冗余，保留用户要求的计划、进度和强制检查 | G0+G3，无法单独开关则只记差异 |
-| M03 待办 | SC22 后 | `cortex_agent/thinking.py`、`tests/test_thinking.py`、`tests/test_service_routing.py` | 分离主轮路由与子任务推理设置。主轮无进度不等同子任务。分别捕获问候、工作轮、子任务和下一轮的解析与实际请求，尊重显式设置及默认值，禁止串轮 | G0+G1，保留已验配置 |
-| M04 待办 | SC22 后 | `cortex_agent/providers/chain.py`、`tests/test_robustness.py`、`tests/test_thinking.py` | 对照直连、双成员首选与首事件前失败转备，检查实际成员最终参数。支持时传递显式及自适应值，支持时保持本地默认 high，`auto` 按提供方语义处理（本次 OpenAI 兼容样例省略），未知不伪造支持，已有输出或副作用禁止切换 | G0+G6，缺必需能力即停 |
+| M03 待办 | SC22 后 | `cortex_agent/agent_tools.py`、`cortex_agent/thinking.py`、`tests/test_thinking.py` | 从可信建任务处标明来源，禁止仅凭静默、缺路由或用户自报识别子任务。旧夹具保留静默模拟正例。对照静默主轮问候与工作题、真实子任务及并发、下一轮的解析和最终请求。尊重显式设置与默认值，未知内部来源保守兼容，子任务与未知来源均不得改写共享主线设置 | G0+G1，保留已验配置 |
+| M04 待办 | SC22 后 | `cortex_agent/providers/chain.py`、`tests/test_robustness.py`、`tests/test_thinking.py` | 对照直连、双成员首选与首事件前失败转备，检查实际成员最终参数。支持时传递显式及自适应值，并保持本地默认 high，`auto` 按提供方语义处理（本次 OpenAI 兼容样例省略），未知不伪造支持，已有输出或副作用禁止切换 | G0+G6，缺必需能力即停 |
 | A09 待办 | SC26 后 | `cortex_agent/agent_tools.py`、`cortex_agent/agent_loop.py`、`tests/test_tool_dispatch_result.py` | 核对退出码、产物读回和动作状态。`ToolResult.ok` 为真但缺产物或返回业务错误不得报成功。异步受理保持待处理，写入未知不重发 | G4，标记未核实 |
 | A10 待办 | SC28 后 | `tests/test_rule_engine.py`、`cortex_agent/evals/test_rules_ads.py` | 固定同一 CSV 和画像，对照 `rule_engine` 与 `amazon.rules_ads` 的分组、保护词、动态门槛和时间窗。记录不可比字段，未解释差异不合并 | G4，保留双链 |
 | A11 待办 | SC28 后 | `tests/test_shadow.py`、`cortex_agent/evals/test_shadow.py` | 用同一后续报表区分旧影子机会估算与新规则效果判定。断言未到期、无效、LOSS 优先和跨活动不串账，禁止把模拟节省计作实绩 | G4，隔离口径 |
 | A12 待办 | SC38 后 | `cortex_agent/git_workflow.py`、`tests/test_git_workflow.py` | 隔离本地仓核对分支、差异和获批本地写。预览与拒绝不改引用、索引或工作区，不连远端 | G5，保留只读 |
 | A13 待办 | SC38 后 | `cortex_agent/code_review.py`、`cortex_agent/code_agent.py`、`tests/test_code_review.py` | 合成差异触发审查，正常改动不误报。核对 PR 草稿包含测试及风险，未获授权不推送、不开 PR、不合并或发布 | G5，停在草稿 |
 | A14 待办 | SC40 后 | `tests/test_code_agent.py`、`tests/test_service_readiness.py`、`tests/test_serve_workers.py` | 同环境对照冷启动、普通请求与首次授权工程调用。检查加载与工具轨迹、峰值内存和耗时。普通请求无工程执行，授权调用可用，缺非必要依赖时主服务仍可探活 | G1+G5+G6，回退加载策略 |
+
+M03 复跑 M01 和 G0 的 `tests/test_service_routing.py`，不修改该文件。若需改动 `skill_reflect.py` 等其他静默调用点，先按三文件上限另拆片评审，不并入 M03。
 
 ## 契约迁移前件
 
