@@ -10,7 +10,7 @@
 
 [KLIEOP](https://github.com/agertonganjacc698-ctrl/klieop) 是业务主体和 Harness Host。
 Cortex 当前是随宿主分发的 Python 运行时，保留独立 CLI（`cortex chat`）和本地个人能力。
-目标是用 Rust 构建原生内嵌的默认智能核心，让 Amazon 专业运营、通用执行与能力构建共用同一内核。
+目标是让 Amazon 专业运营、通用执行与能力构建共用原生内嵌的默认智能核心。先实测随包 Python 进程与成熟 Rust 组件的等价性和收益，再选实施路径，不预设全量重写。
 Codex 等外部 Agent 可按需选用。KLIEOP 管理正式业务资产、版本、评审、发布和进化治理。
 
 立项理由见 [ADR-0001](./docs/decisions/0001-why-build-this.md)。
@@ -54,6 +54,7 @@ systemctl restart cortex-agent        # 生产 serve（127.0.0.1:8765）改完�
 Cortex 只在获准范围内执行并交回证据、产物引用和未决状态。缺输入时说明缺口、降级或停止，不另建业务系统，不用独立 CLI 的个人状态补位。
 
 - **Stage A** 只做现有能力的契约保护、上下文去重、权限和安全修复、有证据的合并或退役、回归补齐。新增 Workflow、进化机制和 Rust 实施均须另行批准。禁止新增业务或提前读取飞书 SOP，包括 04、07。
+- 每片先按[可行性与复用](./docs/refactor/09_FEASIBILITY_AND_REUSE.md)做同题对照，能用确定性规则就不调用模型。优先复用既有实现或配置成熟上游，只做证据支持的最小适配。无成熟安全方案先缩减或暂停，禁止让 AI 自研通用基础设施。
 - 本仓执行顺序以 [08 任务卡](./docs/refactor/08_STAGE_A_TASK_CARDS.md) 为准，逐项查 [01 取舍表](./docs/refactor/01_CUT_AND_KEEP_MATRIX.md) 和 [05 验收](./docs/refactor/05_EVALS_AND_MIGRATION.md)。撤销旧 13 卡统一清场和 A4 打标安排。历史记录不得用作删除授权。
 - 只改本仓，每次一个垂直切片、最多 3 个文件。每片改完立即跑 `python3 scripts/check_constitution.py` 及本仓受影响的入口与契约检查。用模拟宿主和替换 Agent 验证交接后无需回调 Cortex、未决动作不重放。宿主改造和联测不作门禁，模拟结果不证明真实切换无损。记录版本、复现、正反例、退出码、缺口和回退路径。
 - 保留 19 条基础 Eval 和旧 `tests/`。现有门禁脚本仅覆盖过渡检查，`--new-only` 或默认通过均不能代替全仓与本地契约验收。现行脚本仍有旧工程禁名与豁免，后续按能力边界对齐并按项核销 `LEGACY_STAGE_A_EXCLUDE`，不得靠扩大豁免、改名或删除测试达标。
