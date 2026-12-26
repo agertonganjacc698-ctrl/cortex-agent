@@ -13,6 +13,7 @@ import pytest
 from cortex_agent import (agent_loop, agent_tools as at, bg_agents, config, doc_reader, guard_level,
                          permission_rules, script_tool, structured, tool_deferral, tools_general as tg)
 from cortex_agent.providers import anthropic_provider as ap
+from tests.test_service_routing import G0_BRIDGE, G0_MODEL, _g0_deferred_names
 
 
 # ── 按需加载 ────────────────────────────────────────────────────────────────
@@ -75,6 +76,44 @@ def test_loaded_tool_reaches_the_model_in_the_same_turn():
                                render=lambda s: None, narrate=lambda s: None,
                                tools=tool_deferral.initial(at.TOOL_SCHEMAS, "live"))
     assert "run_image_ocr" not in seen[0] and "run_image_ocr" in seen[1]
+
+
+def test_g0_cross_question_cache_keeps_session_scope(cortex_home, monkeypatch):
+    """M01 缓存对照：会话甲跨题保留 code_search；新会话不受影响（09 记录 26 vs 25）。"""
+    from cortex_agent import routing, service
+
+    monkeypatch.setattr(tool_deferral, "_loaded", type(tool_deferral._loaded)())
+    a_id, b_id = "g0-cache-a", "g0-cache-b"
+    ctx = at.ToolContext(session_id=a_id)
+    ctx.live_tools = tool_deferral.initial(at.TOOL_SCHEMAS, a_id)
+    assert "code_search" in at.dispatch("tool_search", {"query": "code_search"}, ctx)
+    assert len(tool_deferral.initial(at.TOOL_SCHEMAS, a_id)) == 26
+    assert len(tool_deferral.initial(at.TOOL_SCHEMAS, b_id)) == 25
+    route = routing.classify("库存周转率怎么定义")
+    bridge = {"ops_bridge": dict(G0_BRIDGE)}
+    names_a = [t["function"]["name"]
+               for t in service._tools_for(bridge, route, a_id, G0_MODEL["name"])]
+    names_b = [t["function"]["name"]
+               for t in service._tools_for(bridge, route, b_id, G0_MODEL["name"])]
+    assert names_b == _g0_deferred_names()
+    assert "code_search" not in names_b
+    # 09 记录：甲 26 且含 code_search，新会话 25 且不含；修复后允许回落到 25。
+    assert len(names_a) in (25, 26)
+    assert ("code_search" in names_a) == (len(names_a) == 26)
+
+
+def test_g0_bridge_identity_requires_token_for_deferral(cortex_home):
+    """M01 桥接身份对照：无 token 不算授权嵌入，不能触发延迟发现。"""
+    from cortex_agent import routing, service
+
+    route = routing.classify("库存周转率怎么定义")
+    tokenless = {"ops_bridge": {"base_url": G0_BRIDGE["base_url"]}}
+    assert service._tools_for(tokenless, route, "g0-identity", G0_MODEL["name"]) is None
+    names = [t["function"]["name"]
+             for t in service._tools_for({"ops_bridge": dict(G0_BRIDGE)}, route, "g0-identity",
+                                         G0_MODEL["name"])]
+    assert names == _g0_deferred_names()
+    assert tool_deferral.enabled(False) is False and tool_deferral.enabled(True) is True
 
 
 # ── 脚本 ────────────────────────────────────────────────────────────────────

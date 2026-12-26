@@ -5,8 +5,18 @@
 """
 from __future__ import annotations
 
+import pytest
+
 from cortex_agent import agent_loop, service
 from cortex_agent.agent_tools import ToolContext
+from tests.test_service_routing import (
+    G0_BRIDGE,
+    G0_BRIDGES,
+    G0_ENTRIES,
+    G0_PARAMETERS,
+    G0_QUESTIONS,
+    _EchoProvider,
+)
 
 
 class _Prov:
@@ -79,3 +89,28 @@ def test_defer_citation_text_suppresses_the_superseded_draft():
 
     streamed_live, _ = run(False)
     assert "初稿正文" in streamed_live               # 默认（Web 以 final 整体替换）行为不变
+
+
+@pytest.mark.parametrize("entry", G0_ENTRIES)
+@pytest.mark.parametrize("bridge", G0_BRIDGES)
+def test_g0_tools_off_zero_for_every_frozen_question(cortex_home, entry, bridge):
+    """M01 冻结判据：禁工具组全题零工具（双入口 × 无桥/授权模拟桥）。"""
+    for q in G0_QUESTIONS:
+        provider = _EchoProvider()
+        payload = {"message": q["message"], **G0_PARAMETERS, "use_tools": False}
+        if bridge == "authorized":
+            payload["ops_bridge"] = dict(G0_BRIDGE)
+        events = []
+        result = (service.chat_run(payload, provider=provider) if entry == "chat_run"
+                  else service.chat_stream(payload, lambda e, d: events.append((e, d)),
+                                           provider=provider))
+        assert result.get("ok") is True, (q["id"], entry, bridge)
+        assert provider.calls and provider.calls[0][1] == [], (q["id"], entry, bridge)
+
+
+def test_g0_tools_switch_only_explicit_false_turns_tools_off(cortex_home):
+    """冻结工具开关语义：只有显式 use_tools=False 关闭，其他值按默认（带工具）处理。"""
+    assert service._tools_for({"use_tools": False}) == []
+    assert service._tools_for({"use_tools": False, "ops_bridge": dict(G0_BRIDGE)}) == []
+    for raw in (None, True, 0, 1, "false", "0", "off"):
+        assert service._tools_for({"use_tools": raw}) is None
