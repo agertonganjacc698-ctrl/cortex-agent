@@ -2,19 +2,43 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import http.client
+import inspect
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
+from urllib.parse import urlsplit
 
 import pytest
 
-from cortex_agent import cli, service, self_manage as sm
+from cortex_agent import cli, service, self_manage as sm, web_search_providers
 
 
 TOKEN = "synthetic-test-only"
+
+# SC01, docs/refactor/08. The keys are historical requests, independent of discovery.
+# Each value names the last call to intercept and the arguments it should receive.
+HISTORICAL_REQUESTS = {
+    ("DELETE", "/v1/chat/sessions/{id}"): (service, "chat_session_delete", ("sc01",)),
+    ("GET", "/v1/chat/sessions/{id}/live"): (service.live_turn, "get", ("sc01",)),
+    ("GET", "/v1/chat/permissions/pending"): (service, "pending_permissions_state", ()),
+    ("GET", "/v1/config/search"): (web_search_providers, "status", ()),
+    ("POST", "/v1/chat/permission"): (service, "resolve_permission", ("sc01", "deny")),
+    ("POST", "/v1/chat/rewind"): (service, "chat_rewind", ({"session_id": "sc01"},)),
+    ("POST", "/v1/config/search"): (web_search_providers, "configure", ({"provider": "fixture"},)),
+}
+OTHER_HISTORICAL_GAPS = {
+    ("GET", "/v1/health"),
+    ("GET", "/v1/feishu/approval/{id}"),
+    ("POST", "/v1/feishu/action"),
+    ("POST", "/v1/feishu/approval/resolve"),
+    ("POST", "/v1/feishu/approval/rollback"),
+}
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +49,101 @@ def isolated(cortex_home, monkeypatch):
     monkeypatch.setattr(sm.os, "kill", lambda *_: pytest.fail("unexpected signal"))
     monkeypatch.setattr(sm.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected command"))
     monkeypatch.setattr(sm.subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected launch"))
+
+
+def _route(method, path):
+    return method, re.sub(r"\{[^/{}]+\}", "{id}", urlsplit(path).path)
+
+
+def _dispatch_routes():
+    """Read the handler's path guards. OpenAPI is generated from manifest itself."""
+    handler = ast.parse(inspect.getsource(service._Handler)).body[0]
+    routes = set()
+    for fn in handler.body:
+        if not isinstance(fn, ast.FunctionDef) or not fn.name.startswith("do_"):
+            continue
+        method = fn.name[3:]
+        for branch in fn.body:
+            if not isinstance(branch, ast.If):
+                continue
+            guard = ast.unparse(branch.test)
+            if not guard.startswith("parsed.path"):
+                continue
+            paths = [n.value for n in ast.walk(branch.test)
+                     if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.startswith("/")]
+            assert paths, guard
+            if guard.startswith("parsed.path.startswith"):
+                prefix = paths[0] + "{id}"
+                if method == "POST" and prefix in ("/v1/auth/{id}", "/v1/tasks/{id}"):
+                    source = ast.unparse(branch)
+                    if "task_update(" in source:
+                        source += ast.unparse(ast.parse(inspect.getsource(service.task_update)))
+                    paths = [prefix + "/" + action for action in re.findall(r"action == '([^']+)'", source)]
+                elif prefix == "/v1/tasks/{id}":
+                    paths = [prefix] + [prefix + "/" + part for part in
+                                        re.findall(r"parts\[3\] == '([^']+)'", ast.unparse(branch))]
+                else:
+                    paths = [prefix + "".join(paths[1:])]
+            assert paths, guard
+            routes.update(_route(method, path) for path in paths)
+    return routes
+
+
+def _route_gaps(implemented, declared):
+    missing = (HISTORICAL_REQUESTS.keys() | OTHER_HISTORICAL_GAPS | declared) - implemented
+    return missing, implemented - declared
+
+
+def test_dispatch_and_manifest_baseline(monkeypatch):
+    monkeypatch.setattr(service.retrieval, "capabilities", lambda: {})
+    declared = {_route(e["method"], e["path"]) for e in service.manifest()["endpoints"]}
+    implemented = _dispatch_routes()
+    missing, unlisted = _route_gaps(implemented, declared)
+    assert not missing
+    # SC02 may close gaps. Replay the historical omissions separately from today's manifest.
+    historical = HISTORICAL_REQUESTS.keys() | OTHER_HISTORICAL_GAPS
+    assert unlisted <= historical
+    assert _route_gaps(implemented, declared - historical) == (set(), historical)
+
+
+def test_missing_search_get_is_distinct_from_unlisted_post():
+    routes = _dispatch_routes()
+    get = _route("GET", "/v1/config/search?probe=1")
+    post = ("POST", "/v1/config/search")
+    assert _route_gaps(routes - {get}, routes - {get, post}) == ({get}, {post})
+
+
+@pytest.mark.parametrize("method,template", HISTORICAL_REQUESTS)
+def test_historical_http_dispatch(monkeypatch, method, template):
+    module, name, args = HISTORICAL_REQUESTS[method, template]
+    payload = {"ok": True, "handler": name}
+    status, expected = 200, payload
+    body = None
+    if name == "get":  # A known live route with no current turn has its own 404.
+        payload = None
+        status, expected = 404, {"ok": False, "error": "no_live_turn"}
+    elif name == "resolve_permission":
+        body = json.dumps({"request_id": "sc01", "choice": "deny"})
+        payload = True
+        expected = {"ok": True, "request_id": "sc01", "error": ""}
+    elif method == "POST":
+        body = json.dumps(args[0])
+    leaf = Mock(return_value=payload)
+    monkeypatch.setattr(module, name, leaf)
+    headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"}
+    with service.make_server("127.0.0.1", 0, api_token=TOKEN) as server:
+        task = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        task.start()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+        try:
+            conn.request(method, template.format(id="sc01") + "?from=0", body, headers)
+            reply = conn.getresponse()
+            assert (reply.status, json.loads(reply.read())) == (status, expected)
+            leaf.assert_called_once_with(*args)
+        finally:
+            conn.close()
+            server.shutdown()
+            task.join(2)
 
 
 @contextmanager
