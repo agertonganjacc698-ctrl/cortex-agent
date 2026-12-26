@@ -1,52 +1,20 @@
-# AGENTS.md — Amazon Cortex v2 防写胖宪法（Anthropic 工程纪律版）
+# Stage A 切片执行单
 
-> 本文件面向所有在本仓库工作的 AI 编码助手（Claude Code / Codex / Cursor / Kiro）及人类维护者。
-> **最高铁律：先减肥（Stage A），验收通过后再适配飞书 SOP（Stage B）。严禁两件事混在一起干！**
+[根规约](../../AGENTS.md) 是正本。[ADR-0048](../decisions/0048-consumer-driven-stage-a.md) 记录职责边界。本文用于开工和交接，历史任务编号不再决定执行顺序。
 
----
+## 开工
 
-## 1. 两阶段严格隔离门禁
+1. 按 [08 任务卡](08_STAGE_A_TASK_CARDS.md) 选取一片，写明所属仓库、目标、受影响的至多三个文件、非目标及回退方法。KLIEOP 与 Cortex 分仓排期。Stage A 不读飞书 SOP。
+2. 在 [01 取舍表](01_CUT_AND_KEEP_MATRIX.md) 查能力，沿真实入口追到执行与返回。至少列出调用者、开关、授权主体、所读数据、产物和失败路径。分开记录静态证据、隔离复演和待验目标。
+3. 复现旧行为，并保留正反对照。比如简单问答不应附带运行器，已授权的外部操作仍应能使用临时 Shell、Python、脚本与后台读停。确认方案后才实施。
 
-- **当前若处于 Stage A（减肥期）**：
-  - 只允许做“切除无关模块、合并双胞胎文件、修复已实锤源码硬伤、补齐 19 条基础 Eval”。
-  - **严禁**提前读取飞书 SOP、**严禁**顺手增加任何新业务需求。
-  - 只有当 Stage A 全部验收通过并打上 `v2.0-clean-baseline` 标签后，才允许进入 Stage B。
-- **进入 Stage B（飞书 SOP 适配期）后**：
-  - 第一步必须执行 `docs/refactor/07_CODEX_FEISHU_INGEST_PROMPT.md` 全量通读飞书 SOP 并等人类确认规划，确认后再逐切片落位。
+## 收片
 
----
+| 核验 | 交付证据 |
+|---|---|
+| 功能 | 对照原入口与实际消费方。按涉及范围覆盖宿主原生、其他后端共享、独立 CLI、历史恢复和授权失败 |
+| 上下文 | 在发给模型前统计来源、版本、重复次数、工具数与越界标记。核对副作用、费用与取消，日志不留敏感原文 |
+| 回归 | 立即运行 `python3 scripts/check_constitution.py`，再按 [05 验收](05_EVALS_AND_MIGRATION.md) 补专项和消费方检查。记下基线、命令、退出码和未测项 |
+| 决策 | 说明保留、合并或退役的理由、替代、未迁移调用和可恢复版本。关键项失败或未知时停在兼容路径，禁止重放资金动作 |
 
-## 2. 绝对禁止事项（违反即打回）
-
-1. **禁止引入任何写代码 / Coding Agent 能力**：不得编写或迁移 `code_agent`、`patcher`、`git_workflow`、`code_review`、`workspace`。
-2. **禁止引入重型离线检索与过度记忆基建**：不得引入 ONNX 向量模型、自研分词器、语义向量库、记忆衰减算法、本地 OCR/Vision。持久化只允许 `AGENTS.md` + 单个 SQLite（`core/store.py`）。
-3. **禁止新建“双胞胎文件”**：修改功能必须改现有文件，严禁出现 4 个 UI 文件或 10 个安全文件并存。
-4. **禁止提交临时目录**：测试产物一律入 `.gitignore` 忽略的 `tmp/`，严禁出现 `cortex_test_*`。
-5. **禁止硬编码品类词表或固定币种金额**：品类词归 `config/profiles/*.json`，花费门槛按客单价与目标 ACOS 动态计算。
-
----
-
-## 3. 锁死目录白名单 & 体量红线
-
-```text
-amazon-cortex-v2/
-├── config/          # policy.json、profiles/*.json、skills/*.md、knowledge/*.md
-├── core/            # 极简内核（严格 ≤5 个 .py：loop, policy, approval, store, llm）
-├── amazon/          # 亚马逊确定性引擎（rules_ads, rules_listing, calc_profit, inventory_guard, shadow）
-├── adapters/        # 外部数据源与通知（csv_loader, lingxing, spapi, feishu）
-├── evals/           # 离线回归错题本（cases/, run_evals.py）
-├── docs/            # 架构与重构规范
-└── main.py          # 唯一入口（CLI + 本地服务）
-```
-
-- **单文件行数上限**：任何 `.py` 文件 **≤300 行**（`core/loop.py` 死守 **≤200 行**）。
-- **单次变更切片上限**：每次只做 1 个垂直切片（Vertical Slice），单次改动不超过 3 个文件，改完立刻跑验收。
-- **单向依赖铁律**：`amazon/` 严禁 import `core/` 或 `adapters/`；`core/` 严禁 import `amazon/`。
-
----
-
-## 4. Anthropic ACI 工具防呆与资金安全铁律
-
-- **工具防呆（Poka-Yoke）**：所有工具必须强类型校验入参，失败绝不抛原始 Traceback，统一返回 `{"ok": false, "error": "...", "fix_hint": "..."}`。
-- **外部文本隔离**：买家差评、竞品文案、搜索词入 Prompt 前必须包裹 `<external_data>...</external_data>`。
-- **资金安全硬闸**：所有写操作默认 `dry_run=True`；幅度硬闸（≤±20%）排在写开关之前；写接口超时严禁盲目重试（必须带幂等键并先回查线上值）。
+脚本只作过渡检查。旧测试继续保留，不按文件名清场。任何删除、打标或发布须分别获批。全验与获准打标后，仍须单独确认才能启动 Stage B。

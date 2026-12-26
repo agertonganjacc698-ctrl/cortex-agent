@@ -15,7 +15,7 @@
 立项理由见 [ADR-0001](./docs/decisions/0001-why-build-this.md)。
 
 > 本仓库正在按 [docs/refactor/](./docs/refactor/) 的规范做 Amazon 垂直化**就地重构**。
-> **最高铁律：先减肥（Stage A），验收通过后再适配飞书 SOP（Stage B）。严禁两件事混在一起干！**
+> **Stage A 按消费证据精简，Stage B 单独启动。** 先看[职责与退役边界](./docs/decisions/0048-consumer-driven-stage-a.md)和[现行任务卡](./docs/refactor/08_STAGE_A_TASK_CARDS.md)。
 > 就地落位决策见 [ADR-0045](./docs/decisions/0045-in-place-refactor-package-layout.md)。
 
 ## 常用命令
@@ -47,56 +47,35 @@ systemctl restart cortex-agent        # 生产 serve（127.0.0.1:8765）改完�
   （[ADR-0004](./docs/decisions/0004-self-verification-gate.md)）—— 对自己和对它要求一致。
 - 终端交互的改动要用 **pty + pyte 真实跑**来验证，不要只读代码判断显示效果。
 
-## 重构纪律：两阶段严格隔离门禁
+## 重构纪律与阶段门禁
 
-- **当前若处于 Stage A（减肥期）**：
-  - 只允许做「切除无关模块、合并双胞胎文件、修复已实锤源码硬伤、补齐 19 条基础 Eval」。
-  - Stage A 共 13 张任务卡：前 12 张「迁新不动旧」（新旧并存，门禁用 `--new-only` 过渡模式），
-    Card 13 统一清理旧模块与旧 `tests/`、移除 `LEGACY_STAGE_A_EXCLUDE`，跑全仓门禁终验并本地打
-    `v2.0-clean-baseline` 标签（不 push）。
-  - **严禁**提前读取飞书 SOP（`04_FEISHU_WIKI_MAPPING.md`、`07_CODEX_FEISHU_INGEST_PROMPT.md` 等），
-    **严禁**顺手增加任何新业务需求。
-  - 只有当 Stage A 全部验收通过并打上 `v2.0-clean-baseline` 标签后，才允许进入 Stage B。
-- **进入 Stage B（飞书 SOP 适配期）后**：
-  - 第一步必须执行 `docs/refactor/07_CODEX_FEISHU_INGEST_PROMPT.md` 全量通读飞书 SOP 并等人类确认规划，
-    确认后再逐切片落位。
-- 每次只做 1 个垂直切片（Vertical Slice），单次改动不超过 3 个文件，改完立刻跑验收；
-  验收命令：`python3 scripts/check_constitution.py`（A1 建壳阶段加 `--skip-tests`）。
+Cortex 是 KLIEOP 内置的 Amazon 运营执行后端，也向其他后端提供知识、记忆与条件式视觉服务。保留独立 CLI。
+宿主管理用户与店铺授权、跨任务调度、业务事实、正式产物及工单。Cortex 在有效权限内推理、核验、调用工具、派发只读子任务并返回证据。
 
-## 重构期绝对禁止事项（违反即打回）
+- **Stage A** 只做现有能力的契约保护、上下文去重、权限和安全修复、有证据的合并或退役、回归补齐。禁止新增业务或提前读取飞书 SOP，包括 04、07。
+- 执行顺序以 [08 任务卡](./docs/refactor/08_STAGE_A_TASK_CARDS.md) 为准，逐项查 [01 取舍表](./docs/refactor/01_CUT_AND_KEEP_MATRIX.md) 和 [05 验收](./docs/refactor/05_EVALS_AND_MIGRATION.md)。撤销旧 13 卡统一清场和 A4 打标安排。历史记录不得用作删除授权。
+- 每次一个仓库、一个垂直切片、最多 3 个文件。KLIEOP 的改动单独进入该仓任务队列。每片改完立即跑 `python3 scripts/check_constitution.py` 及受影响的生产者和消费方检查。记录版本、复现、正反例、退出码、缺口和回退路径。
+- 保留 19 条基础 Eval 和旧 `tests/`。现有门禁脚本仅覆盖过渡检查，`--new-only` 或默认通过均不能代替全仓与跨仓验收。按项核销 `LEGACY_STAGE_A_EXCLUDE`，不得靠扩大豁免、改名或删除测试达标。
+- 退役前须证明调用已迁移、授权与数据兼容、可回退，缺证保留。删除、打标、发布、推送各需另获明确批准。仅 Stage A 全部验收通过且获明确批准后才可本地打 `v2.0-clean-baseline`。打标不自动启动 Stage B。
+- **Stage B** 须在上述标签存在且用户明确启动后，先按 `docs/refactor/07_CODEX_FEISHU_INGEST_PROMPT.md` 通读飞书 SOP，等人类确认规划后逐片实施。
 
-1. **禁止引入任何写代码 / Coding Agent 能力**：不得编写或迁移 `code_agent`、`patcher`、
-   `git_workflow`、`code_review`、`workspace`。
-2. **禁止引入重型离线检索与过度记忆基建**：不得引入 ONNX 向量模型、自研分词器、语义向量库、
-   记忆衰减算法、本地 OCR/Vision。持久化只允许 `AGENTS.md` + 单个 SQLite（`core/store.py`）。
-3. **禁止新建「双胞胎文件」**：修改功能必须改现有文件，严禁出现 4 个 UI 文件或 10 个安全文件并存。
-4. **禁止提交临时目录**：测试产物一律入 `.gitignore` 忽略的 `tmp/`，严禁出现 `cortex_test_*`。
-5. **禁止硬编码品类词表或固定币种金额**：品类词归 `config/profiles/*.json`，
-   花费门槛按客单价与目标 ACOS 动态计算。
+## 能力边界
 
-## 锁死目录白名单 & 体量红线
+1. 禁止新增或迁移研发专用能力。先解耦代码代理、系统和来源修复、Git 工作单及广告八表交付，再退役两个研发角色和七个专用工具。保留会话工作区、授权业务文件操作与五类只读运营子 Agent，覆盖并行、后台、追问和取消。
+2. **保留通用执行** `run_command`、`run_python`、`run_script`、`bash_output`、`kill_bash`。嵌入和独立 CLI 都可按需临时运行任意合法 Shell、Python、脚本和非预置外部 CLI/API，支持后台读停。简单问答不挂载。脚本工具的回调仅限获准只读能力。
+3. 按主体、任务、工作区、网络与预算授权，核验实际副作用并脱敏审计。缺隔离不得静默放宽，拒绝或超时不得换执行路径绕过控制。工具发现、别名、缓存、实际分派和恢复都须验权，显式空交集保持为空。子任务不得递归派工或越权写入。
+4. 同范围同版本的证据、页面和技能正文只展开一次。隔离个人记忆与任务存档。批处理、定时任务与子任务禁止隐式读写个人记忆。缺可信范围时仅用公开或明确共享材料。
+5. 不在新分层引入重型本地向量模型、自研分词、语义向量库、记忆衰减、本地 OCR/Vision。现有检索、识图、MCP、登录与会话消费者先保兼容，替代须验证等价性。禁止新建重复实现。
+6. 产物放入被忽略的 `tmp/`，严禁提交临时目录或新建 `cortex_test_*`。品类词放在 `config/profiles/*.json`，花费门槛按客单价与目标 ACOS 动态计算，不硬编码品类或币种金额。
 
-四层结构放在现有 `cortex_agent/` 包内，保留外部契约（pip 包名 `cortex-agent`、console script
-`cortex = cortex_agent.cli:main`、`cortex serve`、`cortex chat -p ... --output-format stream-json`、
-`cortex_agent.__version__` 单一版本源）：
+## 包与新分层红线
 
-```text
-cortex_agent/
-├── config/          # policy.json、profiles/*.json、skills/*.md、knowledge/*.md
-├── core/            # 极简内核（严格 ≤5 个 .py：loop, policy, approval, store, llm）
-├── amazon/          # 亚马逊确定性引擎（rules_ads, rules_listing, calc_profit, inventory_guard, shadow）
-├── adapters/        # 外部数据源与通知（csv_loader, lingxing, spapi, feishu）
-├── evals/           # 离线回归错题本（cases/, test_*.py）
-├── docs/            # 架构与重构规范
-└── main.py          # 唯一入口（CLI + 本地服务）
-```
+保留 `cortex-agent` 包、`cortex = cortex_agent.cli:main`、`cortex_agent.__version__` 单一版本源、`cortex serve`、`cortex chat -p ... --output-format stream-json`、宿主内置启动、HTTP/SSE、工具桥及历史读取契约。当前 `main.py` 仅跑 CSV 到本地提案，不得用它替换完整入口。
 
-- **单文件行数上限**：任何 `.py` 文件 **≤300 行**（`core/loop.py` 死守 **≤200 行**；
-  `amazon/rules_ads.py` 示范代码特例豁免 400 行）。
-- **单次变更切片上限**：每次只做 1 个垂直切片，单次改动不超过 3 个文件，改完立刻跑验收。
-- **单向依赖铁律**：`amazon/` 严禁 import `core/` 或 `adapters/`；`core/` 严禁 import `amazon/`。
-- **旧模块与旧 tests/** 在 Stage A 清理切片之前暂留，门禁脚本以 `LEGACY_STAGE_A_EXCLUDE`
-  显式排除；清理切片完成后必须移除豁免并删除旧文件。
+- 在 `cortex_agent/` 内就地重构。新业务代码限 `core/`、`amazon/`、`adapters/` 和 `main.py`，合计 ≤20 个 Python 模块。配置和评测分别放 `config/`、`evals/`。
+- 上述新业务模块单文件 ≤300 行，`core/loop.py` ≤200 行，`amazon/rules_ads.py` 特例 ≤400 行。`core/` 仅限 loop、policy、approval、store、llm 共 ≤5 个模块、≤900 行。`__init__.py` 不占体量额度，仍查依赖。
+- `amazon/` 禁止导入 `core/` 或 `adapters/`，`core/` 禁止导入 `amazon/`。新增持久化限 `AGENTS.md` 与 `core/store.py` 管理的单个 SQLite。旧文件和数据库保留兼容读取，先验迁移与还原。
+- 旧服务、CLI 与其他兼容实现按消费证据维护。文件名禁区与新分层体量限制不得作为清除现存依赖的依据。冲突未解保留契约，先提请评审，禁止绕过检查。
 
 ## Anthropic ACI 工具防呆与资金安全铁律
 
