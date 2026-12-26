@@ -1,6 +1,6 @@
 # Cortex 执行队列
 
-**这里是执行顺序与状态的唯一正本。正在修订开发规约和执行单。** 本轮只修订开发规约和任务卡，尚未授权实施。先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
+**这里是执行顺序与状态的唯一正本。正在修订 Rust 评审条件和决策记录。** 本轮只修订开发规约和任务卡，尚未授权实施。先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
 
 ## 如何开始
 
