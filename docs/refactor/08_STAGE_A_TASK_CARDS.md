@@ -16,7 +16,7 @@
 | 编号 | 插入点 | 文件上限 | 正反验收 | 复测与失败处理 |
 |---|---|---|---|---|
 | A01 待办 | SC01 后 | `scripts/check_constitution.py`、`tests/test_service_readiness.py` | 以本仓现有工程模块为正例，纠正按文件名禁工程的旧规则。新增分层越界、逆向依赖、超行和扩大豁免仍须报错。禁止靠改名通过 | G1+G5，未对齐停后续改动 |
-| A02 待办 | SC02 后 | `cortex_agent/service.py`、`cortex_agent/serve_workers.py`、`tests/test_serve_workers.py` | 记录冷启动加载、线程数和探活时延。连续探活不触发模型、索引、巡检或调度，授权后台任务按需启动一次，取消可停 | G1，回退并停重复工作 |
+| A02 待办 | SC02 后 | `cortex_agent/service.py`、`cortex_agent/serve_workers.py`、`tests/test_serve_workers.py` | 记录冷启动加载、线程数和探活时延。连续轻量探活不触发模型、索引、巡检或调度，未探测的能力不得报可用。保留 `health()`、`manifest()` 完整深检与既有调用契约。授权后台任务按需启动一次，取消可停 | G1，回退并停重复工作 |
 | A03 待办 | SC11 后 | `cortex_agent/service.py`、`cortex_agent/context.py`、`tests/test_context_sessions.py` | 捕获流式与非流式每次模型请求。问候仅必要规则与相关对话，周转率定义零店铺数据，德国站断货须有目标 SKU、库存和销量窗口，缺在途日期明示未知 | G1+G2，停错误注入 |
 | A04 待办 | SC13 后 | `cortex_agent/service.py`、`cortex_agent/agent_tools.py`、`tests/test_task_scope.py` | 按 05 的同题字段表逐角色核对材料、工具和引用。历史换角、换店、撤权不沿用私有标记，授权内证据可展开 | G2+G3，隔离旧缓存 |
 | A05 待办 | SC16 后 | `cortex_agent/agent_loop.py`、`cortex_agent/context.py`、`tests/test_midturn_compaction.py` | 同轮多次调用按步骤重选工具和预算。超限先去可选例子、无关历史、次要全文与非必要工具。保留安全、来源、取消及待回查，仍超限则停止 | G2+G3，拒绝缺约束请求 |
@@ -84,7 +84,7 @@
 |---|---|---|---|---|
 | SC14 待办 | C · SC13 | `cortex_agent/service.py`、`cortex_agent/tool_deferral.py`、`tests/test_use_tools_off.py` | 比较`ACOS`问答有桥25、无桥9旧样本。问答无运行器、研发或无关写入口，跨板块仍可发现授权工具，记录工具数与字符数 | G3，回到最小只读集 |
 | SC16 待办 | C · SC14 | `cortex_agent/agent_tools.py`、`cortex_agent/tool_deferral.py`、`tests/test_tool_dispatch_result.py` | 发现、分派、缓存、`MCP`动态别名同一交集。换店、换任务、撤权后旧命中失效，空集保持空，允许合法跨板块请求 | G3，拒绝失效工具 |
-| SC17 待办 | C · SC16 | `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_roles.py` | 保留`researcher`、`data_analyst`、`listing_auditor`、`ads_reviewer`、`knowledge_auditor`。五角色逐项测只读、无递归、无记忆写，显式空集不扩权 | G3，阻断越权分派 |
+| SC17 待办 | C · SC16 | `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_roles.py` | 保留`researcher`、`data_analyst`、`listing_auditor`、`ads_reviewer`、`knowledge_auditor`。五角色逐项测只读、无递归、无记忆写，显式空集不扩权。`data_analyst` 巡检和提案已复现隐写，本卡先隔离或拒绝会写的子任务调用，待 A07、A08 证实纯读后才开放。保留获准主线 | G3，阻断越权分派 |
 | SC18 待办 | C · SC17 | `cortex_agent/bg_agents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_parallel.py` | 独立问题可并发并返回短结论和证据。可查进度、追问、取消。恢复重验主体、店铺、桥及预算，取消后无新调用 | G1+G3，停新派发并留痕 |
 | SC19 待办 | C · SC18 | `cortex_agent/ops_bridge.py`、`cortex_agent/agent_tools.py`、`tests/test_ops_bridge_v2.py` | 子任务默认`R0`，主线明确分配额度才可用`R1`。独立复核同快照不重复取费，`R2`以上与未知风险拒绝 | G3，退至R0 |
 | SC22 待办 | C · SC19 | `cortex_agent/serve_workers.py`、`cortex_agent/schedule.py`、`tests/test_schedule_store.py` | 模拟任务归属，宿主管理的任务本端不重复触发。独立`CLI`原计划可读、可暂停恢复，归属未知不执行 | G2+G6，停重复触发并保留数据 |
@@ -118,7 +118,7 @@ SC28 在 `tests/test_approval_flow.py` 补取消、待处理和结果未知三�
 | 卡号 · 状态 | 仓 · 依赖 | 交付文件 | 交付与正反验收 | 复测 · 失败处理 |
 |---|---|---|---|---|
 | SC41 待办 | C · SC40 | `tests/test_session_import.py`、`tests/test_session_stats.py`、`tests/test_context_sessions.py` | 只读核查旧会话升级、分页、引用和用量。重复导入不覆盖，损坏记录不得伪造恢复，回退版本仍能读取旧副本 | G6，停止数据迁移 |
-| SC43 待办 | C · SC41 | `tests/test_vision_tiers.py`、`tests/test_knowledge_retrieval_fusion.py`、`tests/test_packaging_builtin_model.py` | 只读基准对照同机`CPU`、相同多语样本、无模型与有模型。记录召回、引用、视觉档位、包体、峰值内存、启动和任务耗时。显式共享检索和视觉兜底兼容，缺等价性或收益不清不移除 | G6，保留已有实现 |
+| SC43 待办 | C · SC41 | `tests/test_vision_tiers.py`、`tests/test_knowledge_retrieval_fusion.py`、`tests/test_packaging_builtin_model.py` | 只读基准对照同机`CPU`、相同多语样本、无模型与有模型。记录召回、引用、视觉档位、包体、峰值内存、启动、首次使用和任务耗时。显式共享检索和视觉兜底兼容，缺等价性或收益不清不移除 | G6，保留已有实现 |
 | SC44 待办 | C · SC43 | `tests/test_mcp_chat_tools.py`、`tests/test_mcp_resources_prompts.py`、`tests/test_skills.py` | 只读检查直连、中转、外部启动器、授权资源和技能挂载。撤权后无调用，孤立`HTTP`零命中不足以下线 | G3+G6，保留协议兼容 |
 | SC45 待办 | C · SC44 | `scripts/check_constitution.py`、`tests/test_service_readiness.py` | 全仓终验覆盖旧实现、工程模式、调用契约和全部回归，不放松新分层目录、体量与依赖限制。缺测试、零收集、扩大豁免、仅新层通过均不得成功 | G1+G8，演练不签发 |
 | SC46 待办 | C · SC45 | 只读验收 | 只读逐项核销旧豁免，核对工程与运营入口、导入、授权、回归和回退证据。保留合法兼容实现，未解释的豁免阻断终验 | G5+G6，列缺口 |
