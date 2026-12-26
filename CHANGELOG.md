@@ -14,6 +14,8 @@
 
 ### 重构
 
+- **原生内嵌路线规划**。按 [ADR-0052](docs/decisions/0052-portable-contracts-before-rust.md) 提前评估 Rust，先验证必要的 Python 修复和可移植契约，再决定是否试验单个组件。本次仅更新规划与规约，未改变运行时行为。
+
 - **Stage A 规划更新**。按 [ADR-0051](docs/decisions/0051-model-adaptive-runtime.md) 增加同题对照，验证何时需要提示下一步、如何按需提供证据，以及主备模型是否收到预期参数。权限、审批和资金检查始终生效。本次仅更新规约与任务卡。
 
 - 启动 Amazon 垂直化就地重构：新增 `docs/refactor/` 重构规范、`cortex_agent/` 内 `core` / `amazon` / `adapters` / `config` / `evals` 分层骨架、`config/policy.json` 与 `config/profiles/demo.json`，以及机器门禁 `scripts/check_constitution.py`；清理根目录 18 个误入库的 `cortex_test_*` 临时目录并将临时产物加入 `.gitignore`。门禁脚本收敛到 300 行红线内，`__init__.py` 纳入单向依赖扫描（不再有导入盲区），`workspace` 列入禁止文件名关键词（现存 `cortex_agent/workspace.py` 暂列 Stage A 清理豁免）。**以下为已废止的历史方案。** 任务卡对齐 kit-3：Stage A 共 13 张卡，前 12 张迁新不动旧，Card 13 统一清场并跑全仓终验；门禁脚本新增 `--new-only` 过渡模式（当前等价于默认行为，清场后无参数模式转为全仓严查）。
