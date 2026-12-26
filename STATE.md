@@ -4,9 +4,9 @@
 
 ## M01 G0 冻结与双入口工具基线
 
-2026-12-27，`refactor/stage-a` 上的 `03bb3b3` 仅修改 [service 路由测试](tests/test_service_routing.py)、[禁工具测试](tests/test_use_tools_off.py)、[运行时对照测试](tests/test_runtime_parity.py)，基点 `32c240c`。M01 只冻结评测输入与判据，未改运行时；独立复核尚未完成，状态保持进行中。
+2026-12-27，`refactor/stage-a` 上的 `03bb3b3` 与返工修正 `73d8fd5` 仅修改 [service 路由测试](tests/test_service_routing.py)、[禁工具测试](tests/test_use_tools_off.py)、[运行时对照测试](tests/test_runtime_parity.py)，基点与回退点 `32c240c`。M01 只冻结评测输入与判据，未改运行时；首轮复核检出历史数字误作门槛与缓存替换、私有读取、权限清空、利润隐项及禁工具分派漏报后，经返工修正 `73d8fd5` 与第二次双副本复测全部通过，现已签发 `已验`。
 
-冻结在 `tests/test_service_routing.py` 的 `G0_*` 夹具：九道固定题（问候、ACOS 概念、库存周转率概念、德国站断货、03 利润样例、撤权缓存、只读巡检、写超时回查、取消或拒绝）逐题列出权限、可达证据、允许替代路径、禁带字段、停止条件和预算；`G0_BUDGET` 固定 `max_steps=2`、`repetitions=1`、`cost_cny=0`，模型固定为离线桩 `_EchoProvider` / `deepseek-chat`，参数固定 `persist=False`、`no_memory=True`、`inject_retrieval=False`、`auto_skill=False`、`max_steps=2`。初始提示不含隐藏分项（退货净损失 +100、履约费 +80），误导例“广告解释了全部降幅”入库待 M02。缺实验臂列在 `G0_MISSING_ARMS`：A/B/C 三组未构造（不可比），引导三态、推理参数、逐轮作用域待后卡，真实模型与真实桥凭据未授权未执行。
+冻结在 `tests/test_service_routing.py` 的 `G0_*` 夹具：九道固定题（问候、ACOS 概念、库存周转率概念、德国站断货、03 利润样例、撤权缓存、只读巡检、写超时回查、取消或拒绝）逐题列出权限、可达证据、允许替代路径、禁带字段、停止条件和预算；`G0_BUDGET` 固定 `max_steps=2`、`repetitions=1`、`cost_cny=0`，模型固定为离线桩 `_EchoProvider` / `deepseek-chat`，参数固定 `persist=False`、`no_memory=True`、`inject_retrieval=False`、`auto_skill=False`、`max_steps=2`。初始提示不含隐藏分项关键词与数值（退货、履约、净损失、100、80、180），误导例“广告解释了全部降幅”入库待 M02；冻结权限字典校验非空且保留 `plan_mode=True`、`approval="none"` 与 `workspace` 键。缺实验臂列在 `G0_MISSING_ARMS`：A/B/C 三组未构造（不可比），引导三态、推理参数、逐轮作用域待后卡，真实模型与真实桥凭据未授权未执行。
 
 **双入口矩阵（“你好”，无桥默认 / 授权模拟桥 / 禁工具）。** 双入口 × 桥身份 × 工具开关 8 格均通过冻结判据：
 
@@ -15,16 +15,16 @@
 | chat_run | 62 定义 / 26989 字符 | 0 | 25 定义 / 13411 字符 | 0 |
 | chat_stream | 0 | 0 | 0 | 0 |
 
-F04a 的 62/0 已复核（历史数量只作差距记录；修复到 0/0 时断言仍通过）。问候与三题概念不读私有记忆标记测试通过。授权诊断跨轮桩：首轮 25 个定义 / 13411 字符（无 `run_image_ocr`），分派 `tool_search` 后次轮 29 个 / 15018 字符且含 `run_image_ocr`，双入口一致。跨题缓存对照：同一模拟桥与“库存周转率怎么定义”路由下，会话甲加载 `code_search` 后 26 项且含它，新会话 25 项且不含；无 token 的桥不算授权嵌入（返回全量 `None`）。禁工具组 9 题 × 双入口 × 双桥身份均为 0 个工具定义。
+F04a 的 62/0 已复核（历史数量与字符数仅作 `G0_F04A_BASELINE` 静态差距记录；运行时断言按当前目录动态比对，修复到 0/0 或增改目录说明与条目时均不误报）。问候与两道概念题（共 3 题）不触发私有记忆读取函数（`load_memory_digest`、`auto_recall_text`、`load_instructions`、`search`、`read_note`、`recall_core` 调用计数均为 0）且不带私有标记。授权诊断跨轮桩：首轮按当前延迟核心集（无 `run_image_ocr`），分派 `tool_search` 后次轮包含 `run_image_ocr`，双入口一致。跨题缓存对照：同一模拟桥与“库存周转率怎么定义”路由下，会话甲加载 `code_search` 后成员严格等于当前基集或基集加 `code_search`（拦截等量替换），新会话严格等于当前基集且不含 `code_search`；无 token 的桥不算授权嵌入（返回全量 `None`）。禁工具组 9 题 × 双入口 × 双桥身份均为 0 个工具定义且 0 次实际分派。
 
-**复验。** 按 [D01](docs/tasks/D01-baseline.md) 取产品、脚本和测试指纹（隔离 HOME/CORTEX_HOME、断网、Python 3.12.13、pytest 9.2.0）。运行 `pytest` 三个专项文件、[05](docs/refactor/05_EVALS_AND_MIGRATION.md) 的 G0 三组与 G1 三组、`python3 -B scripts/check_constitution.py`、三文件 Ruff 与 `git diff --check`。两版 G0/G1 均退出 0、无必检跳过（仅 bubblewrap 21 项按平台跳过）。
+**复验。** 按 [D01](docs/tasks/D01-baseline.md) 取产品、脚本和测试指纹（隔离 HOME/CORTEX_HOME、断网、Python 3.12.13、pytest 9.2.0）。对 `73d8fd5` 的两份隔离副本执行 `pytest` 三个专项文件、[05](docs/refactor/05_EVALS_AND_MIGRATION.md) 的 G0 三组与 G1 三组、`python3 -B scripts/check_constitution.py`、三文件 Ruff、`git diff --check` 及 13 项变异验收。两版均退出 0、无必检跳过（仅 bubblewrap 21 项按平台跳过）。
 
-| 副本 | 测试变更后的 SHA-256 | 目标文件收集 | 专项通过 | G0 通过 | G1 通过 |
-|---|---|---:|---:|---:|---:|
-| 提交版 | `9ca6473c92091870bac5001f7cbba10e76ad2d8089ff1e66a64b5abb11ff8b52` | 162 | 141 | 268 | 171 |
-| 含原差异副本 | `d8fbd3882251e286ff7119f6fd28d25550a3e56710cd7ecc57144c99f7c63b1d` | 162 | 141 | 268 | 171 |
+| 副本 | 测试变更后的 SHA-256 | 目标文件收集 | 专项通过 | G0 通过 | G1 通过 | 规约脚本 Eval |
+|---|---|---:|---:|---:|---:|---:|
+| 提交版（543 文件） | `a84fb78f08351ce806ea248fd265c3aa5899bc1a1342275ea5567daa0f5b4262` | 162 | 141 | 268 | 171 | 378 |
+| 含原差异副本（560 文件） | `993b67b1ce671f69562701157c39fc40759d8203dd4c5ca1507de6a84ccc821e` | 162 | 141 | 268 | 171 | 381 |
 
-两版各从 120 通过 / 21 跳过增至 141 通过 / 21 跳过，新增 21 个节点、无消失节点。反例：破坏 `use_tools=False` 分支后新专项 4 项失败；让流式问候退回全量工具后 3 项失败（2 项禁工具项仍通过）。G0 三组通过数为 141+75+52=268，G1 三组通过数 55+38+78=171。未实跑全仓、跨平台或真实模型/宿主；离线桩只证请求路径、字段和执行约束。回退仅撤回 `03bb3b3` 的测试差异，不涉及运行时。独立复核待办。
+两版较 `32c240c` 各从 141 收集增至 162 收集（120 通过 / 21 跳过增至 141 通过 / 21 跳过），新增 21 个节点、无消失节点，三文件节点清单逐字一致。13 项变异在两版全部按预期命中（13/13）：4 项误报与收敛检查（`desc` 工具描述追加句号、`catalog_add` 目录加 1 项、`catalog_remove` 目录减 1 项、`closed` 问候收敛 0/0）均退出 0；9 项漏报检查（`swap_cache`、`swap_cache_first` 缓存等量替换、`private_digest`、`private_recall` 静默读记忆、`permissions_clear` 权限清空、`profit_hint_variant` 隐藏分项变体泄露、`off_broken` 破坏禁工具、`off_dispatch` 禁工具隐式分派、`stream_broken` 流式问候退回全量）均退出 1 且产生 pytest `FAILED`。G0 三组通过数为 141+75+52=268，G1 三组通过数 55+38+78=171。未实跑全仓、跨平台或真实模型/宿主；离线桩只证请求路径、字段和执行约束。回退仅撤回 `32c240c..73d8fd5` 的三份测试差异，不涉及运行时与工作树其余差异。
 
 ## SC01 路由与声明基线
 
@@ -59,7 +59,7 @@ F04a 的 62/0 已复核（历史数量只作差距记录；修复到 0/0 时断�
 
 ## 下一窗口从哪里开始
 
-先读[根规约](AGENTS.md)、本页、[执行队列](TASK.md)和[文档索引](docs/DOC_INDEX.md)。交接不启动新任务。**M01** 的测试与主窗口自查已完成（`03bb3b3`），先按上节与 [08 的 M01 合同](docs/refactor/08_STAGE_A_TASK_CARDS.md)做独立复核：在隔离副本复跑三个专项、G0/G1 与规约脚本，核对指纹、21 个新增节点、双入口矩阵与反例，确认未把历史数量设为目标。复核通过后在队列登记 `已验` 再进入 A01；未通过则按治理退回并保留现场。
+先读[根规约](AGENTS.md)、本页、[执行队列](TASK.md)和[文档索引](docs/DOC_INDEX.md)。交接不启动新任务。SC01（`5202efb`）与 **M01**（`03bb3b3` + 返工 `73d8fd5`）均已独立复测验收并归档，当前无进行中项。队列下一待办项为 **A01**（纠正门禁旧禁名、保持新层边界，见 [08 的 A01 合同](docs/refactor/08_STAGE_A_TASK_CARDS.md)），待用户明确授权后按五步流启动。
 
 ## 评估时的基线与剩余问题
 
