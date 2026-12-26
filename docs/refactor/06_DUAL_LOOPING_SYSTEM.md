@@ -68,9 +68,11 @@ CREATE INDEX IF NOT EXISTS idx_reject_lookup ON rejection_guard(sid, campaign_id
 
 到期依据 `executed_at` 之后 7 天的授权报表核算。下表为 `amazon/shadow.py` 的评估分类。提案 `add_negative_exact` 对应 `negative_exact`，`adjust_bid` 仅实际下调才归 `reduce_bid`。缺少映射或有效数据时单列，不强行判胜负。
 
+按 `amazon/shadow.py` 先剔除 `valid=False` 的记录，单列无效数。否词后出单却零花费或缺 ACOS 均无效。有效样本先判 LOSS 再判 WIN，剩余归 NEUTRAL。降竞价后即使 ACOS 改善、订单持平，只要曝光跌 60% 就判 LOSS。
+
 | 动作类型 | `WIN`（有效） | `LOSS`（误判 / 翻车，触发止损与反哺） | `NEUTRAL` |
 | :--- | :--- | :--- | :--- |
-| **`negative_exact`**（影子模式） | `after_spend > 0` 且 `after_orders == 0` → 计入 `net_saved_amount` | `after_orders > 0` 且 `after_acos <= target_acos * 1.2` → 计入 `missed_orders`（**误否**） | `after_spend == 0`（无流量） |
+| **`negative_exact`**（影子模式） | `after_spend > 0` 且 `after_orders == 0` → 计入 `net_saved_amount` | `after_orders > 0` 且 `after_acos <= target_acos * 1.2` → 计入 `missed_orders`（**误否**） | 花费和订单均为 0（无流量），或均为正且 `after_acos > target_acos * 1.2` |
 | **`reduce_bid`**（真实执行） | ACOS 下降且 7d 订单跌幅 `< 20%` | 7d 订单暴跌 `>= 40%` 或曝光骤降 `>= 60%`（**打崩流量**） | 指标波动在正常区间内 |
 | **`scale_up`**（真实执行） | 7d 订单增长且 `after_acos <= target_acos * 1.15` | `after_acos >= target_acos * 1.5` 或花费增幅 `>= 50%` 且无增量单（**烧钱失控**） | 变化不显著 |
 
