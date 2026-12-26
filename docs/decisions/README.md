@@ -66,6 +66,7 @@ git log 记得住「改了什么」，记不住「为什么不选另一条路」
 | [0048](./0048-consumer-driven-stage-a.md) | Stage A 按消费证据精简 Cortex 运营运行时 | 2026-12-26 |
 | [0049](./0049-cortex-as-an-external-agent.md) | Cortex 是可替换的 Amazon 运营 Agent | 2026-12-26 |
 | [0050](./0050-native-runtime-and-capability-building.md) | Cortex 原生内嵌目标与能力构建边界 | 2026-12-26 |
+| [0051](./0051-model-adaptive-runtime.md) | 按模型实测选择必要的运行时引导 | 2026-12-27 |
 
 相关的工作台侧决策见
 [KLIEOP 的 ADR 目录](https://github.com/agertonganjacc698-ctrl/klieop/tree/main/docs/decisions)，

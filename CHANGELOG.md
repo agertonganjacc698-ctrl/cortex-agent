@@ -14,7 +14,7 @@
 
 ### 重构
 
-- **Stage A 规划更新**。按 [ADR-0050](docs/decisions/0050-native-runtime-and-capability-building.md) 保留 Python 运行时和独立 CLI，优先验证只读任务无隐式写入、按需加载上下文和授权工程操作。原生内嵌是长期目标，Rust 方案须另行评估。本次只更新规约与任务卡。
+- **Stage A 规划更新**。按 [ADR-0051](docs/decisions/0051-model-adaptive-runtime.md) 增加同题对照，验证何时需要提示下一步、如何按需提供证据，以及主备模型是否收到预期参数。权限、审批和资金检查始终生效。本次仅更新规约与任务卡。
 
 - 启动 Amazon 垂直化就地重构：新增 `docs/refactor/` 重构规范、`cortex_agent/` 内 `core` / `amazon` / `adapters` / `config` / `evals` 分层骨架、`config/policy.json` 与 `config/profiles/demo.json`，以及机器门禁 `scripts/check_constitution.py`；清理根目录 18 个误入库的 `cortex_test_*` 临时目录并将临时产物加入 `.gitignore`。门禁脚本收敛到 300 行红线内，`__init__.py` 纳入单向依赖扫描（不再有导入盲区），`workspace` 列入禁止文件名关键词（现存 `cortex_agent/workspace.py` 暂列 Stage A 清理豁免）。**以下为已废止的历史方案。** 任务卡对齐 kit-3：Stage A 共 13 张卡，前 12 张迁新不动旧，Card 13 统一清场并跑全仓终验；门禁脚本新增 `--new-only` 过渡模式（当前等价于默认行为，清场后无参数模式转为全仓严查）。
 
