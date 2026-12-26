@@ -68,6 +68,7 @@ git log 记得住「改了什么」，记不住「为什么不选另一条路」
 | [0050](./0050-native-runtime-and-capability-building.md) | Cortex 原生内嵌目标与能力构建边界 | 2026-12-26 |
 | [0051](./0051-model-adaptive-runtime.md) | 按模型实测选择必要的运行时引导 | 2026-12-27 |
 | [0052](./0052-portable-contracts-before-rust.md) | 前移 Rust 评估，先冻结可移植契约 | 2026-12-27 |
+| [0053](./0053-apply-baseline-findings.md) | 先阻断未知写入重发，按实际调用验收减负 | 2026-12-27 |
 
 相关的工作台侧决策见
 [KLIEOP 的 ADR 目录](https://github.com/agertonganjacc698-ctrl/klieop/tree/main/docs/decisions)，
