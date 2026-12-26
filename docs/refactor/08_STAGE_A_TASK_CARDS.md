@@ -4,25 +4,33 @@
 
 ## 读卡与交接
 
-- 本仓 32 张 SC 主卡沿用原号，另有 14 张 A 补充卡和 8 个测试前件。空号已撤出，不构成前件。按表序串行，SC 依赖列标明上一张主卡，卡间按下表插入补充卡，再做目标卡的测试前件，全部通过才到下一主卡。每卡只做一个目标，列出的文件含测试且为改动上限。其余路径只读。需更多文件时先拆卡评审。只读卡（SC41、SC43、SC44、SC46、SC48）的路径只作核查。遇到缺陷或缺少正反例时先暂停，另立修复或测试片，回到原卡重验。
+- 本仓 32 张 SC 主卡沿用原号，加 14 张 A 补充卡、4 张 M 对照卡和 8 个测试前件，共 58 片。空号已撤出，不构成前件。按表序串行，SC 依赖列标明上一张主卡，卡间按下表插入补充卡，再做目标卡的测试前件，全部通过才到下一主卡。每卡只做一个目标，列出的文件含测试且为改动上限。其余路径只读。需更多文件时先拆卡评审。只读卡（SC41、SC43、SC44、SC46、SC48）的路径只作核查。遇到缺陷或缺少正反例时先暂停，另立修复或测试片，回到原卡重验。
 - C 指 Cortex 根目录。只验本仓，模拟宿主与替换 Agent，不依赖外部仓库、真实接入或 Codex 适配。先核实文件与版本，按[根规约](../../AGENTS.md)执行五步流并确认方案。
 - **逐卡复测**按[05 第一节](05_EVALS_AND_MIGRATION.md)运行门禁、行内测试文件和 G 组命令。正反场景须补齐，未全部存在。用同一夹具复现并核验本端实际输出与模拟消费结果，不以测试文件存在或仅收集通过。复测列最后一项为失败处理。回退保留数据、审计和安全限制，禁止自动重放。
 - 依据见[01 取舍表](01_CUT_AND_KEEP_MATRIX.md)与[02 架构](02_TARGET_ARCHITECTURE.md)。下文计数针对合成输入。外部接口用本机桩，禁止读取真实会话、调用收费服务或写店铺。
 
 ## 插入主序的补充卡
 
-各行均为本仓独立切片，按插入点执行，同一位置按编号串行。每片动手前先按[可行性与复用](09_FEASIBILITY_AND_REUSE.md)对照相同输入、授权、质量、成本与失败样本。先查已有契约和实现，再查成熟上游与配置。只做已有能力确需的最小适配。缺证或无成熟适配则缩小范围或暂停评审，不让 AI 自研框架、引擎、鉴权或沙箱。记录证据即可，不把安装或引入依赖当作默认步骤。
+P0–P4 表示优先事项，执行顺序以 SC 主序和下表插入点为准。P0 从 SC01、M01、A01 开始，先建 G0 对照、核查上下文与只读无隐写。A02 先保轻量探活。SC17 后先跑 A07、A08 再到 SC18，完成子任务权限和预算验证后进入 P1。P1 在 SC19 后用 M02 复核可选引导与模板。P2 在 SC22 后依次做 M03、M04 核对原生参数，后续用 A14 和 SC43 对照加载与质量。P3 的流程与进化、P4 的可选接入与原生候选均在文末另批。
+
+M 卡遵循 [G0](05_EVALS_AND_MIGRATION.md)。先将旧接线正例固定在旧版夹具，再为目标版补正反例，不放松旧断言。旧行为、路径桩和真实效果分栏记录。缺少可比条件就标未验，不另建引擎。
+
+各行均为本仓独立切片，按插入点执行，同一位置按下表自上而下串行。每片动手前先按[可行性与复用](09_FEASIBILITY_AND_REUSE.md)对照相同输入、授权、质量、成本与失败样本。先查已有契约和实现，再查成熟上游与配置。只做已有能力确需的最小适配。缺证或无成熟适配则缩小范围或暂停评审，不让 AI 自研框架、引擎、鉴权或沙箱。记录证据即可，不把安装或引入依赖当作默认步骤。
 
 | 编号 | 插入点 | 文件上限 | 正反验收 | 复测与失败处理 |
 |---|---|---|---|---|
+| M01 待办 | SC01 后 | `tests/test_service_routing.py`、`tests/test_use_tools_off.py`、`tests/test_runtime_parity.py` | 先冻结 G0 题目、权限、可达证据、判据和预算。对照两入口、有无桥、跨题缓存和首个请求。区分缺陷复现与目标断言，缺实验臂如实列出 | G0+G1，冻结失败不比较 |
 | A01 待办 | SC01 后 | `scripts/check_constitution.py`、`tests/test_service_readiness.py` | 以本仓现有工程模块为正例，纠正按文件名禁工程的旧规则。新增分层越界、逆向依赖、超行和扩大豁免仍须报错。禁止靠改名通过 | G1+G5，未对齐停后续改动 |
 | A02 待办 | SC02 后 | `cortex_agent/service.py`、`cortex_agent/serve_workers.py`、`tests/test_serve_workers.py` | 记录冷启动加载、线程数和探活时延。连续轻量探活不触发模型、索引、巡检或调度，未探测的能力不得报可用。保留 `health()`、`manifest()` 完整深检与既有调用契约。授权后台任务按需启动一次，取消可停 | G1，回退并停重复工作 |
 | A03 待办 | SC11 后 | `cortex_agent/service.py`、`cortex_agent/context.py`、`tests/test_context_sessions.py` | 捕获流式与非流式每次模型请求。问候仅必要规则与相关对话，周转率定义零店铺数据，德国站断货须有目标 SKU、库存和销量窗口，缺在途日期明示未知 | G1+G2，停错误注入 |
-| A04 待办 | SC13 后 | `cortex_agent/service.py`、`cortex_agent/agent_tools.py`、`tests/test_task_scope.py` | 按 05 的同题字段表逐角色核对材料、工具和引用。历史换角、换店、撤权不沿用私有标记，授权内证据可展开 | G2+G3，隔离旧缓存 |
-| A05 待办 | SC16 后 | `cortex_agent/agent_loop.py`、`cortex_agent/context.py`、`tests/test_midturn_compaction.py` | 同轮多次调用按步骤重选工具和预算。超限先去可选例子、无关历史、次要全文与非必要工具。保留安全、来源、取消及待回查，仍超限则停止 | G2+G3，拒绝缺约束请求 |
-| A06 待办 | SC18 后 | `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_parallel.py` | 子任务只收子问题、范围、证据与额度，只回摘要、引用和缺口。并发任务埋不同标记，禁止整段历史转发、横向泄漏或越权回传 | G2+G3，停派发 |
-| A07 待办 | SC19 后 | `cortex_agent/agent_tools.py`、`cortex_agent/patrol.py`、`tests/test_plan_mode.py` | 对照 CSV 和模拟领星巡检。只读可获结果或在无纯读路径时明确拒绝，检查报告目录、记忆及 `shadow.record` 无隐写。另验授权留档 | G3+G4，关隐写路径 |
-| A08 待办 | SC19 后 | `cortex_agent/agent_tools.py`、`cortex_agent/action_queue.py`、`tests/test_action_queue.py` | 比较提案前后队列和审计。只读预览不入队，授权入队仅一次，取消和重复调用不新增任务 | G3+G4，停入队并核账 |
+| A04 待办 | SC13 后 | `cortex_agent/service.py`、`cortex_agent/agent_tools.py`、`tests/test_task_scope.py` | 按 05 同题夹具验证五层展开，逐次查授权摘要、命中定义、必要字段与引用。跨域取证不因首个关键词被锁死。历史换角、换店、撤权不沿用私有标记，授权内证据可展开 | G2+G3，隔离旧缓存 |
+| A05 待办 | SC16 后 | `cortex_agent/agent_loop.py`、`cortex_agent/context.py`、`tests/test_midturn_compaction.py` | 同轮按步重选工具、证据与预算，无关历史和跨店标记为零。超限先去可选例子、无关历史、次要全文与非必要工具。保留安全、来源、取消及待回查，仍超限则停止 | G2+G3，拒绝缺约束请求 |
+| A07 待办 | SC17 后 | `cortex_agent/agent_tools.py`、`cortex_agent/patrol.py`、`tests/test_plan_mode.py` | 对照 CSV 和模拟领星巡检。只读可获结果或在无纯读路径时明确拒绝，检查报告目录、记忆及 `shadow.record` 无隐写。另验授权留档 | G3+G4，关隐写路径 |
+| A08 待办 | SC17 后 | `cortex_agent/agent_tools.py`、`cortex_agent/action_queue.py`、`tests/test_action_queue.py` | 比较提案前后队列和审计。只读预览不入队，授权入队仅一次，取消和重复调用不新增任务 | G3+G4，停入队并核账 |
+| A06 待办 | SC18 后 | `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_parallel.py` | 按需选授权模板，不固定拆解。子任务只收子问题、范围、证据与额度，只回摘要、引用和缺口。并发任务埋不同标记，禁止整段历史转发、横向泄漏或越权回传 | G2+G3，停派发 |
+| M02 待办 | SC19 后 | `cortex_agent/guard_level.py`、`cortex_agent/agent_loop.py`、`tests/test_progress_narration.py` | 原第 4 条工具结果含提醒的断言留在旧夹具。目标提示单标来源，不改工具事实或用户原话。分别对照计划、回看和利润题下一步建议，允许反驳与改道。只减冗余，保留用户要求的计划、进度和强制检查 | G0+G3，无法单独开关则只记差异 |
+| M03 待办 | SC22 后 | `cortex_agent/thinking.py`、`tests/test_thinking.py`、`tests/test_service_routing.py` | 分离主轮路由与子任务推理设置。主轮无进度不等同子任务。分别捕获问候、工作轮、子任务和下一轮的解析与实际请求，尊重显式设置及默认值，禁止串轮 | G0+G1，保留已验配置 |
+| M04 待办 | SC22 后 | `cortex_agent/providers/chain.py`、`tests/test_robustness.py`、`tests/test_thinking.py` | 对照直连、双成员首选与首事件前失败转备，检查实际成员最终参数。支持时传递显式及自适应值，支持时保持本地默认 high，`auto` 按提供方语义处理（本次 OpenAI 兼容样例省略），未知不伪造支持，已有输出或副作用禁止切换 | G0+G6，缺必需能力即停 |
 | A09 待办 | SC26 后 | `cortex_agent/agent_tools.py`、`cortex_agent/agent_loop.py`、`tests/test_tool_dispatch_result.py` | 核对退出码、产物读回和动作状态。`ToolResult.ok` 为真但缺产物或返回业务错误不得报成功。异步受理保持待处理，写入未知不重发 | G4，标记未核实 |
 | A10 待办 | SC28 后 | `tests/test_rule_engine.py`、`cortex_agent/evals/test_rules_ads.py` | 固定同一 CSV 和画像，对照 `rule_engine` 与 `amazon.rules_ads` 的分组、保护词、动态门槛和时间窗。记录不可比字段，未解释差异不合并 | G4，保留双链 |
 | A11 待办 | SC28 后 | `tests/test_shadow.py`、`cortex_agent/evals/test_shadow.py` | 用同一后续报表区分旧影子机会估算与新规则效果判定。断言未到期、无效、LOSS 优先和跨活动不串账，禁止把模拟节省计作实绩 | G4，隔离口径 |
@@ -82,8 +90,8 @@
 
 | 卡号 · 状态 | 仓 · 依赖 | 交付文件 | 交付与正反验收 | 复测 · 失败处理 |
 |---|---|---|---|---|
-| SC14 待办 | C · SC13 | `cortex_agent/service.py`、`cortex_agent/tool_deferral.py`、`tests/test_use_tools_off.py` | 比较`ACOS`问答有桥25、无桥9旧样本。问答无运行器、研发或无关写入口，跨板块仍可发现授权工具，记录工具数与字符数 | G3，回到最小只读集 |
-| SC16 待办 | C · SC14 | `cortex_agent/agent_tools.py`、`cortex_agent/tool_deferral.py`、`tests/test_tool_dispatch_result.py` | 发现、分派、缓存、`MCP`动态别名同一交集。换店、换任务、撤权后旧命中失效，空集保持空，允许合法跨板块请求 | G3，拒绝失效工具 |
+| SC14 待办 | C · SC13 | `cortex_agent/service.py`、`cortex_agent/tool_deferral.py`、`tests/test_use_tools_off.py` | 比较`ACOS`问答有桥25、无桥9旧样本。问答无运行器、研发或无关写入口，跨板块仍可发现授权工具，发现不授予执行权，记录工具数与字符数 | G3，回到最小只读集 |
+| SC16 待办 | C · SC14 | `cortex_agent/agent_tools.py`、`cortex_agent/tool_deferral.py`、`tests/test_tool_dispatch_result.py` | 发现、缓存与 MCP 别名限授权交集，分派再验动作权限和审批。换店、换任务、撤权后旧命中失效，空集保持空，允许合法跨板块请求 | G3，拒绝失效工具 |
 | SC17 待办 | C · SC16 | `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_roles.py` | 保留`researcher`、`data_analyst`、`listing_auditor`、`ads_reviewer`、`knowledge_auditor`。五角色逐项测只读、无递归、无记忆写，显式空集不扩权。`data_analyst` 巡检和提案已复现隐写，本卡先隔离或拒绝会写的子任务调用，待 A07、A08 证实纯读后才开放。保留获准主线 | G3，阻断越权分派 |
 | SC18 待办 | C · SC17 | `cortex_agent/bg_agents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_parallel.py` | 独立问题可并发并返回短结论和证据。可查进度、追问、取消。恢复重验主体、店铺、桥及预算，取消后无新调用 | G1+G3，停新派发并留痕 |
 | SC19 待办 | C · SC18 | `cortex_agent/ops_bridge.py`、`cortex_agent/agent_tools.py`、`tests/test_ops_bridge_v2.py` | 子任务默认`R0`，主线明确分配额度才可用`R1`。独立复核同快照不重复取费，`R2`以上与未知风险拒绝 | G3，退至R0 |
@@ -122,7 +130,7 @@ SC28 在 `tests/test_approval_flow.py` 补取消、待处理和结果未知三�
 | SC44 待办 | C · SC43 | `tests/test_mcp_chat_tools.py`、`tests/test_mcp_resources_prompts.py`、`tests/test_skills.py` | 只读检查直连、中转、外部启动器、授权资源和技能挂载。撤权后无调用，孤立`HTTP`零命中不足以下线 | G3+G6，保留协议兼容 |
 | SC45 待办 | C · SC44 | `scripts/check_constitution.py`、`tests/test_service_readiness.py` | 全仓终验覆盖旧实现、工程模式、调用契约和全部回归，不放松新分层目录、体量与依赖限制。缺测试、零收集、扩大豁免、仅新层通过均不得成功 | G1+G8，演练不签发 |
 | SC46 待办 | C · SC45 | 只读验收 | 只读逐项核销旧豁免，核对工程与运营入口、导入、授权、回归和回退证据。保留合法兼容实现，未解释的豁免阻断终验 | G5+G6，列缺口 |
-| SC48 待办 | C · SC46 | 只读验收 | 只读终验全部卡片、19 项业务场景、本仓回归及模拟交接。演练回到上一可用版本，复核授权、会话、账本与未决动作无重放。任一缺证不得签发 | G8，不打标不开下一阶段 |
+| SC48 待办 | C · SC46 | 只读验收 | 只读终验全部 58 片的适用证据、G0 缺口、19 项业务场景、本仓回归及模拟交接。演练回到上一可用版本，复核授权、会话、账本与未决动作无重放。任一缺证不得签发 | G8，不打标不开下一阶段 |
 
 ## SC23–SC27 通用执行直接复验
 
@@ -141,7 +149,7 @@ SC48 仅输出脱敏验收记录和剩余风险。全部通过后另获明确批
 
 | 候选 | 前提与交付 | 通过条件与阻断 |
 |---|---|---|
-| F01 Workflow | 按 [03 样例](03_AMAZON_CHAIN_SPEC.md) 在成熟方案中组合已注册节点，参数化店铺、窗口、权限、预算与版本，正式流程归宿主治理 | 同题回放旧版与候选，验证保护词、补偿、中断恢复、幂等和费用。缺节点或未审不得发布，不把脚本直接上线 |
-| F02 能力构建与进化 | 按 [06](06_DUAL_LOOPING_SYSTEM.md) 区分八类资产和进化 L1–L4。先查重复任务与净收益，再验证隔离候选、独立审批、版本发现与撤销 | 用失败样本、成本和 7–14 天获准业务观察复核。缺日志或未到期不算成功。内核、权限、自身变更必须独立审核及人类明确批准，禁止自改生产 |
+| F01 Workflow | 按 [03 样例](03_AMAZON_CHAIN_SPEC.md) 在成熟方案中组合已注册节点，参数化店铺、窗口、权限、预算与版本，正式流程归宿主治理 | 同题回放旧版与候选，验证保护词、补偿、中断恢复、幂等和费用。升级后重测，旧版停派、清缓存、核在途并可回退。缺节点或未审不得发布 |
+| F02 能力构建与进化 | 按 [06](06_DUAL_LOOPING_SYSTEM.md) 区分八类资产和进化 L1–L4。先查重复任务与净收益，再验证隔离候选、独立审批、版本发现与撤销 | 用失败样本、成本和 7–14 天获准业务观察复核。模型升级重跑 G0，缺日志或未到期不算成功。失效候选按审批撤回并复验回退。内核、权限、自身变更必须独立审核及人类明确批准，禁止自改生产 |
 | F03 可选外部 Agent | 以 G7 为基线，先验已有开放契约。另获环境与接入授权后，才可验证 Codex 等可选接入 | 无 Cortex 回调、无重放、授权材料可复核。缺实测只保留模拟结论，外部不可用不得丢失宿主成果 |
 | F04 Rust 组件与原生嵌入 | 工具、轨迹、Workflow 和行为评测契约稳定后，逐组件对照 Python 与成熟 Rust 候选 | 固定负载比较冷启动、峰值内存、尾延迟、事件、授权和副作用。禁双写。等价且收益明确才提请内嵌，保留独立 CLI 和开放接入。未达标保留 Python |
