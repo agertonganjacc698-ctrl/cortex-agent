@@ -16,15 +16,20 @@ Codex 等外部 Agent 可按需选用。KLIEOP 管理业务角色、正式业务
 立项理由见 [ADR-0001](./docs/decisions/0001-why-build-this.md)。
 
 > 本仓库正在按 [docs/refactor/](./docs/refactor/) 的规范做 Amazon 垂直化**就地重构**。
-> **Stage A 按消费证据精简，Stage B 单独启动。** 先看[运行时取舍](./docs/decisions/0051-model-adaptive-runtime.md)、[定位与能力边界](./docs/decisions/0050-native-runtime-and-capability-building.md)和[现行任务卡](./docs/refactor/08_STAGE_A_TASK_CARDS.md)。
+> **Stage A 按消费证据精简，Stage B 单独启动。** 取舍依据见[运行时决策](./docs/decisions/0051-model-adaptive-runtime.md)和[定位与能力边界](./docs/decisions/0050-native-runtime-and-capability-building.md)。
 > 就地落位决策见 [ADR-0045](./docs/decisions/0045-in-place-refactor-package-layout.md)。
+
+## 开工与交接
+
+依次读本规约 → [STATE.md](./STATE.md) 交接快照 → [TASK.md](./TASK.md) → [文档索引](./docs/DOC_INDEX.md)，再按需取阅。TASK.md 是任务顺序与状态的唯一正本。同一时间只允许一片进行中。只读讨论、设计文档和验收合同均不授予实施权。按[治理规则](./docs/GOVERNANCE.md)核对授权和前置证据后，用[切片执行单](./docs/refactor/00_AGENTS_CONSTITUTION.md)记录评估与验收。
 
 ## 常用命令
 
 ```bash
-python3 -m pytest                    # 全量测试
+python3 -m pytest                    # 默认仅收集 tests/
+python3 -m pytest tests cortex_agent/evals  # 显式覆盖两套回归
 python3 -m pytest -m "not slow"      # 跳过真跑构建/模型的重测试
-python3 -m ruff check .              # lint（CI 会卡）
+python3 -m ruff check .              # 本地全仓 lint，现行 CI 只查 cortex_agent 且非阻塞
 cortex chat                           # 交互式对话
 cortex chat -p "..." --output-format stream-json   # 非交互，结构化输出（KLIEOP 走这条）
 systemctl restart cortex-agent        # 生产 serve（127.0.0.1:8765）改完重启
@@ -56,12 +61,13 @@ Cortex 按 Model、Agent Loop、Context、Tools、Subagents、State 六项逻辑
 Cortex 只在获准范围内执行并交回证据、产物引用和未决状态。缺输入时说明缺口、降级或停止，不另建业务系统，不用独立 CLI 的个人状态补位。
 
 - **Stage A** 只做现有能力的契约保护、上下文去重、权限和安全修复、有证据的合并或退役、回归补齐。新增 Workflow、进化机制和 Rust 实施均须另行批准。禁止新增业务或提前读取飞书 SOP，包括 04、07。
+- P0 只做必要的 Python 修复、可移植契约验证和 F04a 只读评估。候选有证据且 K01 关联契约通过后，P1 另批 F04b 单组件原型。P2 由 F04c 决定保留 Python、混合或分步迁移，允许无可行候选时直接留 Python。此后再评估 Workflow 与进化机制。阶段、审批和验收边界相互独立。
 - 每片先按[可行性与复用](./docs/refactor/09_FEASIBILITY_AND_REUSE.md)做同题对照，能独立完成的确定性步骤直接执行。复杂跨域判断交给模型在授权内探索，禁止按关键词预先锁死范围。优先复用既有实现或配置成熟上游，只做证据支持的最小适配。无成熟安全方案先缩减或暂停，禁止让 AI 自研通用基础设施。
 - 必要时引导模型选择下一步。先给当前进展和已证事实，再说明剩余目标、证据缺口、可选的获准动作及停止条件。模型可质疑建议并调整普通判断路径。没有新信息不重复提示，不另造规划引擎。
 - 减少不必要干预。关键词强路由、固定拆解、汇报、回看、提示和压缩须经 G0 同题对照。执行层始终强制用户约束、已批准流程的必要前提、计划只读、权限、隔离、资金硬闸、审批、证据核验、预算、循环上限、取消和交接。写入未知只回查，拒绝后不得换路绕行。
-- 本仓执行顺序以 [08 任务卡](./docs/refactor/08_STAGE_A_TASK_CARDS.md) 为准，逐项查 [01 取舍表](./docs/refactor/01_CUT_AND_KEEP_MATRIX.md) 和 [05 验收](./docs/refactor/05_EVALS_AND_MIGRATION.md)。撤销旧 13 卡统一清场和 A4 打标安排。历史记录不得用作删除授权。
+- 按 ID 查 [08 验收合同与文件边界](./docs/refactor/08_STAGE_A_TASK_CARDS.md)、[01 取舍表](./docs/refactor/01_CUT_AND_KEEP_MATRIX.md) 和 [05 验收](./docs/refactor/05_EVALS_AND_MIGRATION.md)。撤销旧 13 卡统一清场和 A4 打标安排。历史记录不得用作删除授权。
 - 只改本仓，每次一个垂直切片、最多 3 个文件。每片改完立即跑 `python3 scripts/check_constitution.py` 及本仓受影响的入口与契约检查。用模拟宿主和替换 Agent 验证交接后无需回调 Cortex、未决动作不重放。宿主改造和联测不作门禁，模拟结果不证明真实切换无损。记录版本、复现、正反例、退出码、缺口和回退路径。
-- 保留 19 条基础 Eval 和旧 `tests/`。现有门禁脚本仅覆盖过渡检查，`--new-only` 或默认通过均不能代替全仓与本地契约验收。现行脚本仍有旧工程禁名与豁免，后续按能力边界对齐并按项核销 `LEGACY_STAGE_A_EXCLUDE`，不得靠扩大豁免、改名或删除测试达标。
+- 保留 19 条基础 Eval 和旧 `tests/`。现有门禁脚本仅覆盖过渡检查，测试环节只跑 `cortex_agent/evals/`，`--new-only` 或默认通过均不能代替全仓与本地契约验收。现行脚本仍有旧工程禁名与豁免，后续按能力边界对齐并按项核销 `LEGACY_STAGE_A_EXCLUDE`，不得靠扩大豁免、改名或删除测试达标。
 - 退役前须证明本端调用已迁移或可安全拒绝、授权与数据兼容、可回退，缺证保留。删除、打标、发布、推送各需另获明确批准。仅 Stage A 全部验收通过且获明确批准后才可本地打 `v2.0-clean-baseline`。打标不自动启动 Stage B。
 - **Stage B** 须在上述标签存在且用户明确启动后，先按 `docs/refactor/07_CODEX_FEISHU_INGEST_PROMPT.md` 通读飞书 SOP，等人类确认规划后逐片实施。
 
