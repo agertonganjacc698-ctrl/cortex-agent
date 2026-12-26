@@ -8,14 +8,14 @@
 
 ## 这是什么
 
-一个专做 Amazon 场景的 agent，既能在终端里对话使用（`cortex chat`），也能被
-[KLIEOP](https://github.com/agertonganjacc698-ctrl/klieop) 当成服务编程驱动。Python，随 KLIEOP
-一起打包分发。
+[KLIEOP](https://github.com/agertonganjacc698-ctrl/klieop) 是业务主体和 Harness Host。
+Cortex 与 Codex 一样，是可替换的外部 Agent，专长是 Amazon 规则诊断、取证复核和授权执行。
+随宿主打包是部署方式。Cortex 也支持独立运行 `cortex chat`，保留本地个人能力。
 
 立项理由见 [ADR-0001](./docs/decisions/0001-why-build-this.md)。
 
 > 本仓库正在按 [docs/refactor/](./docs/refactor/) 的规范做 Amazon 垂直化**就地重构**。
-> **Stage A 按消费证据精简，Stage B 单独启动。** 先看[职责与退役边界](./docs/decisions/0048-consumer-driven-stage-a.md)和[现行任务卡](./docs/refactor/08_STAGE_A_TASK_CARDS.md)。
+> **Stage A 按消费证据精简，Stage B 单独启动。** 先看[职责与退役边界](./docs/decisions/0049-cortex-as-an-external-agent.md)和[现行任务卡](./docs/refactor/08_STAGE_A_TASK_CARDS.md)。
 > 就地落位决策见 [ADR-0045](./docs/decisions/0045-in-place-refactor-package-layout.md)。
 
 ## 常用命令
@@ -49,19 +49,19 @@ systemctl restart cortex-agent        # 生产 serve（127.0.0.1:8765）改完�
 
 ## 重构纪律与阶段门禁
 
-Cortex 是 KLIEOP 内置的 Amazon 运营执行后端，也向其他后端提供知识、记忆与条件式视觉服务。保留独立 CLI。
-宿主管理用户与店铺授权、跨任务调度、业务事实、正式产物及工单。Cortex 在有效权限内推理、核验、调用工具、派发只读子任务并返回证据。
+宿主任务的业务能力以 KLIEOP 提供的契约为准。业务事实、授权、数据、知识、技能、业务记忆、工单、调度和正式成果归宿主，禁止新增对 Cortex 私有状态的依赖。已有共享调用保留兼容，不得要求其他 Agent 经 Cortex 中转。
+Cortex 只在获准范围内执行并交回证据、产物引用和未决状态。缺输入时说明缺口、降级或停止，不另建业务系统，不用独立 CLI 的个人状态补位。
 
 - **Stage A** 只做现有能力的契约保护、上下文去重、权限和安全修复、有证据的合并或退役、回归补齐。禁止新增业务或提前读取飞书 SOP，包括 04、07。
-- 执行顺序以 [08 任务卡](./docs/refactor/08_STAGE_A_TASK_CARDS.md) 为准，逐项查 [01 取舍表](./docs/refactor/01_CUT_AND_KEEP_MATRIX.md) 和 [05 验收](./docs/refactor/05_EVALS_AND_MIGRATION.md)。撤销旧 13 卡统一清场和 A4 打标安排。历史记录不得用作删除授权。
-- 每次一个仓库、一个垂直切片、最多 3 个文件。KLIEOP 的改动单独进入该仓任务队列。每片改完立即跑 `python3 scripts/check_constitution.py` 及受影响的生产者和消费方检查。记录版本、复现、正反例、退出码、缺口和回退路径。
-- 保留 19 条基础 Eval 和旧 `tests/`。现有门禁脚本仅覆盖过渡检查，`--new-only` 或默认通过均不能代替全仓与跨仓验收。按项核销 `LEGACY_STAGE_A_EXCLUDE`，不得靠扩大豁免、改名或删除测试达标。
-- 退役前须证明调用已迁移、授权与数据兼容、可回退，缺证保留。删除、打标、发布、推送各需另获明确批准。仅 Stage A 全部验收通过且获明确批准后才可本地打 `v2.0-clean-baseline`。打标不自动启动 Stage B。
+- 本仓执行顺序以 [08 任务卡](./docs/refactor/08_STAGE_A_TASK_CARDS.md) 为准，逐项查 [01 取舍表](./docs/refactor/01_CUT_AND_KEEP_MATRIX.md) 和 [05 验收](./docs/refactor/05_EVALS_AND_MIGRATION.md)。撤销旧 13 卡统一清场和 A4 打标安排。历史记录不得用作删除授权。
+- 只改本仓，每次一个垂直切片、最多 3 个文件。每片改完立即跑 `python3 scripts/check_constitution.py` 及本仓受影响的入口与契约检查。用模拟宿主和替换 Agent 验证交接后无需回调 Cortex、未决动作不重放。宿主改造和联测不作门禁，模拟结果不证明真实切换无损。记录版本、复现、正反例、退出码、缺口和回退路径。
+- 保留 19 条基础 Eval 和旧 `tests/`。现有门禁脚本仅覆盖过渡检查，`--new-only` 或默认通过均不能代替全仓与本地契约验收。按项核销 `LEGACY_STAGE_A_EXCLUDE`，不得靠扩大豁免、改名或删除测试达标。
+- 退役前须证明本端调用已迁移或可安全拒绝、授权与数据兼容、可回退，缺证保留。删除、打标、发布、推送各需另获明确批准。仅 Stage A 全部验收通过且获明确批准后才可本地打 `v2.0-clean-baseline`。打标不自动启动 Stage B。
 - **Stage B** 须在上述标签存在且用户明确启动后，先按 `docs/refactor/07_CODEX_FEISHU_INGEST_PROMPT.md` 通读飞书 SOP，等人类确认规划后逐片实施。
 
 ## 能力边界
 
-1. 禁止新增或迁移研发专用能力。先解耦代码代理、系统和来源修复、Git 工作单及广告八表交付，再退役两个研发角色和七个专用工具。保留会话工作区、授权业务文件操作与五类只读运营子 Agent，覆盖并行、后台、追问和取消。
+1. 禁止新增或迁移研发专用能力。先在本仓验证旧编码代理、系统和来源修复、Git 研发单的兼容拒绝及广告八表交付，再按审批退役两个研发角色和七个专用工具。保留会话工作区、授权业务文件操作与五类只读运营子 Agent，覆盖并行、后台、追问和取消。
 2. **保留通用执行** `run_command`、`run_python`、`run_script`、`bash_output`、`kill_bash`。嵌入和独立 CLI 都可按需临时运行任意合法 Shell、Python、脚本和非预置外部 CLI/API，支持后台读停。简单问答不挂载。脚本工具的回调仅限获准只读能力。
 3. 按主体、任务、工作区、网络与预算授权，核验实际副作用并脱敏审计。缺隔离不得静默放宽，拒绝或超时不得换执行路径绕过控制。工具发现、别名、缓存、实际分派和恢复都须验权，显式空交集保持为空。子任务不得递归派工或越权写入。
 4. 同范围同版本的证据、页面和技能正文只展开一次。隔离个人记忆与任务存档。批处理、定时任务与子任务禁止隐式读写个人记忆。缺可信范围时仅用公开或明确共享材料。
