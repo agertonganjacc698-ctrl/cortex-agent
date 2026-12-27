@@ -8,11 +8,23 @@
 """
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import hashlib
 import json
+import math
 import os
 import re
+import secrets
+import shlex
+import shutil
+import signal
+import stat
+import sys
+import tempfile
 import time
 import subprocess
+import threading
 from pathlib import Path
 
 from . import config, panels, permission, policy, progress_reporting, security
@@ -1916,3 +1928,2671 @@ GENERAL_DISPATCH = {
     "task_log": t_task_log,
     "task_resume": t_task_resume,
 }
+
+
+# ── A01-自验执行（E）：仅可信宿主的私有受限测试执行 ─────────────────────────────
+#
+# 这里不注册任何模型工具，也不改显式 t_run_tests / run_command。唯一入口是
+# host_execute_verified_tests()：由可信宿主在当前上下文里放入一次性私有作用域
+# ContextVar，再调用 agent_tools.dispatch_result("run_tests", ...)，让现有守卫、
+# 规则、pre/post hook 走同一收口；私有执行在批准并复核后才启动固定 argv 的
+# bwrap 只读断网子进程。回执只证明可核实的命令与退出，不宣称测试通过。
+_HOST_VERIFY_POLICY = "readonly-netless-v1"
+_HOST_VERIFY_SCHEMA = "cortex.host_verify_receipt.v1"
+_HOST_VERIFY_OUTPUT_LIMIT = 24000
+_HOST_VERIFY_TREE_MAX_FILES = 300000
+_HOST_VERIFY_CONTENT_LIMIT = 64 * 1024 * 1024
+_HOST_VERIFY_BINARY_LIMIT = 256 * 1024 * 1024
+_HOST_VERIFY_REPORT_LIMIT = 512 * 1024
+_HOST_VERIFY_REPORT_MAX_NODES = 1024
+_HOST_VERIFY_SEATBELT_PATH = "/usr/bin/sandbox-exec"
+_HOST_SEATBELT_PROBE_CACHE = {"checked": False, "ok": False}
+_HOST_SEATBELT_SYS_RO = (
+    "/System", "/usr", "/bin", "/sbin", "/Library",
+    "/private/etc/localtime", "/private/etc/ssl", "/private/etc/paths",
+    "/private/etc/paths.d", "/private/etc/passwd", "/private/etc/group",
+    "/private/var/db/timezone", "/private/var/select",
+)
+_HOST_VERIFY_SCOPE = contextvars.ContextVar("cortex_host_verify_scope", default=None)
+_HOST_VERIFY_ACTIVE_GUARD = threading.Lock()
+_HOST_VERIFY_ACTIVE = set()
+_HOST_VERIFY_PYTEST_PREFIX = ("-B", "-m", "pytest")
+_HOST_VERIFY_PYTEST_FLAGS = ("-q", "-v", "-s")
+_HOST_VERIFY_NODE_SEGMENT_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_HOST_VERIFY_NODE_SELECTOR_RE = re.compile(
+    r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
+
+
+def _host_redact_text(value) -> str:
+    text = str(value)
+    try:
+        return security.redact_text(text)
+    except Exception:  # noqa: BLE001 — 脱敏失败时不能把原值带出去
+        return "[redacted]"
+
+
+def _host_redact_obj(value):
+    if isinstance(value, str):
+        return _host_redact_text(value)
+    if isinstance(value, dict):
+        return {k: _host_redact_obj(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_host_redact_obj(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_host_redact_obj(v) for v in value)
+    return value
+
+
+def _host_escape_controls(value) -> str:
+    out = []
+    for ch in str(value):
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append(f"\\x{ord(ch):02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _host_has_control(value) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in str(value))
+
+
+class _HostVerifyScope:
+    """一次性宿主角色的内存凭证；不进模型参数，不接受 HTTP/工具字段伪造。"""
+
+    def __init__(self, *, ctx, request_id: str, root: str, interpreter: str, argv: tuple,
+                 timeout: float, deadline: float, deadline_mono: float, prompt_fn,
+                 cancel_check, disconnect_check, budget_check, budget_reserve, audit_sink):
+        self.request_id = request_id
+        self.ctx = ctx
+        self.perm_obj = getattr(ctx, "perm", None)
+        self.root = root
+        self.interpreter = interpreter
+        self.argv = tuple(argv)
+        self.command_text = shlex.join([interpreter, *self.argv])
+        self.timeout = float(timeout)
+        self.deadline = float(deadline)
+        self.deadline_mono = float(deadline_mono)
+        self.policy = _HOST_VERIFY_POLICY
+        self.prompt_fn = prompt_fn
+        self.cancel_check = cancel_check
+        self.disconnect_check = disconnect_check
+        self.budget_check = budget_check
+        self.budget_reserve = budget_reserve
+        self.budget_reservation = None
+        self.audit_sink = audit_sink
+        self.owner_thread = threading.get_ident()
+        try:
+            self.owner_task = asyncio.current_task()
+        except RuntimeError:
+            self.owner_task = None
+        self.owner_task_context = None
+        self.owner_task_context_error = ""
+        if self.owner_task is not None:
+            try:
+                getter = getattr(self.owner_task, "get_context", None)
+                if not callable(getter):
+                    raise AttributeError("task.get_context missing")
+                self.owner_task_context = getter()
+                if self.owner_task_context is None:
+                    raise ValueError("task context is None")
+            except (AttributeError, RuntimeError, ValueError) as exc:
+                self.owner_task_context = None
+                self.owner_task_context_error = f"{type(exc).__name__}: {exc}"
+        self.state = "armed"
+        self.closed = False
+        self.spawned = False
+        self.spawn_attempted = False
+        self.pid = None
+        self.returncode = None
+        self.budget_charged = False
+        self.cleanup = None
+        self.output = ""
+        self.output_truncated = False
+        self.read_error = ""
+        self.audit = []
+        self.audit_sink_error = ""
+        self.root_snapshot = None
+        self.root_fd = None
+        self.mount_spec = None
+        self.mount_digest = ""
+        self.sandbox_backend = ""
+        self.interp_info = None
+        self.bwrap_info = None
+        self.seatbelt_info = None
+        self.node_report = None
+        self.scratch_dir = ""
+        self.rule_decision = None
+        self.command_launched = None
+        self.tool_args = {"command": self.command_text, "timeout": self.timeout}
+        self.tool_args_expected = dict(self.tool_args)
+        self.binding = {
+            "session_id": str(getattr(ctx, "session_id", "") or ""),
+            "task_id": str(getattr(ctx, "task_id", "") or ""),
+            "turn_id": str(getattr(ctx, "turn_id", "") or ""),
+            "root": root,
+            "root_version": "",
+            "root_dev": "",
+            "root_ino": "",
+            "mount_digest": "",
+            "bwrap": "",
+            "interpreter": interpreter,
+            "argv": list(self.argv),
+            "timeout": self.timeout,
+            "deadline": self.deadline,
+            "policy": self.policy,
+        }
+        self._lock = threading.Lock()
+
+    def claim(self, ctx):
+        """单次原子消费；校验真实 ctx、线程、异步任务与上下文版本。"""
+        with self._lock:
+            if self.closed or self.state != "armed":
+                return False, "scope_consumed_or_closed"
+            if ctx is not self.ctx:
+                return False, "scope_context_mismatch"
+            if threading.get_ident() != self.owner_thread:
+                return False, "scope_thread_mismatch"
+            try:
+                current_task = asyncio.current_task()
+            except RuntimeError:
+                current_task = None
+            if current_task is not self.owner_task:
+                return False, "scope_task_mismatch"
+            if self.owner_task is not None:
+                if self.owner_task_context is None:
+                    return False, "scope_context_version_unavailable"
+                try:
+                    if current_task.get_context() is not self.owner_task_context:
+                        return False, "scope_context_version_mismatch"
+                except (AttributeError, RuntimeError):
+                    return False, "scope_context_version_unavailable"
+            self.state = "claimed"
+            return True, ""
+
+    def invalidate(self):
+        """退出显式失效并清掉回调引用；复制上下文里留下的旧引用也只剩 closed。"""
+        with self._lock:
+            self.closed = True
+            self.state = "closed"
+            self.ctx = None
+            self.perm_obj = None
+            self.prompt_fn = None
+            self.cancel_check = None
+            self.disconnect_check = None
+            self.budget_check = None
+            self.budget_reserve = None
+            self.budget_reservation = None
+            self.audit_sink = None
+            self.tool_args = None
+            self.tool_args_expected = None
+            fd = self.root_fd
+            self.root_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def emit(self, event: str, **fields):
+        rec = {"event": event, **_host_redact_obj(fields)}
+        self.audit.append(rec)
+        if self.audit_sink is not None:
+            try:
+                self.audit_sink(dict(rec))
+            except Exception as exc:  # noqa: BLE001 — 审计槽失败只留证，不替它掩盖
+                self.audit_sink_error = _host_redact_text(f"{type(exc).__name__}: {exc}")
+
+    def sandbox_executable(self) -> str:
+        if self.sandbox_backend == "seatbelt":
+            return (self.seatbelt_info or {}).get("path", "")
+        return (self.bwrap_info or {}).get("path", "")
+
+    def public_binding(self):
+        out = dict(self.binding)
+        out["argv"] = list(self.binding.get("argv") or [])
+        out["root_version"] = self.binding.get("root_version", "")
+        out["mount_digest"] = self.mount_digest or self.binding.get("mount_digest", "")
+        out["root_dev"] = self.binding.get("root_dev", "")
+        out["root_ino"] = self.binding.get("root_ino", "")
+        out["bwrap"] = self.binding.get("bwrap", "")
+        if self.sandbox_backend == "seatbelt":
+            out["sandbox_backend"] = "seatbelt"
+            out["seatbelt"] = self.binding.get("seatbelt", "")
+        return out
+
+    def receipt(self, status: str, reason: str, stage: str, **extra):
+        launched = list(self.command_launched) if self.command_launched is not None else None
+        rec = {
+            "schema": _HOST_VERIFY_SCHEMA,
+            "request_id": self.request_id,
+            "status": status,
+            "stage": stage,
+            "reason": reason,
+            "spawned": bool(self.spawned),
+            "wrapper_spawned": bool(self.spawned),
+            "test_start_verified": False,
+            "trusted_test_runs": 0,
+            "pid": self.pid,
+            "returncode": self.returncode,
+            "exit_observed": self.returncode is not None,
+            "command": launched if (self.spawned and launched is not None) else (
+                [self.interp_info["path"], *self.argv] if (self.spawned and self.interp_info) else None),
+            "executable": self.sandbox_executable() if self.spawned else "",
+            "requested": {"interpreter": self.interpreter, "argv": list(self.argv)},
+            "policy": self.policy,
+            "binding": self.public_binding(),
+            "budget_charged": bool(self.budget_charged),
+            "budget_reserved": bool(self.budget_reservation is not None or self.budget_charged),
+            "cleanup": dict(self.cleanup) if self.cleanup is not None else None,
+            "node_report": self.node_report,
+            "output": self.output,
+            "output_truncated": bool(self.output_truncated),
+            "read_error": self.read_error,
+            "tests_verified": False,
+            "test_outcome": "unverified",
+            "audit": [dict(x) for x in self.audit],
+            "audit_error": self.audit_sink_error,
+        }
+        rec.update(extra)
+        return _host_redact_obj(rec)
+
+
+def _host_render_text(rec: dict) -> str:
+    status = rec.get("status")
+    reason = rec.get("reason") or ""
+    rc = rec.get("returncode")
+    if status == "rejected":
+        head = f"私有自验执行已拒绝（未启动测试进程）：{reason}。"
+    elif status == "cancelled":
+        if rec.get("spawned"):
+            verified = bool((rec.get("cleanup") or {}).get("verified"))
+            head = f"私有自验包装进程已取消并尝试清理（清理{'已核实' if verified else '未核实'}，原因：{reason}）；测试结果未验证。"
+        else:
+            head = f"私有自验执行已取消（未启动测试进程）：{reason}。"
+    elif status == "timeout":
+        if rec.get("spawned"):
+            verified = bool((rec.get("cleanup") or {}).get("verified"))
+            head = f"私有自验包装进程超时（清理{'已核实' if verified else '未核实'}，原因：{reason}）；测试结果未验证。"
+        else:
+            head = f"私有自验执行超时（未启动测试进程）：{reason}。"
+    elif status == "error":
+        head = f"私有自验执行异常：{reason}；测试结果未验证。"
+    elif status == "unverified":
+        head = f"私有自验执行状态或清理未完全核实：{reason}；测试结果未验证。"
+    elif status == "exited":
+        if rc == 0:
+            head = "私有自验包装进程已退出（退出码 0）；只证明命令与退出，未验证测试是否实际启动或通过。"
+        else:
+            head = f"私有自验包装进程已退出（退出码 {rc}）；命令非零退出，未验证测试是否实际启动或通过。"
+    else:
+        head = f"私有自验执行返回状态 {status}：{reason}；测试结果未验证。"
+    out = str(rec.get("output") or "")
+    if rec.get("output_truncated"):
+        out = (out + "\n…（输出超过上限，已截断）") if out else "…（输出超过上限，已截断）"
+    if out:
+        return head + "\n" + out
+    return head
+
+
+def _host_early_audit(events: list, sink, event: str, **fields):
+    rec = {"event": event, **_host_redact_obj(fields)}
+    events.append(rec)
+    err = ""
+    if sink is not None:
+        try:
+            sink(dict(rec))
+        except Exception as exc:  # noqa: BLE001
+            err = _host_redact_text(f"{type(exc).__name__}: {exc}")
+    return err
+
+
+def _host_early_result(ToolResult, request_id: str, status: str, reason: str, stage: str,
+                       *, ctx=None, root: str = "", interpreter: str = "", argv=(),
+                       timeout=None, deadline=None, audit_events=None, audit_sink=None,
+                       extra=None):
+    events = list(audit_events or [])
+    err = _host_early_audit(events, audit_sink, "rejected" if status == "rejected" else status,
+                            request_id=request_id, stage=stage, reason=reason,
+                            spawned=False, returncode=None)
+    binding = {
+        "session_id": str(getattr(ctx, "session_id", "") or ""),
+        "task_id": str(getattr(ctx, "task_id", "") or ""),
+        "turn_id": str(getattr(ctx, "turn_id", "") or ""),
+        "root": root,
+        "root_version": "",
+        "root_dev": "",
+        "root_ino": "",
+        "mount_digest": "",
+        "bwrap": "",
+        "interpreter": interpreter,
+        "argv": list(argv or ()),
+        "timeout": timeout,
+        "deadline": deadline,
+        "policy": _HOST_VERIFY_POLICY,
+    }
+    rec = {
+        "schema": _HOST_VERIFY_SCHEMA,
+        "request_id": request_id,
+        "status": status,
+        "stage": stage,
+        "reason": reason,
+        "spawned": False,
+        "wrapper_spawned": False,
+        "test_start_verified": False,
+        "trusted_test_runs": 0,
+        "pid": None,
+        "returncode": None,
+        "exit_observed": False,
+        "command": None,
+        "executable": "",
+        "requested": {"interpreter": interpreter, "argv": list(argv or ())},
+        "policy": _HOST_VERIFY_POLICY,
+        "binding": binding,
+        "budget_charged": False,
+        "budget_reserved": False,
+        "cleanup": None,
+        "node_report": None,
+        "output": "",
+        "output_truncated": False,
+        "read_error": "",
+        "tests_verified": False,
+        "test_outcome": "unverified",
+        "audit": [dict(x) for x in events],
+        "audit_error": err,
+    }
+    if extra:
+        rec.update(extra)
+    rec = _host_redact_obj(rec)
+    return ToolResult(False, _host_render_text(rec), data=rec)
+
+
+def _host_is_coder_ctx(ctx) -> bool:
+    # 只认子 agent 的显式角色标记；不能把 write_root/accept_edits/strict 这些
+    # 可配置的沙箱参数当成身份依据（普通用户也可能开 strict 沙箱）。
+    return bool(getattr(ctx, "ops_readonly", False))
+
+
+def _host_effective_tools(ctx):
+    """返回 (live_tools ∩ allowed_tools 的有效集合, 错误码)。None 不附加限制，空集拒绝。"""
+    live = getattr(ctx, "live_tools", None)
+    if not isinstance(live, (list, tuple)):
+        return None, "live_tools_missing"
+    live_names = []
+    for item in live:
+        if not isinstance(item, dict):
+            return None, "live_tools_malformed"
+        fn = item.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else ""
+        if not isinstance(name, str) or not name:
+            return None, "live_tools_malformed"
+        live_names.append(name)
+    if "run_tests" not in live_names:
+        return None, "run_tests_not_mounted"
+    allowed = getattr(ctx, "allowed_tools", None)
+    if allowed is None:
+        return set(live_names), ""
+    if isinstance(allowed, (str, bytes, dict)):
+        return None, "allowed_tools_malformed"
+    try:
+        allowed_set = set(allowed)
+    except TypeError:
+        return None, "allowed_tools_malformed"
+    if not allowed_set:
+        return None, "allowed_tools_empty"
+    effective = set(live_names) & allowed_set
+    if "run_tests" not in effective:
+        return None, "run_tests_not_allowed"
+    return effective, ""
+
+
+def _host_context_guard(scope, ctx) -> str:
+    if scope.closed:
+        return "scope_closed"
+    if ctx is not scope.ctx:
+        return "context_mismatch"
+    if _host_is_coder_ctx(ctx):
+        return "coder_forbidden"
+    if bool(getattr(ctx, "ops_unattended", False)):
+        return "unattended_forbidden"
+    if getattr(ctx, "plan_mode", False):
+        return "plan_mode"
+    if not bool(getattr(ctx, "execute", False)):
+        return "execute_required"
+    for field in ("session_id", "task_id", "turn_id"):
+        val = str(getattr(ctx, field, "") or "")
+        if not val.strip():
+            return f"{field}_missing"
+        if val != scope.binding.get(field):
+            return f"{field}_changed"
+    ws = str(getattr(ctx, "workspace", "") or "")
+    wsd = str(getattr(ctx, "workspace_declared", "") or "")
+    if not ws or not wsd:
+        return "workspace_not_explicit"
+    try:
+        if str(Path(ws).resolve()) != scope.root:
+            return "workspace_root_mismatch"
+        if str(Path(wsd).resolve()) != scope.root:
+            return "workspace_declared_mismatch"
+    except (OSError, RuntimeError):
+        return "workspace_resolve_error"
+    from . import sandbox
+    if not sandbox.workspace_ok(scope.root):
+        return "workspace_unsafe"
+    write_root = str(getattr(ctx, "write_root", "") or "")
+    if write_root:
+        try:
+            if str(Path(write_root).resolve()) != scope.root:
+                return "write_root_mismatch"
+        except (OSError, RuntimeError):
+            return "write_root_resolve_error"
+    _effective, tool_err = _host_effective_tools(ctx)
+    if tool_err:
+        return tool_err
+    perm = getattr(ctx, "perm", None)
+    if perm is not scope.perm_obj:
+        return "permission_state_replaced"
+    if getattr(perm, "policy_auto", False):
+        return "policy_auto_forbidden"
+    if getattr(perm, "aborted", False):
+        return "aborted"
+    if getattr(perm, "prompt_fn", None) is not scope.prompt_fn:
+        return "prompt_callback_changed"
+    if getattr(ctx, "cancel_check", None) is not scope.cancel_check:
+        return "cancel_callback_changed"
+    return ""
+
+
+def _host_rule_decision(scope, ctx) -> str:
+    from . import permission_rules
+    try:
+        tool_rule = permission_rules.decide("run_tests", {"command": scope.command_text}, scope.root)
+        cmd_rule = permission_rules.decide("run_command", {"command": scope.command_text}, scope.root)
+    except Exception:  # noqa: BLE001
+        return "__error__"
+    if tool_rule == "deny" or cmd_rule == "deny":
+        return "deny"
+    if tool_rule == "ask" or cmd_rule == "ask":
+        return "ask"
+    if tool_rule == "allow" or cmd_rule == "allow":
+        return "allow"
+    return ""
+
+
+def _host_validate_pytest_argv(argv) -> tuple[bool, str]:
+    """只接受受审的固定 pytest 模板与安全测试节点路径。"""
+    if not isinstance(argv, (tuple, list)):
+        return False, "argv_malformed"
+    vals = tuple(argv)
+    if len(vals) < len(_HOST_VERIFY_PYTEST_PREFIX) + 1:
+        return False, "argv_not_reviewed_template"
+    if any(not isinstance(x, str) or _host_has_control(x) for x in vals):
+        return False, "argv_control_char"
+    if vals[:len(_HOST_VERIFY_PYTEST_PREFIX)] != _HOST_VERIFY_PYTEST_PREFIX:
+        return False, "argv_not_reviewed_template"
+    i = len(_HOST_VERIFY_PYTEST_PREFIX)
+    seen = set()
+    while i < len(vals):
+        tok = vals[i]
+        if tok in _HOST_VERIFY_PYTEST_FLAGS:
+            if tok in seen:
+                return False, "argv_template_duplicate_flag"
+            seen.add(tok)
+            i += 1
+            continue
+        if tok == "-p":
+            if "plugin" in seen or i + 1 >= len(vals) or vals[i + 1] != "no:cacheprovider":
+                return False, "argv_template_flag_invalid"
+            seen.add("plugin")
+            i += 2
+            continue
+        if tok.startswith("-"):
+            return False, "argv_template_flag_invalid"
+        break
+    if i >= len(vals):
+        return False, "argv_template_nodes_missing"
+    nodes = vals[i:]
+    if len(nodes) > 8:
+        return False, "argv_template_too_many_nodes"
+    for node in nodes:
+        if len(node) > 240 or not node or node.startswith("/") or "\\" in node:
+            return False, "test_node_invalid"
+        rel, sep, selector = node.partition("::")
+        if not rel.endswith(".py"):
+            return False, "test_node_invalid"
+        parts = rel.split("/")
+        if any(part in ("", ".", "..") or not _HOST_VERIFY_NODE_SEGMENT_RE.fullmatch(part)
+               for part in parts):
+            return False, "test_node_invalid"
+        if sep and not _HOST_VERIFY_NODE_SELECTOR_RE.fullmatch(selector):
+            return False, "test_node_invalid"
+    return True, ""
+
+
+def _host_channel_owner(prompt_fn):
+    return getattr(prompt_fn, "__self__", None)
+
+
+def _host_channel_timeout(prompt_fn):
+    owner = _host_channel_owner(prompt_fn)
+    if owner is None:
+        return None
+    for attr in ("_timeout", "timeout"):
+        try:
+            value = getattr(owner, attr, None)
+        except Exception:  # noqa: BLE001
+            continue
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(float(value)) and float(value) > 0):
+            return float(value)
+    return None
+
+
+def _host_channel_gone_check(prompt_fn):
+    owner = _host_channel_owner(prompt_fn)
+    if owner is None:
+        return None
+    try:
+        event = getattr(owner, "client_gone", None)
+        if event is None:
+            event = getattr(owner, "_client_gone", None)
+    except Exception:  # noqa: BLE001
+        event = None
+    if event is None:
+        return None
+    is_set = getattr(event, "is_set", None)
+    if callable(is_set):
+        def _check():
+            return bool(event.is_set())
+        return _check
+    if callable(event):
+        def _check_callable():
+            return bool(event())
+        return _check_callable
+
+    def _check_plain():
+        return bool(event)
+    return _check_plain
+
+
+def _host_combine_disconnect(explicit, channel_check):
+    if explicit is None and channel_check is None:
+        return None
+
+    def _check():
+        if explicit is not None and explicit():
+            return True
+        if channel_check is not None and channel_check():
+            return True
+        return False
+    return _check
+
+
+def _host_time_exceeded(scope) -> bool:
+    if time.monotonic() >= scope.deadline_mono:
+        return True
+    if time.time() >= scope.deadline:
+        return True
+    return False
+
+
+def _host_wait_stop_problem(scope):
+    try:
+        if bool(scope.cancel_check()):
+            return "cancelled", "cancelled"
+    except Exception:  # noqa: BLE001
+        return "rejected", "cancel_check_error"
+    try:
+        if bool(scope.disconnect_check()):
+            return "rejected", "disconnected"
+    except Exception:  # noqa: BLE001
+        return "rejected", "disconnect_check_error"
+    if _host_time_exceeded(scope):
+        return "timeout", "deadline_expired"
+    return None
+
+
+def _host_stat_stable(a, b) -> bool:
+    """同一对象、同一元数据（含纳秒 mtime/ctime），用于识别读前读后内容/元数据变化。"""
+    return (os.path.samestat(a, b) and a.st_mode == b.st_mode and a.st_size == b.st_size
+            and a.st_mtime_ns == b.st_mtime_ns and a.st_ctime_ns == b.st_ctime_ns)
+
+
+def _host_hash_regular_file(path: str, limit: int, label: str):
+    """有界、稳定地读取常规文件内容摘要；不接受链接或特殊文件。"""
+    try:
+        lst = os.lstat(path)
+    except OSError:
+        return None, f"{label}_stat_error"
+    if stat.S_ISLNK(lst.st_mode):
+        return None, f"{label}_symlink_forbidden"
+    if not stat.S_ISREG(lst.st_mode):
+        return None, f"{label}_not_regular"
+    if lst.st_size > limit:
+        return None, f"{label}_too_large"
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None, f"{label}_open_error"
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or not _host_stat_stable(lst, fst):
+            return None, f"{label}_identity_changed"
+        h = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                return None, f"{label}_too_large"
+            h.update(chunk)
+        fst2 = os.fstat(fd)
+        try:
+            lst2 = os.lstat(path)
+        except OSError:
+            return None, f"{label}_unstable"
+        if total != lst.st_size or not _host_stat_stable(lst, fst2) or not _host_stat_stable(lst, lst2):
+            return None, f"{label}_unstable"
+        return {"sha256": h.hexdigest(), "size": total, "stat": fst}, ""
+    except OSError:
+        return None, f"{label}_read_error"
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _host_interpreter_info(raw):
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        return None, "interpreter_invalid"
+    if _host_has_control(raw):
+        return None, "interpreter_control_char"
+    if not os.path.isabs(raw):
+        return None, "interpreter_not_absolute"
+    original = os.path.abspath(raw)
+    try:
+        real = str(Path(original).resolve())
+    except (OSError, RuntimeError):
+        return None, "interpreter_resolve_error"
+    if not os.path.isfile(real):
+        return None, "interpreter_missing"
+    if not os.access(real, os.X_OK):
+        return None, "interpreter_not_executable"
+    hashed, err = _host_hash_regular_file(real, _HOST_VERIFY_BINARY_LIMIT, "interpreter")
+    if err:
+        return None, err
+    st = hashed["stat"]
+    return {"path": original, "real": real, "dev": st.st_dev, "ino": st.st_ino,
+            "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns, "mode": st.st_mode,
+            "size": st.st_size, "sha256": hashed["sha256"]}, ""
+
+
+def _host_bwrap_info(root: str, base):
+    """从固定可信系统路径解析绝对 bwrap 并固定内容/身份；不做 PATH 裸跑回退。"""
+    if os.name != "posix":
+        return None, "bwrap_unavailable_platform"
+    candidates = []
+    for directory in ("/usr/local/bin", "/usr/bin", "/bin"):
+        cand = os.path.join(directory, "bwrap")
+        try:
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                candidates.append(cand)
+                break
+        except OSError:
+            continue
+    if not candidates:
+        return None, "bwrap_missing"
+    try:
+        real = str(Path(candidates[0]).resolve())
+    except (OSError, RuntimeError):
+        return None, "bwrap_resolve_error"
+    if not os.path.isabs(real) or _host_has_control(real):
+        return None, "bwrap_path_invalid"
+    if _host_path_inside(real, root) or _host_path_inside(candidates[0], root):
+        return None, "bwrap_inside_root"
+    if not os.path.isfile(real) or not os.access(real, os.X_OK):
+        return None, "bwrap_missing"
+    hashed, err = _host_hash_regular_file(real, _HOST_VERIFY_BINARY_LIMIT, "bwrap")
+    if err:
+        return None, err
+    st = hashed["stat"]
+    info = {"path": real, "real": real, "dev": st.st_dev, "ino": st.st_ino,
+            "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns, "mode": st.st_mode,
+            "size": st.st_size, "sha256": hashed["sha256"]}
+    if not _host_path_mounted(info, base):
+        return None, "bwrap_not_mounted"
+    return info, ""
+
+
+def _host_path_inside(path: str, root: str) -> bool:
+    try:
+        rp = os.path.realpath(path)
+        rr = os.path.realpath(root)
+    except OSError:
+        return True
+    if rp == rr:
+        return True
+    return rp.startswith(rr.rstrip("/") + "/")
+
+
+def _host_path_mounted(info: dict, base) -> bool:
+    def _ro_covered(target: str) -> bool:
+        for i, token in enumerate(base):
+            if token == "--ro-bind" and i + 2 < len(base):
+                src, dst = base[i + 1], base[i + 2]
+                if src == "/dev/null":
+                    continue
+                if src == dst and (target == src or target.startswith(src.rstrip("/") + "/")):
+                    return True
+        return False
+
+    def _mounted(target: str) -> bool:
+        if not target.startswith("/"):
+            return False
+        if _ro_covered(target):
+            return True
+        for i, token in enumerate(base):
+            if token == "--symlink" and i + 2 < len(base):
+                link_target, link_path = base[i + 1], base[i + 2]
+                if link_path.startswith("/") and (target == link_path or target.startswith(link_path.rstrip("/") + "/")):
+                    rest = target[len(link_path.rstrip("/")):].lstrip("/")
+                    mapped = link_target if link_target.startswith("/") else "/" + link_target
+                    mapped = mapped.rstrip("/") + ("/" + rest if rest else "")
+                    if _ro_covered(mapped):
+                        return True
+        return False
+
+    return _mounted(str(info.get("path") or "")) and _mounted(str(info.get("real") or ""))
+
+
+def _host_is_orig_sandbox_available(sandbox_mod) -> bool:
+    avail = getattr(sandbox_mod, "available", None)
+    return (
+        callable(avail)
+        and getattr(avail, "__module__", "") == "cortex_agent.sandbox"
+        and getattr(avail, "__name__", "") == "available"
+    )
+
+
+def _host_select_backend(sandbox_mod) -> tuple[str, str]:
+    try:
+        if sandbox_mod.available():
+            return "bwrap", ""
+    except Exception:  # noqa: BLE001
+        return "", "isolation_check_error"
+    if not _host_is_orig_sandbox_available(sandbox_mod):
+        return "", "isolation_unavailable"
+    if sys.platform == "darwin":
+        return "seatbelt", ""
+    return "", "isolation_unavailable"
+
+
+def _host_seatbelt_available() -> bool:
+    """静态可用性预检（零进程）：预检与拒绝路径只查固定路径可执行与已知失败缓存。"""
+    if sys.platform != "darwin":
+        return False
+    sb = _HOST_VERIFY_SEATBELT_PATH
+    if not (os.path.isfile(sb) and os.access(sb, os.X_OK)):
+        return False
+    if _HOST_SEATBELT_PROBE_CACHE["checked"] and not _HOST_SEATBELT_PROBE_CACHE["ok"]:
+        return False
+    return True
+
+
+def _host_seatbelt_probe() -> bool:
+    """仅在批准后的启动路径真跑一次最小 Seatbelt 探针，确认内核允许 sandbox_apply；绝不降级裸跑。"""
+    if sys.platform != "darwin":
+        return False
+    if _HOST_SEATBELT_PROBE_CACHE["checked"]:
+        return bool(_HOST_SEATBELT_PROBE_CACHE["ok"])
+    sb = _HOST_VERIFY_SEATBELT_PATH
+    if not (os.path.isfile(sb) and os.access(sb, os.X_OK)):
+        _HOST_SEATBELT_PROBE_CACHE.update({"checked": True, "ok": False})
+        return False
+    probe_sbpl = (
+        "(version 1)\n(deny default)\n(deny network*)\n(deny process-fork)\n"
+        "(allow signal (target self))\n(allow process-info* (target self))\n"
+        "(allow sysctl-read)\n(allow process-exec (literal \"/usr/bin/true\"))\n"
+        "(allow file-read-metadata)\n"
+        "(allow file-read* (literal \"/\") (subpath \"/usr\") (subpath \"/System\") "
+        "(subpath \"/Library\") (subpath \"/private/var/db\"))\n"
+    )
+    ok = False
+    try:
+        proc = subprocess.run(
+            [sb, "-p", probe_sbpl, "--", "/usr/bin/true"],
+            executable=sb,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=10,
+            env={"PATH": "/usr/bin:/bin"},
+            check=False,
+        )
+        ok = proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _HOST_SEATBELT_PROBE_CACHE.update({"checked": True, "ok": ok})
+    return ok
+
+
+def _host_seatbelt_info(root: str):
+    """仅认固定绝对路径 /usr/bin/sandbox-exec 并固定内容/身份；不做 PATH 查找。"""
+    if sys.platform != "darwin":
+        return None, "seatbelt_unavailable_platform"
+    cand = _HOST_VERIFY_SEATBELT_PATH
+    if not os.path.isabs(cand) or _host_has_control(cand):
+        return None, "seatbelt_path_invalid"
+    try:
+        if not (os.path.isfile(cand) and os.access(cand, os.X_OK)):
+            return None, "seatbelt_missing"
+        real = str(Path(cand).resolve())
+    except (OSError, RuntimeError):
+        return None, "seatbelt_resolve_error"
+    if not os.path.isabs(real) or _host_has_control(real):
+        return None, "seatbelt_path_invalid"
+    if _host_path_inside(real, root) or _host_path_inside(cand, root):
+        return None, "seatbelt_inside_root"
+    hashed, err = _host_hash_regular_file(real, _HOST_VERIFY_BINARY_LIMIT, "seatbelt")
+    if err:
+        return None, err
+    st = hashed["stat"]
+    return {"path": real, "real": real, "dev": st.st_dev, "ino": st.st_ino,
+            "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns, "mode": st.st_mode,
+            "size": st.st_size, "sha256": hashed["sha256"]}, ""
+
+
+def _host_seatbelt_root_safe(cand: str, root: str, home: str, cortex_dir: str) -> bool:
+    """拒绝把根目录、家目录、临时父目录、项目祖先或项目内部加入只读/可执行白名单。"""
+    if not cand or not os.path.isabs(cand) or _host_has_control(cand):
+        return False
+    try:
+        rp = os.path.realpath(cand)
+        rr = os.path.realpath(root)
+    except OSError:
+        return False
+    forbidden_exact = {
+        "/", "/Users", "/private", "/private/tmp", "/tmp",
+        "/private/var", "/var", "/private/var/folders", "/var/folders",
+        home, cortex_dir, rr,
+    }
+    if cand in forbidden_exact or rp in forbidden_exact:
+        return False
+    if _host_path_inside(rp, rr) or _host_path_inside(cand, rr):
+        return False
+    for protected in (rr, home, cortex_dir):
+        if protected and _host_path_inside(protected, rp):
+            return False
+    return True
+
+
+def _host_seatbelt_interp_roots(interp_info: dict, root: str):
+    """推导 macOS Seatbelt 仅必需的系统只读路径与已批准解释器运行树。"""
+    home = str(Path.home().resolve())
+    cortex_dir = str(config.CORTEX_DIR.resolve())
+    orig = str(interp_info.get("path") or "")
+    real = str(interp_info.get("real") or "")
+    if not orig or not real:
+        return None, None, None, "interpreter_invalid"
+
+    read_cands = list(_HOST_SEATBELT_SYS_RO)
+    exec_sub_cands = []
+    exec_lit_cands = [orig, real]
+    broad_exec_bins = {"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"}
+
+    def _add_prefix(prefix: str, *, allow_exec: bool):
+        if not prefix or not os.path.exists(prefix):
+            return
+        for p in (prefix, os.path.realpath(prefix)):
+            if _host_seatbelt_root_safe(p, root, home, cortex_dir):
+                read_cands.append(p)
+                if allow_exec and p not in broad_exec_bins:
+                    exec_sub_cands.append(p)
+
+    for p in (orig, real):
+        parent = os.path.dirname(p)
+        if os.path.basename(parent) == "bin":
+            prefix = os.path.dirname(parent)
+            if prefix not in ("/", "/usr", "/usr/local", "/opt/homebrew"):
+                _add_prefix(prefix, allow_exec=True)
+            else:
+                _add_prefix(parent, allow_exec=False)
+        elif parent:
+            _add_prefix(parent, allow_exec=False)
+
+    # Apple CLT / Xcode 的 /usr/bin/python3 shim 需要跳转到对应开发者 Python 框架。
+    if orig == "/usr/bin/python3":
+        for dev_py in (
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
+            "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework",
+        ):
+            if os.path.isfile(dev_py):
+                exec_lit_cands.extend([dev_py, os.path.realpath(dev_py)])
+            elif os.path.isdir(dev_py):
+                _add_prefix(dev_py, allow_exec=True)
+
+    # 虚拟环境 pyvenv.cfg 指向的基础解释器树（有界只读解析，不跟随外部写路径）。
+    venv_dir = os.path.dirname(os.path.dirname(orig))
+    pyvenv = os.path.join(venv_dir, "pyvenv.cfg")
+    if _host_seatbelt_root_safe(venv_dir, root, home, cortex_dir) and os.path.isfile(pyvenv):
+        try:
+            st = os.lstat(pyvenv)
+            if stat.S_ISREG(st.st_mode) and st.st_size <= 16384:
+                with open(pyvenv, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if "=" not in line:
+                            continue
+                        key, val = line.split("=", 1)
+                        k = key.strip().lower()
+                        v = val.strip()
+                        if not v or not os.path.isabs(v) or _host_has_control(v):
+                            continue
+                        if k == "executable" and os.path.isfile(v):
+                            exec_lit_cands.extend([v, os.path.realpath(v)])
+                            v = os.path.dirname(v)
+                        if k in ("home", "base-prefix", "base-exec-prefix", "executable") and os.path.isdir(v):
+                            if os.path.basename(v) == "bin":
+                                base_dir = os.path.dirname(v)
+                                if base_dir not in ("/", "/usr", "/usr/local", "/opt/homebrew"):
+                                    _add_prefix(base_dir, allow_exec=True)
+                                else:
+                                    _add_prefix(v, allow_exec=False)
+                            else:
+                                _add_prefix(v, allow_exec=True)
+        except OSError:
+            return None, None, None, "interpreter_venv_read_error"
+
+    # Homebrew 框架构建会动态链接同 prefix Cellar 下的 openssl/sqlite 等共享库（仅只读），
+    # 但 process-exec 只允许对应 python 公式目录本身。
+    if "/Cellar/" in real:
+        brew_prefix, rest = real.split("/Cellar/", 1)
+        pkg = rest.split("/", 1)[0]
+        if pkg:
+            _add_prefix(os.path.join(brew_prefix, "Cellar", pkg), allow_exec=True)
+        for sub in ("Cellar", "opt", "lib", "Frameworks"):
+            _add_prefix(os.path.join(brew_prefix, sub), allow_exec=False)
+
+    def _dedup(paths, *, require_safe: bool):
+        out = []
+        for raw in paths:
+            if not raw or not os.path.exists(raw) or _host_has_control(raw):
+                continue
+            for item in (os.path.abspath(raw), os.path.realpath(raw)):
+                if require_safe and not _host_seatbelt_root_safe(item, root, home, cortex_dir):
+                    continue
+                if item not in out:
+                    out.append(item)
+        return tuple(out)
+
+    ro_roots = _dedup(read_cands, require_safe=False)
+    exec_subs = _dedup(exec_sub_cands, require_safe=True)
+    exec_lits = []
+    for raw in exec_lit_cands:
+        if not raw or not os.path.isfile(raw) or _host_has_control(raw):
+            continue
+        if _host_path_inside(raw, root) or _host_path_inside(os.path.realpath(raw), root):
+            return None, None, None, "interpreter_inside_root"
+        for item in (os.path.abspath(raw), os.path.realpath(raw)):
+            if item not in exec_lits:
+                exec_lits.append(item)
+    if not exec_lits:
+        return None, None, None, "interpreter_missing"
+    return ro_roots, exec_subs, tuple(exec_lits), ""
+
+
+def _host_seatbelt_policy(root: str, ro_roots: tuple, exec_subs: tuple,
+                          exec_lits: tuple, secret_paths: tuple):
+    """构造参数化 macOS Seatbelt SBPL 策略；所有路径经 -D param 注入，零字符串拼接。
+
+    设计参考 openai/codex rust-v0.104.0 (Apache-2.0) seatbelt.rs / seatbelt_base_policy.sbpl，
+    并按本项目 E 契约收紧：禁网、禁 fork、限 process-exec 至已批准解释器、工作区只读、
+    仅每轮专用 SCRATCH_DIR 可写、显式禁读敏感文件。
+    """
+    lines = [
+        "(version 1)",
+        "(deny default)",
+        "(deny network*)",
+        "(deny process-fork)",
+        "(allow signal (target self))",
+        "(allow process-info* (target self))",
+        "(allow sysctl-read)",
+        "(allow ipc-posix-sem)",
+        "(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\"))",
+        "(allow file-read-metadata)",
+        "(allow file-read* (literal \"/\") (literal \"/dev/null\") "
+        "(literal \"/dev/urandom\") (literal \"/dev/random\") "
+        "(literal \"/dev/zero\") (literal \"/dev/dtracehelper\"))",
+        "(allow file-write-data (require-all (literal \"/dev/null\") (vnode-type CHARACTER-DEVICE)))",
+        "(allow file-write* (subpath (param \"SCRATCH_DIR\")))",
+        "(allow file-read* (subpath (param \"SCRATCH_DIR\")) (subpath (param \"ROOT_DIR\")))",
+    ]
+    d_args = [f"-DROOT_DIR={root}"]
+    for i, path in enumerate(exec_lits):
+        key = f"EXEC_LIT_{i}"
+        lines.append(f"(allow process-exec (literal (param \"{key}\")))")
+        d_args.append(f"-D{key}={path}")
+    for i, path in enumerate(exec_subs):
+        key = f"EXEC_SUB_{i}"
+        lines.append(f"(allow process-exec (subpath (param \"{key}\")))")
+        d_args.append(f"-D{key}={path}")
+    for i, path in enumerate(ro_roots):
+        key = f"RO_ROOT_{i}"
+        lines.append(f"(allow file-read* (subpath (param \"{key}\")))")
+        d_args.append(f"-D{key}={path}")
+    for i, path in enumerate(secret_paths):
+        key = f"SECRET_{i}"
+        lines.append(f"(deny file-read* (literal (param \"{key}\")) (subpath (param \"{key}\")))")
+        lines.append(f"(deny file-write* (literal (param \"{key}\")) (subpath (param \"{key}\")))")
+        d_args.append(f"-D{key}={path}")
+    return "\n".join(lines) + "\n", tuple(d_args)
+
+
+def _host_validate_masks(root: str, snap: dict):
+    from . import sandbox
+    try:
+        masks = sandbox.masks(Path(root))
+    except Exception:  # noqa: BLE001
+        return None, None, "mask_scan_error"
+    if masks is None:
+        return None, None, "mask_scan_failed"
+    masks = list(masks)
+    if len(masks) % 3 != 0:
+        return None, None, "mask_args_invalid"
+    mask_targets = set()
+    root_prefix = root.rstrip("/") + "/"
+    for i in range(0, len(masks), 3):
+        if masks[i] != "--ro-bind" or masks[i + 1] != "/dev/null":
+            return None, None, "mask_args_invalid"
+        target = masks[i + 2]
+        if not isinstance(target, str) or not os.path.isabs(target) or any(part in (".", "..") for part in target.split("/")):
+            return None, None, "mask_target_invalid"
+        norm = os.path.normpath(target)
+        if not norm.startswith(root_prefix) or _host_has_control(norm):
+            return None, None, "mask_target_outside_root"
+        mask_targets.add(norm)
+    expected_secrets = {os.path.normpath(p) for p in (snap.get("secrets") or [])}
+    if mask_targets != expected_secrets:
+        return None, None, "mask_coverage_mismatch"
+    for target in mask_targets:
+        try:
+            lst = os.lstat(target)
+        except OSError:
+            return None, None, "mask_target_missing"
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            return None, None, "mask_target_unsafe"
+    return masks, tuple(sorted(mask_targets)), ""
+
+
+def _host_seatbelt_plan(scope, snap, interp_info):
+    from . import sandbox
+    try:
+        if not sandbox.workspace_ok(scope.root):
+            return None, "workspace_unsafe", None
+    except Exception:  # noqa: BLE001
+        return None, "isolation_check_error", None
+    if not _host_seatbelt_available():
+        return None, "isolation_unavailable", None
+    sb_info, sb_err = _host_seatbelt_info(scope.root)
+    if sb_err:
+        return None, sb_err, None
+    _masks, secret_paths, mask_err = _host_validate_masks(scope.root, snap)
+    if mask_err:
+        return None, mask_err, None
+    ro_roots, exec_subs, exec_lits, root_err = _host_seatbelt_interp_roots(interp_info, scope.root)
+    if root_err:
+        return None, root_err, None
+    policy_str, d_args = _host_seatbelt_policy(scope.root, ro_roots, exec_subs, exec_lits, secret_paths)
+    if "(deny default)" not in policy_str or "(deny network*)" not in policy_str or "(deny process-fork)" not in policy_str:
+        return None, "seatbelt_policy_incomplete", None
+    return (policy_str, d_args), "", sb_info
+
+
+def _host_mount_plan(scope, snap):
+    from . import sandbox
+    try:
+        if not sandbox.available():
+            return None, "isolation_unavailable", None, None
+        if not sandbox.workspace_ok(scope.root):
+            return None, "workspace_unsafe", None, None
+        base = list(sandbox.base_args(network=False))
+    except Exception:  # noqa: BLE001
+        return None, "isolation_check_error", None, None
+    if not base or base[0] != "bwrap":
+        return None, "base_args_invalid", None, None
+    required = ("--unshare-all", "--die-with-parent", "--new-session", "--clearenv")
+    for token in required:
+        if token not in base:
+            return None, "isolation_base_incomplete", None, None
+    forbidden = {"--share-net", "--bind", "--dev-bind", "--not-a-security-boundary"}
+    if any(t in forbidden or t.endswith("-try") for t in base):
+        return None, "unsafe_base_args", None, None
+    bwrap_info, bwrap_err = _host_bwrap_info(scope.root, base)
+    if bwrap_err:
+        return None, bwrap_err, None, None
+    if not _host_path_mounted(bwrap_info, base):
+        return None, "bwrap_not_mounted", None, None
+    masks, _secret_paths, mask_err = _host_validate_masks(scope.root, snap)
+    if mask_err:
+        return None, mask_err, None, None
+    mount = [*base, "--ro-bind", scope.root, scope.root, *masks, "--chdir", scope.root]
+    if any(t in forbidden or t.endswith("-try") for t in mount):
+        return None, "unsafe_mount_spec", None, None
+    if "--ro-bind" not in mount or scope.root not in mount:
+        return None, "root_mount_missing", None, None
+    return tuple(mount), "", tuple(base), bwrap_info
+
+
+def _host_open_root_fd(root: str, snap: dict):
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(root, flags)
+    except OSError:
+        return None, "root_fd_open_error"
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None, "root_fd_stat_error"
+    if (not stat.S_ISDIR(st.st_mode) or st.st_dev != snap.get("dev")
+            or st.st_ino != snap.get("ino")):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None, "root_identity_mismatch"
+    return fd, ""
+
+
+def _host_root_identity_ok(scope) -> str:
+    if scope.root_fd is None or scope.root_snapshot is None:
+        return "root_identity_unavailable"
+    try:
+        fst = os.fstat(scope.root_fd)
+        lst = os.lstat(scope.root)
+    except OSError:
+        return "root_identity_unavailable"
+    if not stat.S_ISDIR(fst.st_mode):
+        return "root_identity_changed"
+    if fst.st_dev != scope.root_snapshot.get("dev") or fst.st_ino != scope.root_snapshot.get("ino"):
+        return "root_identity_changed"
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+        return "root_path_replaced"
+    if lst.st_dev != scope.root_snapshot.get("dev") or lst.st_ino != scope.root_snapshot.get("ino"):
+        return "root_path_replaced"
+    return ""
+
+
+def _host_tree_snapshot(root: str):
+    """完整、稳定、有界的根快照；超限或遇到链接/特殊文件直接拒绝，绝不截断冒充完整。"""
+    try:
+        st = os.lstat(root)
+    except OSError:
+        return None, "root_snapshot_failed"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return None, "root_snapshot_unsafe_entry"
+    h = hashlib.sha256()
+    h.update(f"root\0{st.st_dev}\0{st.st_ino}\0{st.st_mode}\0{st.st_mtime_ns}\0{st.st_ctime_ns}\0".encode(
+        "utf-8", "surrogateescape"))
+    count = 0
+    total_bytes = 0
+    secrets = []
+    errors = []
+    dir_states = {root: st}
+    try:
+        for cur, dirs, files in os.walk(root, topdown=True, followlinks=False, onerror=errors.append):
+            if errors:
+                return None, "root_snapshot_failed"
+            dirs.sort()
+            files.sort()
+            rel_cur = os.path.relpath(cur, root)
+            h.update(b"D\0" + rel_cur.encode("utf-8", "surrogateescape") + b"\0")
+            for name in dirs + files:
+                p = os.path.join(cur, name)
+                rel = os.path.relpath(p, root)
+                try:
+                    lst = os.lstat(p)
+                except OSError:
+                    return None, "root_snapshot_failed"
+                mode = lst.st_mode
+                if stat.S_ISLNK(mode) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    return None, "root_snapshot_unsafe_entry"
+                if lst.st_dev != st.st_dev:
+                    return None, "root_snapshot_unsafe_entry"
+                meta = (f"{rel}\0{mode}\0{lst.st_dev}\0{lst.st_ino}\0"
+                        f"{lst.st_size}\0{lst.st_mtime_ns}\0{lst.st_ctime_ns}\0").encode(
+                            "utf-8", "surrogateescape")
+                h.update(b"E\0" + meta)
+                count += 1
+                if count > _HOST_VERIFY_TREE_MAX_FILES:
+                    return None, "root_snapshot_limit"
+                if stat.S_ISDIR(mode):
+                    dir_states[p] = lst
+                    continue
+                if lst.st_size > _HOST_VERIFY_CONTENT_LIMIT - total_bytes:
+                    return None, "root_snapshot_limit"
+                try:
+                    secret = policy.is_secret_path(p)
+                except Exception:  # noqa: BLE001
+                    return None, "root_snapshot_failed"
+                if secret:
+                    secrets.append(os.path.abspath(p))
+                flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                try:
+                    fd = os.open(p, flags)
+                except OSError:
+                    return None, "root_snapshot_failed"
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode) or not _host_stat_stable(lst, fst):
+                        return None, "root_snapshot_unstable"
+                    h.update(b"F\0" + rel.encode("utf-8", "surrogateescape") + b"\0")
+                    file_bytes = 0
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        file_bytes += len(chunk)
+                        total_bytes += len(chunk)
+                        if total_bytes > _HOST_VERIFY_CONTENT_LIMIT:
+                            return None, "root_snapshot_limit"
+                        h.update(chunk)
+                    fst2 = os.fstat(fd)
+                    try:
+                        lst2 = os.lstat(p)
+                    except OSError:
+                        return None, "root_snapshot_unstable"
+                    if file_bytes != lst.st_size or not _host_stat_stable(lst, fst2) or not _host_stat_stable(lst, lst2):
+                        return None, "root_snapshot_unstable"
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+    except OSError:
+        return None, "root_snapshot_failed"
+    except Exception:  # noqa: BLE001
+        return None, "root_snapshot_failed"
+    if errors:
+        return None, "root_snapshot_failed"
+    try:
+        for dir_path, expected in dir_states.items():
+            now_st = os.lstat(dir_path)
+            if stat.S_ISLNK(now_st.st_mode) or not stat.S_ISDIR(now_st.st_mode):
+                return None, "root_snapshot_unstable"
+            if not _host_stat_stable(expected, now_st):
+                return None, "root_snapshot_unstable"
+        st_after = os.lstat(root)
+    except OSError:
+        return None, "root_snapshot_unstable"
+    if not _host_stat_stable(st, st_after):
+        return None, "root_snapshot_unstable"
+    return {"version": h.hexdigest(), "dev": st.st_dev, "ino": st.st_ino,
+            "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns,
+            "count": count, "bytes": total_bytes, "secrets": sorted(secrets)}, ""
+
+
+def _host_runtime_problem(scope, ctx, args, *, stage: str, initial: bool,
+                          check_budget: bool = True):
+    guard_err = _host_context_guard(scope, ctx)
+    if guard_err:
+        return "rejected", guard_err
+    if not isinstance(args, dict) or args != scope.tool_args_expected:
+        return "rejected", "dispatch_args_changed"
+    early_stop = _host_wait_stop_problem(scope)
+    if early_stop is not None:
+        return early_stop
+    snap, snap_err = _host_tree_snapshot(scope.root)
+    if snap_err or snap is None:
+        return "rejected", snap_err or "root_snapshot_failed"
+    from . import sandbox
+    backend, backend_err = _host_select_backend(sandbox)
+    if backend_err:
+        return "rejected", backend_err
+    interp_info, interp_err = _host_interpreter_info(scope.interpreter)
+    if interp_err:
+        return "rejected", interp_err
+    if _host_path_inside(interp_info["path"], scope.root) or _host_path_inside(interp_info["real"], scope.root):
+        return "rejected", "interpreter_inside_root"
+    bwrap_info = None
+    seatbelt_info = None
+    if backend == "bwrap":
+        mount, mount_err, base, bwrap_info = _host_mount_plan(scope, snap)
+        if mount_err:
+            return "rejected", mount_err
+        if not _host_path_mounted(interp_info, list(base)):
+            return "rejected", "interpreter_not_mounted"
+        if not _host_path_mounted(bwrap_info, list(base)):
+            return "rejected", "bwrap_not_mounted"
+        digest_parts = list(mount)
+    else:
+        mount, mount_err, seatbelt_info = _host_seatbelt_plan(scope, snap, interp_info)
+        if mount_err:
+            return "rejected", mount_err
+        digest_parts = [mount[0], *mount[1]]
+    rule = _host_rule_decision(scope, ctx)
+    if rule == "__error__":
+        return "rejected", "rule_error"
+    if rule == "deny":
+        return "rejected", "rule_deny"
+    if initial:
+        scope.rule_decision = rule
+        scope.root_snapshot = snap
+        scope.sandbox_backend = backend
+        scope.mount_spec = mount
+        scope.interp_info = interp_info
+        scope.bwrap_info = bwrap_info
+        scope.seatbelt_info = seatbelt_info
+        scope.binding["root_version"] = snap["version"]
+        scope.binding["root_dev"] = snap["dev"]
+        scope.binding["root_ino"] = snap["ino"]
+        if backend == "bwrap":
+            scope.binding["bwrap"] = bwrap_info.get("path", "")
+        else:
+            scope.binding["bwrap"] = ""
+            scope.binding["sandbox_backend"] = "seatbelt"
+            scope.binding["seatbelt"] = seatbelt_info.get("path", "")
+        scope.mount_digest = hashlib.sha256("\0".join(digest_parts).encode("utf-8", "surrogateescape")).hexdigest()
+        scope.binding["mount_digest"] = scope.mount_digest
+        if scope.root_fd is not None:
+            try:
+                os.close(scope.root_fd)
+            except OSError:
+                pass
+            scope.root_fd = None
+        fd, fd_err = _host_open_root_fd(scope.root, snap)
+        if fd_err:
+            return "rejected", fd_err
+        scope.root_fd = fd
+    else:
+        if rule != scope.rule_decision:
+            return "rejected", "rule_changed"
+        if backend != scope.sandbox_backend:
+            return "rejected", "sandbox_backend_changed"
+        if snap != scope.root_snapshot:
+            return "rejected", "root_changed"
+        if mount != scope.mount_spec:
+            return "rejected", "mount_changed"
+        if interp_info != scope.interp_info:
+            return "rejected", "interpreter_changed"
+        if backend == "bwrap" and bwrap_info != scope.bwrap_info:
+            return "rejected", "bwrap_changed"
+        if backend == "seatbelt" and seatbelt_info != scope.seatbelt_info:
+            return "rejected", "seatbelt_changed"
+        root_err = _host_root_identity_ok(scope)
+        if root_err:
+            return "rejected", root_err
+    try:
+        if bool(scope.cancel_check()):
+            return "cancelled", "cancelled"
+    except Exception:  # noqa: BLE001
+        return "rejected", "cancel_check_error"
+    try:
+        if bool(scope.disconnect_check()):
+            return "rejected", "disconnected"
+    except Exception:  # noqa: BLE001
+        return "rejected", "disconnect_check_error"
+    if _host_time_exceeded(scope):
+        return "timeout", "deadline_expired"
+    if check_budget:
+        try:
+            if not bool(scope.budget_check()):
+                return "rejected", "budget_exhausted"
+        except Exception:  # noqa: BLE001
+            return "rejected", "budget_check_error"
+    return None
+
+
+def _host_scope_reject_result(scope, reason: str, stage: str = "preflight",
+                              mutate: bool = True):
+    from . import agent_tools
+    if mutate and not scope.closed:
+        scope.emit("rejected", stage=stage, reason=reason,
+                   spawned=bool(scope.spawned), returncode=scope.returncode)
+    rec = scope.receipt("rejected", reason, stage)
+    if not mutate:
+        # 旧引用、拷贝上下文或嵌套调用被拒时，这是本次拒绝，不带入旧请求的
+        # 进程/输出/审计痕迹，避免把历史执行误认成本次已启动。
+        rec.update({
+            "spawned": False,
+            "wrapper_spawned": False,
+            "test_start_verified": False,
+            "trusted_test_runs": 0,
+            "pid": None,
+            "returncode": None,
+            "exit_observed": False,
+            "command": None,
+            "executable": "",
+            "budget_charged": False,
+            "budget_reserved": False,
+            "cleanup": None,
+            "node_report": None,
+            "output": "",
+            "output_truncated": False,
+            "read_error": "",
+            "tests_verified": False,
+            "test_outcome": "unverified",
+            "audit": [{
+                "event": "rejected", "stage": stage, "reason": reason,
+                "spawned": False, "returncode": None,
+            }],
+            "audit_error": "",
+        })
+    rec = _host_redact_obj(rec)
+    return agent_tools.ToolResult(False, _host_render_text(rec), data=rec)
+
+
+def _host_finish_scope(scope, status: str, reason: str, stage: str, **extra):
+    from . import agent_tools
+    event = "rejected" if status == "rejected" else status
+    scope.emit(event, stage=stage, reason=reason,
+               spawned=bool(scope.spawned), returncode=scope.returncode)
+    if scope.audit_sink_error and status not in ("rejected", "unverified"):
+        extra = dict(extra)
+        extra["underlying_status"] = status
+        extra["underlying_reason"] = reason
+        status = "unverified"
+        reason = "audit_error"
+    rec = scope.receipt(status, reason, stage, **extra)
+    cleanup_ok = bool((scope.cleanup or {}).get("verified"))
+    ok = bool(status == "exited" and scope.returncode == 0 and cleanup_ok and not scope.read_error)
+    return agent_tools.ToolResult(ok, _host_render_text(rec), data=rec)
+
+
+def _host_verify_preflight(scope, ctx, args):
+    problem = _host_runtime_problem(scope, ctx, args, stage="preflight", initial=True)
+    if problem is None:
+        return None
+    status, reason = problem
+    if status == "rejected":
+        return _host_scope_reject_result(scope, reason, "preflight")
+    return _host_finish_scope(scope, status, reason, "preflight")
+
+
+def _host_build_preview(scope, ctx) -> tuple:
+    b = scope.public_binding()
+    argv_text = shlex.join([_host_escape_controls(x) for x in b["argv"]])
+    deadline_text = time.strftime("%Y-%m-%d %H:%M:%S %z", time.localtime(b["deadline"]))
+    if scope.sandbox_backend == "seatbelt":
+        sandbox_line = (
+            f"沙箱：{_host_escape_controls(b.get('seatbelt', ''))}"
+            "（macOS Seatbelt：只读同根、仅专用临时区可写、断网、禁 fork/受限子进程、净环境、敏感文件禁读）\n"
+        )
+    else:
+        sandbox_line = (
+            f"沙箱：{_host_escape_controls(b.get('bwrap', ''))}"
+            "（只读同根、无网络、净环境、敏感文件遮蔽）\n"
+        )
+    preview = (
+        "私有自验测试执行（本卡只批测试，不含编辑）\n"
+        f"请求 ID：{scope.request_id}\n"
+        f"宿主会话：{_host_escape_controls(b['session_id'])} 任务：{_host_escape_controls(b['task_id'])} 轮次：{_host_escape_controls(b['turn_id'])}\n"
+        f"根目录：{_host_escape_controls(b['root'])}\n"
+        f"根版本：{b['root_version']}\n"
+        f"{sandbox_line}"
+        f"解释器：{_host_escape_controls(b['interpreter'])}\n"
+        f"参数：{argv_text}\n"
+        f"期限：{deadline_text}（{scope.timeout:g}s 执行上限；单调期限已复核）\n"
+        f"策略：{b['policy']}\n"
+        f"挂载摘要：{b['mount_digest']}"
+    )
+    intent = {
+        "op_type": "run_tests",
+        "force_ask": "私有自验执行必须本次人工原始确认，不适用会话免批/自动档",
+        "command": scope.command_text,
+        "request_id": scope.request_id,
+        "host_session_id": b["session_id"],
+        "task_id": b["task_id"],
+        "turn_id": b["turn_id"],
+        "root": b["root"],
+        "root_version": b["root_version"],
+        "interpreter": b["interpreter"],
+        "argv": list(b["argv"]),
+        "timeout": scope.timeout,
+        "deadline": scope.deadline,
+        "policy": scope.policy,
+        "mount_digest": b["mount_digest"],
+    }
+    return preview, intent
+
+
+def _host_resource_bootstrap(timeout: float):
+    """生成固定、无用户数据的子进程内资源限额引导；取代多线程不安全的 preexec_fn。"""
+    if os.name == "nt":
+        return None, "resource_limit_unavailable"
+    try:
+        import resource  # noqa: F401 — 确认当前宿主具备 POSIX 资源限额接口
+    except ImportError:
+        return None, "resource_limit_unavailable"
+    try:
+        mem_mb = int(config.get_setting("exec_memory_limit_mb", 2048))
+        fsize_mb = int(config.get_setting("exec_file_limit_mb", 512))
+    except Exception:  # noqa: BLE001
+        return None, "resource_limit_config_error"
+    cpu_s = max(1, int(timeout)) + 5
+    limits = [f"(resource.RLIMIT_CPU,{cpu_s},{cpu_s + 5})", "(resource.RLIMIT_CORE,0,0)"]
+    # macOS arm64 上 dyld 共享缓存超过虚拟地址下限，setrlimit(RLIMIT_AS) 会抛 ValueError；
+    # Linux 保持强制 RLIMIT_AS，macOS 强制 RLIMIT_CPU / RLIMIT_CORE / RLIMIT_FSIZE。
+    if mem_mb > 0 and sys.platform != "darwin":
+        b = mem_mb * 1024 * 1024
+        limits.append(f"(resource.RLIMIT_AS,{b},{b})")
+    if fsize_mb > 0:
+        b = fsize_mb * 1024 * 1024
+        limits.append(f"(resource.RLIMIT_FSIZE,{b},{b})")
+    code = (
+        "import os, resource, sys\n"
+        f"for _r,_s,_h in ({','.join(limits)},):\n"
+        "    try:\n"
+        "        _cs,_ch = resource.getrlimit(_r)\n"
+        "        if _ch != resource.RLIM_INFINITY:\n"
+        "            _s = min(_s,_ch)\n"
+        "            _h = min(_h,_ch)\n"
+        "        resource.setrlimit(_r,(_s,_h))\n"
+        "    except (ValueError,OSError):\n"
+        "        raise SystemExit(126)\n"
+        "os.execv(sys.argv[1], sys.argv[1:])\n"
+    )
+    return code, ""
+
+
+def _host_turn_budget_reserve(budget):
+    lock = getattr(budget, "_lock", None)
+    steps = getattr(budget, "steps_used", None)
+    max_steps = getattr(budget, "max_steps", None)
+    if lock is None or not callable(getattr(lock, "__enter__", None)):
+        return None
+    if not isinstance(steps, int) or not isinstance(max_steps, int):
+        return None
+
+    def _reserve():
+        with lock:
+            if int(getattr(budget, "steps_used", 0)) >= int(getattr(budget, "max_steps", 0)):
+                return None
+            cost_exhausted = getattr(budget, "cost_exhausted", None)
+            if callable(cost_exhausted) and cost_exhausted():
+                return None
+            budget.steps_used = int(budget.steps_used) + 1
+        state = {"released": False}
+
+        def _release():
+            with lock:
+                if not state["released"]:
+                    budget.steps_used = max(0, int(budget.steps_used) - 1)
+                    state["released"] = True
+        return {"release": _release, "kind": "turn_budget"}
+    return _reserve
+
+
+def _host_custom_budget_reserve(charge_fn):
+    def _reserve():
+        result = charge_fn()
+        if result is not None and not result:
+            return None
+        release = None
+        for attr in ("release", "cancel", "rollback"):
+            fn = getattr(result, attr, None)
+            if callable(fn):
+                release = fn
+                break
+        return {"release": release, "kind": "host_callback", "result": result}
+    return _reserve
+
+
+def _host_release_budget_reservation(scope) -> tuple[bool, str]:
+    reservation = scope.budget_reservation
+    if reservation is None:
+        return True, ""
+    release = reservation.get("release") if isinstance(reservation, dict) else None
+    if not callable(release):
+        # 宿主回调未提供可撤销句柄：已在启动前被调用，不能谎称没扣；保留事实。
+        scope.budget_charged = True
+        return False, "budget_release_unavailable"
+    try:
+        release()
+    except Exception as exc:  # noqa: BLE001
+        scope.budget_charged = True
+        return False, _host_redact_text(f"{type(exc).__name__}: {exc}")
+    scope.budget_reservation = None
+    scope.budget_charged = False
+    return True, ""
+
+
+def _host_terminate_process_group(proc):
+    out = {"verified": False, "signal_sent": False, "returncode": None, "error": "",
+           "target": "wrapper_process_group"}
+    try:
+        code = proc.poll()
+    except Exception as exc:  # noqa: BLE001
+        code = None
+        out["error"] = _host_redact_text(f"poll:{type(exc).__name__}: {exc}")
+    group_proven = code is not None
+    if code is None:
+        pid = getattr(proc, "pid", None)
+        killed = False
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+                out["signal_sent"] = True
+                group_proven = True
+                killed = True
+            except ProcessLookupError:
+                out["signal_sent"] = True
+                group_proven = True
+                killed = True
+            except OSError as exc:
+                out["error"] += _host_redact_text(f" killpg:{type(exc).__name__}: {exc}")
+        if not killed:
+            try:
+                proc.kill()
+                out["signal_sent"] = True
+                out["target"] = "direct_child_fallback"
+            except Exception as exc:  # noqa: BLE001
+                out["error"] += _host_redact_text(f" kill:{type(exc).__name__}: {exc}")
+    try:
+        code2 = proc.wait(timeout=1.0)
+        out["returncode"] = code2
+        out["verified"] = group_proven
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            code2 = proc.wait(timeout=1.0)
+            out["returncode"] = code2
+            out["verified"] = group_proven
+        except Exception as exc:  # noqa: BLE001
+            out["error"] += _host_redact_text(f" wait:{type(exc).__name__}: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        if code is not None:
+            out["returncode"] = code
+            out["verified"] = group_proven
+        else:
+            out["error"] += _host_redact_text(f" wait:{type(exc).__name__}: {exc}")
+    if not group_proven:
+        out["verified"] = False
+        out["error"] += " process_group_unverified"
+    out["error"] = _host_redact_text(out.get("error", ""))
+    return out
+
+
+def _host_start_output_reader(proc, sink: dict):
+    stream = getattr(proc, "stdout", None)
+    if stream is None:
+        raise RuntimeError("stdout_missing")
+
+    def _read():
+        chunks = []
+        total = 0
+        truncated = False
+        error = ""
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", "replace")
+                chunk = bytes(chunk)
+                if total < _HOST_VERIFY_OUTPUT_LIMIT:
+                    keep = chunk[: max(0, _HOST_VERIFY_OUTPUT_LIMIT - total)]
+                    if keep:
+                        chunks.append(keep)
+                        total += len(keep)
+                    if len(chunk) > len(keep):
+                        truncated = True
+                else:
+                    truncated = True
+        except BaseException as exc:  # noqa: BLE001 — 线程异常不会自动回传，必须落证
+            error = _host_redact_text(f"{type(exc).__name__}: {exc}")
+        sink.update({"chunks": chunks, "truncated": truncated, "error": error})
+
+    th = threading.Thread(target=_read, name="cortex-host-verify-output", daemon=True)
+    th.start()
+    return th
+
+
+def _host_pytest_node_runner() -> str:
+    """固定、无用户数据的 pytest 节点/阶段记录引导；同权限产物仅作可核证据，不升格为已验证通过。"""
+    return (
+        "import json, sys\n"
+        "_rpath = sys.argv[1]\n"
+        "_pargs = list(sys.argv[2:])\n"
+        "sys.argv = [sys.executable, '-m', 'pytest', *_pargs]\n"
+        "import pytest\n"
+        "class _Rec:\n"
+        "    def __init__(self):\n"
+        "        self.collected = []\n"
+        "        self.nodes = {}\n"
+        "        self.collection_errors = []\n"
+        "        self.exitstatus = None\n"
+        "        self.finished = False\n"
+        "    def pytest_collection_finish(self, session):\n"
+        "        self.collected = [str(item.nodeid) for item in getattr(session, 'items', ())]\n"
+        "    def pytest_collectreport(self, report):\n"
+        "        if getattr(report, 'failed', False):\n"
+        "            self.collection_errors.append(str(getattr(report, 'nodeid', '')))\n"
+        "    def pytest_runtest_logreport(self, report):\n"
+        "        nid = str(getattr(report, 'nodeid', '') or '')\n"
+        "        when = str(getattr(report, 'when', '') or '')\n"
+        "        outcome = str(getattr(report, 'outcome', '') or '')\n"
+        "        if nid and when in ('setup', 'call', 'teardown'):\n"
+        "            rec = self.nodes.setdefault(nid, {'nodeid': nid, 'phases': {}, 'wasxfail': False})\n"
+        "            rec['phases'][when] = outcome\n"
+        "            if getattr(report, 'wasxfail', None):\n"
+        "                rec['wasxfail'] = True\n"
+        "    def pytest_sessionfinish(self, session, exitstatus):\n"
+        "        self.exitstatus = int(exitstatus)\n"
+        "        self.finished = True\n"
+        "_rec = _Rec()\n"
+        "_rc = int(pytest.main(_pargs, plugins=[_rec]))\n"
+        "with open(_rpath, 'w', encoding='utf-8') as _fh:\n"
+        "    json.dump({'collected': _rec.collected, 'nodes': list(_rec.nodes.values()), "
+        "'collection_errors': _rec.collection_errors, "
+        "'exitstatus': _rec.exitstatus if _rec.exitstatus is not None else _rc, "
+        "'session_finished': _rec.finished}, _fh, ensure_ascii=False)\n"
+        "raise SystemExit(_rc)\n"
+    )
+
+
+def _host_create_scratch(root: str):
+    """创建仅限本次运行的 0700 专用临时区（与项目根完全分离）。"""
+    try:
+        base = tempfile.mkdtemp(prefix="cortex-host-verify-")
+        os.chmod(base, 0o700)
+        base_real = os.path.realpath(base)
+    except OSError:
+        return None, "scratch_create_failed"
+    if (not os.path.isabs(base_real) or _host_has_control(base_real)
+            or _host_path_inside(base_real, root) or _host_path_inside(root, base_real)):
+        shutil.rmtree(base_real, ignore_errors=True)
+        return None, "scratch_path_unsafe"
+    tmp_dir = os.path.join(base_real, "tmp")
+    home_dir = os.path.join(base_real, "home")
+    meta_dir = os.path.join(base_real, "meta")
+    try:
+        for sub in (tmp_dir, home_dir, meta_dir):
+            os.mkdir(sub, 0o700)
+    except OSError:
+        shutil.rmtree(base_real, ignore_errors=True)
+        return None, "scratch_create_failed"
+    report_path = os.path.join(meta_dir, f"report-{secrets.token_hex(8)}.json")
+    return {"base": base_real, "tmp": tmp_dir, "home": home_dir, "meta": meta_dir, "report": report_path}, ""
+
+
+def _host_remove_scratch(scratch_base: str) -> tuple[bool, str]:
+    if not scratch_base:
+        return True, ""
+    try:
+        if os.path.exists(scratch_base):
+            shutil.rmtree(scratch_base)
+        if os.path.exists(scratch_base):
+            return False, "scratch_still_exists"
+        return True, ""
+    except Exception as exc:  # noqa: BLE001
+        return False, _host_redact_text(f"{type(exc).__name__}: {exc}")
+
+
+def _host_read_node_report(report_path: str, returncode) -> dict:
+    """有界、无链接跟随地读取 pytest 节点/阶段报告，并识别空收集/全跳/伪零。"""
+    def _empty(err: str) -> dict:
+        return {
+            "available": False,
+            "trust": "untrusted_same_privilege",
+            "complete": False,
+            "session_finished": False,
+            "exitstatus": None,
+            "collected": 0,
+            "executed": 0,
+            "passed": 0,
+            "failed": 0,
+            "skipped": 0,
+            "errors": 0,
+            "collection_errors": [],
+            "nodes": [],
+            "empty_collection": False,
+            "all_skipped": False,
+            "pseudo_zero": bool(returncode == 0),
+            "error": err,
+        }
+
+    if not report_path or not os.path.exists(report_path):
+        return _empty("node_report_missing")
+    try:
+        lst = os.lstat(report_path)
+    except OSError:
+        return _empty("node_report_stat_error")
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return _empty("node_report_unsafe_file")
+    if lst.st_size > _HOST_VERIFY_REPORT_LIMIT:
+        return _empty("node_report_too_large")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(report_path, flags)
+    except OSError:
+        return _empty("node_report_open_error")
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return _empty("node_report_unsafe_file")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _HOST_VERIFY_REPORT_LIMIT:
+                return _empty("node_report_too_large")
+            chunks.append(chunk)
+    except OSError:
+        return _empty("node_report_read_error")
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        raw = json.loads(b"".join(chunks).decode("utf-8", "strict"))
+    except Exception:  # noqa: BLE001
+        return _empty("node_report_json_invalid")
+    if not isinstance(raw, dict):
+        return _empty("node_report_malformed")
+    collected_raw = raw.get("collected")
+    nodes_raw = raw.get("nodes")
+    coll_errs_raw = raw.get("collection_errors")
+    exitstatus = raw.get("exitstatus")
+    session_finished = raw.get("session_finished")
+    if (not isinstance(collected_raw, list) or not isinstance(nodes_raw, list)
+            or not isinstance(coll_errs_raw, list) or not isinstance(session_finished, bool)
+            or isinstance(exitstatus, bool) or not isinstance(exitstatus, int)):
+        return _empty("node_report_malformed")
+    if len(collected_raw) > _HOST_VERIFY_REPORT_MAX_NODES or len(nodes_raw) > _HOST_VERIFY_REPORT_MAX_NODES:
+        return _empty("node_report_node_limit")
+    if any(not isinstance(x, str) or not x for x in collected_raw):
+        return _empty("node_report_malformed")
+
+    by_id = {}
+    for item in nodes_raw:
+        if not isinstance(item, dict):
+            return _empty("node_report_malformed")
+        nid = item.get("nodeid")
+        phases_in = item.get("phases")
+        if not isinstance(nid, str) or not nid or not isinstance(phases_in, dict):
+            return _empty("node_report_malformed")
+        phases = {}
+        for phase in ("setup", "call", "teardown"):
+            val = phases_in.get(phase)
+            if val is not None:
+                if val not in ("passed", "failed", "skipped"):
+                    return _empty("node_report_malformed")
+                phases[phase] = val
+        by_id[nid] = {"nodeid": nid, "phases": phases, "wasxfail": bool(item.get("wasxfail", False))}
+
+    ordered_ids = list(dict.fromkeys([*collected_raw, *by_id.keys()]))
+    parsed_nodes = []
+    executed = 0
+    passed = 0
+    failed = 0
+    skipped = 0
+    errors = 0
+    for nid in ordered_ids:
+        entry = by_id.get(nid, {"nodeid": nid, "phases": {}, "wasxfail": False})
+        phases = entry["phases"]
+        if phases:
+            executed += 1
+        setup, call, teardown = phases.get("setup"), phases.get("call"), phases.get("teardown")
+        if setup == "failed" or teardown == "failed":
+            outcome = "error"
+            errors += 1
+        elif call == "failed":
+            outcome = "failed"
+            failed += 1
+        elif setup == "skipped" or call == "skipped":
+            outcome = "skipped"
+            skipped += 1
+        elif setup == "passed" and call == "passed" and teardown == "passed":
+            outcome = "passed"
+            passed += 1
+        else:
+            outcome = "incomplete"
+        parsed_nodes.append({
+            "nodeid": _host_redact_text(nid),
+            "phases": dict(phases),
+            "outcome": outcome,
+            "wasxfail": bool(entry.get("wasxfail", False)),
+        })
+
+    collected_count = len(collected_raw)
+    empty_collection = bool(collected_count == 0 or exitstatus == 5)
+    all_skipped = bool(collected_count > 0 and skipped == collected_count and passed == 0 and failed == 0 and errors == 0)
+    complete = bool(
+        session_finished
+        and exitstatus == returncode
+        and collected_count > 0
+        and executed == collected_count
+        and not coll_errs_raw
+        and all(n["outcome"] != "incomplete" for n in parsed_nodes)
+    )
+    pseudo_zero = bool(
+        returncode == 0
+        and (
+            not complete
+            or exitstatus != 0
+            or passed == 0
+            or failed > 0
+            or errors > 0
+            or all_skipped
+        )
+    )
+    return _host_redact_obj({
+        "available": True,
+        "trust": "untrusted_same_privilege",
+        "complete": complete,
+        "session_finished": session_finished,
+        "exitstatus": exitstatus,
+        "collected": collected_count,
+        "executed": executed,
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "errors": errors,
+        "collection_errors": [_host_redact_text(x) for x in coll_errs_raw[:32]],
+        "nodes": parsed_nodes,
+        "empty_collection": empty_collection,
+        "all_skipped": all_skipped,
+        "pseudo_zero": pseudo_zero,
+        "error": "",
+    })
+
+
+def _host_verify_spawn(scope, ctx, args):
+    from . import sandbox
+    problem = _host_runtime_problem(scope, ctx, args, stage="launch", initial=False)
+    if problem is not None:
+        status, reason = problem
+        if status == "rejected":
+            return _host_scope_reject_result(scope, reason, "launch")
+        return _host_finish_scope(scope, status, reason, "launch")
+    remaining = min(scope.timeout, scope.deadline_mono - time.monotonic(),
+                    scope.deadline - time.time())
+    if remaining <= 0:
+        return _host_finish_scope(scope, "timeout", "deadline_expired", "launch")
+    bootstrap, boot_err = _host_resource_bootstrap(scope.timeout)
+    if boot_err or not bootstrap:
+        return _host_scope_reject_result(scope, boot_err or "resource_limit_unavailable", "launch")
+    if scope.sandbox_backend == "seatbelt" and not _host_seatbelt_probe():
+        return _host_scope_reject_result(scope, "isolation_unavailable", "launch")
+    problem = _host_runtime_problem(scope, ctx, args, stage="launch", initial=False)
+    if problem is not None:
+        status, reason = problem
+        if status == "rejected":
+            return _host_scope_reject_result(scope, reason, "launch")
+        return _host_finish_scope(scope, status, reason, "launch")
+    try:
+        reservation = scope.budget_reserve()
+    except Exception as exc:  # noqa: BLE001
+        err = _host_redact_text(f"{type(exc).__name__}: {exc}")
+        scope.emit("budget_reserve_error", error=err)
+        return _host_finish_scope(scope, "error", "budget_reserve_error", "launch", error=err)
+    if reservation is None:
+        return _host_scope_reject_result(scope, "budget_reserve_denied", "launch")
+    scope.budget_reservation = reservation
+    problem = _host_runtime_problem(scope, ctx, args, stage="launch", initial=False, check_budget=False)
+    if problem is not None:
+        rel_ok, rel_err = _host_release_budget_reservation(scope)
+        status, reason = problem
+        if not rel_ok:
+            scope.emit("budget_release_error", error=rel_err)
+            return _host_finish_scope(scope, "error", "budget_release_error", "launch",
+                                      error=rel_err, budget_release_error=rel_err)
+        if status == "rejected":
+            return _host_scope_reject_result(scope, reason, "launch")
+        return _host_finish_scope(scope, status, reason, "launch")
+    if _host_time_exceeded(scope):
+        rel_ok, rel_err = _host_release_budget_reservation(scope)
+        if not rel_ok:
+            scope.emit("budget_release_error", error=rel_err)
+            return _host_finish_scope(scope, "error", "budget_release_error", "launch",
+                                      error=rel_err, budget_release_error=rel_err)
+        return _host_finish_scope(scope, "timeout", "deadline_expired", "launch")
+
+    interp_info = scope.interp_info or {}
+    interp = interp_info.get("path")
+    scratch = None
+    if scope.sandbox_backend == "seatbelt":
+        mount = scope.mount_spec
+        sb_info = scope.seatbelt_info or {}
+        exec_path = sb_info.get("path")
+        if (not isinstance(mount, tuple) or len(mount) != 2 or not interp
+                or not isinstance(exec_path, str) or not os.path.isabs(exec_path)):
+            _host_release_budget_reservation(scope)
+            return _host_scope_reject_result(scope, "mount_or_interpreter_missing", "launch")
+        scratch, scratch_err = _host_create_scratch(scope.root)
+        if scratch_err or not scratch:
+            _host_release_budget_reservation(scope)
+            return _host_scope_reject_result(scope, scratch_err or "scratch_create_failed", "launch")
+        scope.scratch_dir = scratch["base"]
+        policy_str, d_args = mount
+        pytest_runner = _host_pytest_node_runner()
+        cmd = [
+            exec_path, "-p", policy_str, *d_args,
+            f"-DSCRATCH_DIR={scratch['base']}", "--",
+            interp, "-I", "-S", "-B", "-c", bootstrap,
+            interp, "-B", "-c", pytest_runner, scratch["report"],
+            *scope.argv[len(_HOST_VERIFY_PYTEST_PREFIX):],
+        ]
+        env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": scratch["home"],
+            "TMPDIR": scratch["tmp"],
+            "LANG": "C.UTF-8",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+    else:
+        mount = list(scope.mount_spec or ())
+        bwrap_info = scope.bwrap_info or {}
+        exec_path = bwrap_info.get("path")
+        if not mount or not interp or not isinstance(exec_path, str) or not os.path.isabs(exec_path):
+            _host_release_budget_reservation(scope)
+            return _host_scope_reject_result(scope, "mount_or_interpreter_missing", "launch")
+        cmd = ["bwrap", *mount[1:], interp, "-I", "-S", "-B", "-c", bootstrap, interp, *scope.argv]
+        env = dict(sandbox.CLEAN_ENV)
+
+    scope.command_launched = list(cmd)
+    scope.spawn_attempted = True
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            executable=exec_path,
+            cwd=scope.root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            shell=False,
+            text=False,
+            bufsize=0,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if scratch is not None:
+            _host_remove_scratch(scratch["base"])
+            scope.scratch_dir = ""
+        rel_ok, rel_err = _host_release_budget_reservation(scope)
+        err = _host_redact_text(f"{type(exc).__name__}: {exc}")
+        scope.emit("launch_error", error=err, budget_release_error=rel_err)
+        status = "error" if rel_ok else "unverified"
+        extra = {"error": err}
+        if rel_err:
+            extra["budget_release_error"] = rel_err
+        return _host_finish_scope(scope, status, f"launch_error:{type(exc).__name__}", "launch", **extra)
+    scope.spawned = True
+    scope.pid = getattr(proc, "pid", None)
+    scope.budget_charged = True
+    cleanup_done = False
+    scratch_cleaned = False
+    reader = None
+    sink = {}
+
+    def _finalize_scratch():
+        nonlocal scratch_cleaned
+        if scratch is None or scratch_cleaned:
+            return
+        scratch_cleaned = True
+        if scope.node_report is None:
+            scope.node_report = _host_read_node_report(scratch["report"], scope.returncode)
+        removed, rem_err = _host_remove_scratch(scratch["base"])
+        scope.scratch_dir = ""
+        if scope.cleanup is None:
+            scope.cleanup = {"verified": False, "signal_sent": False, "returncode": scope.returncode,
+                             "error": "", "target": "wrapper_process_group"}
+        scope.cleanup["scratch_removed"] = bool(removed)
+        if rem_err:
+            scope.cleanup["scratch_error"] = rem_err
+            scope.cleanup["error"] = _host_redact_text(
+                (scope.cleanup.get("error", "") + f" scratch:{rem_err}").strip())
+        if not removed:
+            scope.cleanup["verified"] = False
+
+    def _ensure_cleanup():
+        nonlocal cleanup_done
+        if not cleanup_done:
+            cleanup_done = True
+            if scope.cleanup is None:
+                try:
+                    scope.cleanup = _host_terminate_process_group(proc)
+                except BaseException as exc:  # noqa: BLE001 — 清理异常只标未验，不重试
+                    scope.cleanup = {"verified": False, "signal_sent": False, "returncode": None,
+                                     "target": "wrapper_process_group",
+                                     "error": _host_redact_text(f"{type(exc).__name__}: {exc}")}
+                if scope.cleanup.get("returncode") is not None and scope.returncode is None:
+                    scope.returncode = scope.cleanup["returncode"]
+        _finalize_scratch()
+
+    try:
+        scope.emit("started", pid=scope.pid)
+        try:
+            reader = _host_start_output_reader(proc, sink)
+            if reader is None:
+                raise RuntimeError("output_reader_unavailable")
+        except BaseException as exc:  # noqa: BLE001
+            err = _host_redact_text(f"{type(exc).__name__}: {exc}")
+            scope.read_error = _host_redact_text(f"output_reader_start:{type(exc).__name__}")
+            scope.emit("reader_error", error=err, stage="started")
+            _ensure_cleanup()
+            status = "error" if (scope.cleanup or {}).get("verified") else "unverified"
+            if not isinstance(exc, Exception):
+                raise
+            return _host_finish_scope(scope, status, "output_reader_error", "started",
+                                      error=err, cleanup=scope.cleanup)
+        end_mono = min(time.monotonic() + max(0.0, min(scope.timeout, remaining)),
+                       scope.deadline_mono)
+        outcome = "exited"
+        reason = ""
+        check_error = ""
+        while True:
+            try:
+                code = proc.poll()
+            except Exception as exc:  # noqa: BLE001
+                outcome, reason, check_error = "error", "poll_error", _host_redact_text(str(exc))
+                break
+            if code is not None:
+                scope.returncode = code
+                break
+            try:
+                if bool(scope.cancel_check()):
+                    outcome, reason = "cancelled", "cancelled"
+                    break
+            except Exception as exc:  # noqa: BLE001
+                outcome, reason, check_error = "error", "cancel_check_error", _host_redact_text(str(exc))
+                break
+            try:
+                if bool(scope.disconnect_check()):
+                    outcome, reason = "cancelled", "disconnected"
+                    break
+            except Exception as exc:  # noqa: BLE001
+                outcome, reason, check_error = "error", "disconnect_check_error", _host_redact_text(str(exc))
+                break
+            if _host_time_exceeded(scope) or time.monotonic() >= end_mono:
+                outcome, reason = "timeout", "deadline_expired"
+                break
+            sleep_s = min(0.02, max(0.0, end_mono - time.monotonic()))
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+            else:
+                time.sleep(0)
+        if outcome == "exited":
+            scope.cleanup = {"verified": True, "signal_sent": False, "returncode": scope.returncode,
+                             "error": "", "target": "wrapper_process_direct_exit"}
+            cleanup_done = True
+            _finalize_scratch()
+        else:
+            _ensure_cleanup()
+        if reader is not None:
+            reader.join(timeout=1.5)
+            if reader.is_alive():
+                scope.read_error = "output_reader_alive"
+        raw = b"".join(sink.get("chunks") or [])
+        text = _host_redact_text(raw.decode("utf-8", "replace"))
+        scope.output = text
+        scope.output_truncated = bool(sink.get("truncated"))
+        if sink.get("error"):
+            scope.read_error = _host_redact_text(sink["error"])
+        cleanup_ok = bool((scope.cleanup or {}).get("verified")) and not scope.read_error
+        if outcome == "exited":
+            if not cleanup_ok:
+                return _host_finish_scope(scope, "unverified", scope.read_error or "cleanup_not_verified",
+                                          "exit", cleanup=scope.cleanup)
+            if scope.sandbox_backend == "seatbelt" and scope.returncode == 0:
+                rep = scope.node_report or {}
+                if rep.get("all_skipped"):
+                    return _host_finish_scope(scope, "unverified", "all_skipped",
+                                              "exit", cleanup=scope.cleanup)
+                if rep.get("pseudo_zero") or not rep.get("complete"):
+                    rep_reason = str(rep.get("error") or "pseudo_zero_or_incomplete_report")
+                    return _host_finish_scope(scope, "unverified", rep_reason,
+                                              "exit", cleanup=scope.cleanup)
+            return _host_finish_scope(scope, "exited", "", "exit", cleanup=scope.cleanup)
+        if outcome == "cancelled":
+            if cleanup_ok:
+                return _host_finish_scope(scope, "cancelled", reason, "running", cleanup=scope.cleanup)
+            return _host_finish_scope(scope, "unverified", reason, "running", cleanup=scope.cleanup)
+        if outcome == "timeout":
+            if cleanup_ok:
+                return _host_finish_scope(scope, "timeout", reason, "running", cleanup=scope.cleanup)
+            return _host_finish_scope(scope, "unverified", reason, "running", cleanup=scope.cleanup)
+        if cleanup_ok:
+            return _host_finish_scope(scope, "error", reason, "running", error=check_error, cleanup=scope.cleanup)
+        return _host_finish_scope(scope, "unverified", reason, "running", error=check_error, cleanup=scope.cleanup)
+    except BaseException as exc:  # noqa: BLE001
+        if not cleanup_done or not scratch_cleaned:
+            try:
+                _ensure_cleanup()
+            except Exception as cexc:  # noqa: BLE001
+                scope.cleanup = {"verified": False, "signal_sent": False, "returncode": None,
+                                 "target": "wrapper_process_group",
+                                 "error": _host_redact_text(f"{type(cexc).__name__}: {cexc}")}
+        if reader is not None:
+            try:
+                reader.join(timeout=1.5)
+                if reader.is_alive():
+                    scope.read_error = "output_reader_alive"
+            except Exception as jexc:  # noqa: BLE001
+                scope.read_error = _host_redact_text(f"join:{type(jexc).__name__}: {jexc}")
+        if not isinstance(exc, Exception):
+            raise
+        err = _host_redact_text(f"{type(exc).__name__}: {exc}")
+        scope.emit("host_runtime_exception", error=err)
+        status = "error" if (scope.cleanup or {}).get("verified") else "unverified"
+        return _host_finish_scope(scope, status, "host_runtime_exception", "running",
+                                  error=err, cleanup=scope.cleanup)
+
+
+def _host_verify_execute(scope, ctx, args):
+    from . import agent_tools
+    ToolResult = agent_tools.ToolResult
+    problem = _host_runtime_problem(scope, ctx, args, stage="approval", initial=False)
+    if problem is not None:
+        status, reason = problem
+        if status == "rejected":
+            return _host_scope_reject_result(scope, reason, "approval")
+        return _host_finish_scope(scope, status, reason, "approval")
+
+    preview, intent = _host_build_preview(scope, ctx)
+    raw_box = {"value": None, "error": "", "calls": 0, "stop": None, "repeated": False}
+
+    def wrapped_prompt(title, body, options, meta):
+        # 只保留本次原始确认：去掉 session/edit 选项；meta 绑定附带完整请求资料。
+        if raw_box["calls"] > 0:
+            raw_box["repeated"] = True
+            raw_box["error"] = "approval_callback_repeated"
+            return "deny"
+        stop = _host_wait_stop_problem(scope)
+        if stop is not None:
+            raw_box["stop"] = stop
+            raw_box["error"] = stop[1]
+            return "deny"
+        safe_options = []
+        for opt in options or []:
+            if isinstance(opt, (tuple, list)) and len(opt) >= 2 and opt[0] not in ("session", "edit"):
+                safe_options.append(opt)
+        enriched_meta = dict(meta or {})
+        enriched_meta.update({
+            "op_type": "run_tests",
+            "private_verify": True,
+            "request_id": scope.request_id,
+            "verify_request_id": scope.request_id,
+            "binding": scope.public_binding(),
+            "host_session_id": scope.binding.get("session_id", ""),
+            "task_id": scope.binding.get("task_id", ""),
+            "turn_id": scope.binding.get("turn_id", ""),
+        })
+        raw_box["calls"] += 1
+        try:
+            choice = scope.prompt_fn("私有自验执行确认", body, safe_options, enriched_meta)
+        except BaseException as exc:  # noqa: BLE001 — 问询通道异常必须转为拒绝
+            raw_box["error"] = _host_redact_text(f"{type(exc).__name__}: {exc}")
+            return "deny"
+        raw_box["value"] = choice
+        return choice
+
+    scope.emit("approval_requested", stage="approval")
+    fresh = permission.PermissionState(
+        session_allow=set(), aborted=False, accept_edits=False, policy_auto=False,
+        rule="", prompt_fn=wrapped_prompt,
+    )
+    try:
+        decision = permission.request_intent(intent, preview, fresh)
+    except BaseException as exc:  # noqa: BLE001
+        decision = permission.DENY
+        raw_box["error"] = _host_redact_text(f"{type(exc).__name__}: {exc}")
+    raw = raw_box["value"]
+    if decision == permission.ABORT or raw == "abort":
+        try:
+            ctx.perm.aborted = True
+        except Exception:  # noqa: BLE001
+            pass
+        scope.emit("rejected", stage="approval", reason="user_abort", spawned=False, returncode=None)
+        rec = scope.receipt("rejected", "user_abort", "approval",
+                            raw_approval=raw, approval_decision=str(decision),
+                            approval_error=raw_box["error"], user_aborted=True)
+        return ToolResult(False, _host_render_text(rec), data=rec)
+    stop = raw_box.get("stop") or _host_wait_stop_problem(scope)
+    if stop is not None:
+        status, reason = stop
+        if status == "rejected":
+            return _host_scope_reject_result(scope, reason, "approval")
+        return _host_finish_scope(scope, status, reason, "approval")
+    if raw_box["error"] or raw_box["repeated"] or raw_box["calls"] != 1:
+        if raw_box["repeated"] or "repeated" in str(raw_box.get("error", "")):
+            reason = "approval_callback_repeated"
+        else:
+            reason = "approval_callback_error"
+        scope.emit("rejected", stage="approval", reason=reason, spawned=False, returncode=None)
+        rec = scope.receipt("rejected", reason, "approval",
+                            raw_approval=raw, approval_decision=str(decision),
+                            approval_error=raw_box["error"])
+        return ToolResult(False, _host_render_text(rec), data=rec)
+    if decision != permission.APPROVE or raw != "approve":
+        if raw is None:
+            reason = "approval_callback_not_invoked"
+        elif raw == "session":
+            reason = "session_approval_not_accepted"
+        elif raw == "edit":
+            reason = "edit_approval_not_accepted"
+        elif raw != "approve" and str(raw).upper() == "APPROVE":
+            reason = "approval_case_not_accepted"
+        else:
+            reason = "approval_not_original_approve"
+        scope.emit("rejected", stage="approval", reason=reason, spawned=False, returncode=None)
+        rec = scope.receipt("rejected", reason, "approval",
+                            raw_approval=raw, approval_decision=str(decision),
+                            approval_error=raw_box["error"])
+        return ToolResult(False, _host_render_text(rec), data=rec)
+
+    scope.emit("approved", stage="approval")
+    problem = _host_runtime_problem(scope, ctx, args, stage="prelaunch", initial=False)
+    if problem is not None:
+        status, reason = problem
+        if status == "rejected":
+            return _host_scope_reject_result(scope, reason, "prelaunch")
+        return _host_finish_scope(scope, status, reason, "prelaunch")
+    return _host_verify_spawn(scope, ctx, args)
+
+
+def _host_receipt_problem(scope, res, data: dict) -> str:
+    if data.get("schema") != _HOST_VERIFY_SCHEMA:
+        return "schema_mismatch"
+    if data.get("request_id") != scope.request_id:
+        return "request_id_mismatch"
+    if data.get("policy") != scope.policy:
+        return "policy_mismatch"
+    expected_binding = _host_redact_obj(scope.public_binding())
+    if data.get("binding") != expected_binding:
+        return "binding_mismatch"
+    status = data.get("status")
+    if status not in ("rejected", "cancelled", "timeout", "error", "unverified", "exited"):
+        return "status_invalid"
+    if data.get("tests_verified") is not False or data.get("test_outcome") != "unverified":
+        return "verification_claim_invalid"
+    if data.get("test_start_verified") is not False or data.get("trusted_test_runs") != 0:
+        return "verification_claim_invalid"
+    expected_requested = {
+        "interpreter": _host_redact_text(scope.interpreter),
+        "argv": [_host_redact_text(x) for x in scope.argv],
+    }
+    if data.get("requested") != expected_requested:
+        return "requested_mismatch"
+    if "spawned" not in data or "wrapper_spawned" not in data:
+        return "spawn_binding_invalid"
+    if data.get("spawned") is not bool(scope.spawned):
+        return "spawned_mismatch"
+    if data.get("wrapper_spawned") is not bool(scope.spawned):
+        return "spawn_binding_invalid"
+    spawned = bool(data.get("spawned"))
+    if spawned and data.get("pid") != scope.pid:
+        return "pid_mismatch"
+    if not spawned and (data.get("pid") is not None or data.get("returncode") is not None):
+        return "spawn_binding_invalid"
+    if spawned and scope.command_launched is None:
+        return "command_unproven"
+    expected_command = (_host_redact_obj(list(scope.command_launched)) if spawned else None)
+    if data.get("command") != expected_command:
+        return "command_mismatch"
+    expected_executable = _host_redact_text(scope.sandbox_executable()) if spawned else ""
+    if data.get("executable") != expected_executable:
+        return "executable_mismatch"
+    if data.get("returncode") != scope.returncode:
+        return "returncode_mismatch"
+    if data.get("exit_observed") is not (scope.returncode is not None):
+        return "exit_observed_mismatch"
+    if data.get("cleanup") != _host_redact_obj(scope.cleanup):
+        return "cleanup_mismatch"
+    if data.get("node_report") != _host_redact_obj(scope.node_report):
+        return "node_report_mismatch"
+    if data.get("output") != _host_redact_text(scope.output):
+        return "output_mismatch"
+    if data.get("output_truncated") is not bool(scope.output_truncated):
+        return "output_mismatch"
+    if data.get("read_error") != _host_redact_text(scope.read_error):
+        return "read_error_mismatch"
+    expected_audit = _host_redact_obj([dict(x) for x in scope.audit])
+    if data.get("audit") != expected_audit:
+        return "audit_mismatch"
+    cleanup_verified = bool((data.get("cleanup") or {}).get("verified"))
+    if status == "exited" and (not cleanup_verified or data.get("read_error")):
+        return "exit_cleanup_invalid"
+    if scope.sandbox_backend == "seatbelt" and status == "exited" and data.get("returncode") == 0:
+        rep = data.get("node_report")
+        if (not isinstance(rep, dict) or not rep.get("complete")
+                or rep.get("all_skipped") or rep.get("pseudo_zero")
+                or int(rep.get("passed") or 0) <= 0
+                or not bool((data.get("cleanup") or {}).get("scratch_removed"))):
+            return "node_report_exit_invalid"
+    expected_ok = bool(status == "exited" and data.get("returncode") == 0
+                       and cleanup_verified and not data.get("read_error"))
+    if bool(getattr(res, "ok", False)) != expected_ok:
+        return "terminal_ok_mismatch"
+    return ""
+
+
+def _host_finalize_dispatch(scope, res):
+    """dispatch 未带回结构回执时（pre hook 否决/异常）补成可区分的失败类别。"""
+    from . import agent_tools
+    data = getattr(res, "data", None)
+    if isinstance(data, dict):
+        receipt_err = _host_receipt_problem(scope, res, data)
+        if not receipt_err:
+            return res
+        return _host_finish_scope(scope, "unverified" if scope.spawned else "error",
+                                  "receipt_provenance_invalid", "dispatch", receipt_error=receipt_err)
+    text = _host_redact_text(str(getattr(res, "text", "") or ""))
+    if not getattr(res, "ok", False) and not scope.spawned and "pre_tool_use hook 拒绝" in text:
+        scope.emit("rejected", stage="prehook", reason="pre_tool_use_hook_denied",
+                   spawned=False, returncode=None)
+        rec = scope.receipt("rejected", "pre_tool_use_hook_denied", "prehook")
+        return agent_tools.ToolResult(False, _host_render_text(rec), data=rec)
+    status = "unverified" if scope.spawned else "error"
+    reason = "dispatch_lost_receipt"
+    scope.emit(status, stage="dispatch", reason=reason,
+               spawned=bool(scope.spawned), returncode=scope.returncode)
+    rec = scope.receipt(status, reason, "dispatch", error=text[:1000])
+    return agent_tools.ToolResult(False, _host_render_text(rec), data=rec)
+
+
+def _host_scope_peek():
+    return _HOST_VERIFY_SCOPE.get()
+
+
+def _host_scope_claim(scope, ctx):
+    return scope.claim(ctx)
+
+
+def host_execute_verified_tests(ctx, *, root, interpreter, argv, timeout, deadline,
+                                budget=None, budget_check=None, budget_charge=None,
+                                disconnect_check=None, audit=None):
+    """可信宿主唯一入口：不注册模型工具，不接生产主循环，失败即零测试进程。"""
+    from . import agent_tools
+    ToolResult = agent_tools.ToolResult
+    request_id = secrets.token_hex(16)
+    audit_events = []
+    audit_sink = audit if callable(audit) else None
+
+    def early(status, reason, *, root_text="", interp_text="", argv_tuple=()):
+        return _host_early_result(
+            ToolResult, request_id, status, reason, "preflight", ctx=ctx,
+            root=root_text, interpreter=interp_text, argv=argv_tuple,
+            timeout=timeout, deadline=deadline, audit_events=audit_events,
+            audit_sink=audit_sink,
+        )
+
+    if _HOST_VERIFY_SCOPE.get() is not None:
+        return early("rejected", "host_verify_reentrant")
+    if not isinstance(root, str) or not root.strip() or "\x00" in root or _host_has_control(root):
+        return early("rejected", "root_invalid")
+    if not os.path.isabs(root):
+        return early("rejected", "root_not_absolute", root_text=root)
+    try:
+        root_real = str(Path(root).resolve())
+    except (OSError, RuntimeError):
+        return early("rejected", "root_resolve_error", root_text=root)
+    if not os.path.isdir(root_real):
+        return early("rejected", "root_missing", root_text=root_real)
+    interp_info, interp_err = _host_interpreter_info(interpreter)
+    if interp_err:
+        return early("rejected", interp_err, root_text=root_real,
+                     interp_text=str(interpreter) if isinstance(interpreter, str) else "")
+    if isinstance(argv, (str, bytes, dict)):
+        return early("rejected", "argv_invalid", root_text=root_real,
+                     interp_text=interp_info["path"])
+    try:
+        argv_tuple = tuple(argv)
+    except Exception:  # noqa: BLE001
+        return early("rejected", "argv_invalid", root_text=root_real,
+                     interp_text=interp_info["path"])
+    if not argv_tuple:
+        return early("rejected", "argv_empty", root_text=root_real, interp_text=interp_info["path"])
+    if any(not isinstance(a, str) or "\x00" in a for a in argv_tuple):
+        return early("rejected", "argv_invalid", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    template_ok, template_err = _host_validate_pytest_argv(argv_tuple)
+    if not template_ok:
+        return early("rejected", template_err, root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        return early("rejected", "timeout_invalid", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline):
+        return early("rejected", "deadline_invalid", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    deadline = float(deadline)
+    timeout = float(timeout)
+    if time.time() >= deadline:
+        return early("timeout", "deadline_expired", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    if ctx is None or getattr(ctx, "perm", None) is None:
+        return early("rejected", "context_or_permission_missing", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    prompt_fn = getattr(ctx.perm, "prompt_fn", None)
+    if not callable(prompt_fn):
+        return early("rejected", "remote_prompt_missing", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    cancel_check = getattr(ctx, "cancel_check", None)
+    if not callable(cancel_check):
+        return early("rejected", "cancel_check_missing", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    if disconnect_check is not None and not callable(disconnect_check):
+        return early("rejected", "disconnect_check_missing", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    channel_gone = _host_channel_gone_check(prompt_fn)
+    dcheck = _host_combine_disconnect(disconnect_check, channel_gone)
+    if dcheck is None:
+        return early("rejected", "disconnect_check_missing", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    wall_now = time.time()
+    mono_now = time.monotonic()
+    wall_remaining = deadline - wall_now
+    if wall_remaining <= 0:
+        return early("timeout", "deadline_expired", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    channel_timeout = _host_channel_timeout(prompt_fn)
+    wait_limit = min(timeout, wall_remaining)
+    if channel_timeout is not None:
+        wait_limit = min(wait_limit, channel_timeout)
+    if wait_limit <= 0 or not math.isfinite(wait_limit):
+        return early("timeout", "deadline_expired", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    effective_deadline = wall_now + wait_limit
+    effective_deadline_mono = mono_now + wait_limit
+
+    bcheck = budget_check
+    reserve_fn = None
+    if budget is not None:
+        exhausted = getattr(budget, "exhausted", None) or getattr(budget, "steps_exhausted", None)
+        if not callable(exhausted):
+            return early("rejected", "budget_invalid", root_text=root_real,
+                         interp_text=interp_info["path"], argv_tuple=argv_tuple)
+        if bcheck is None:
+            def _derived_budget_check(fn=exhausted):
+                return not bool(fn())
+            bcheck = _derived_budget_check
+        if budget_charge is None:
+            reserve_fn = _host_turn_budget_reserve(budget)
+            if reserve_fn is None:
+                return early("rejected", "budget_atomic_reservation_unavailable", root_text=root_real,
+                             interp_text=interp_info["path"], argv_tuple=argv_tuple)
+        else:
+            if not callable(budget_charge):
+                return early("rejected", "budget_missing", root_text=root_real,
+                             interp_text=interp_info["path"], argv_tuple=argv_tuple)
+            reserve_fn = _host_custom_budget_reserve(budget_charge)
+    elif not callable(bcheck) or not callable(budget_charge):
+        return early("rejected", "budget_missing", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    else:
+        reserve_fn = _host_custom_budget_reserve(budget_charge)
+    if not callable(bcheck) or reserve_fn is None:
+        return early("rejected", "budget_missing", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+
+    active_token = object()
+    busy = False
+    with _HOST_VERIFY_ACTIVE_GUARD:
+        if _HOST_VERIFY_ACTIVE:
+            busy = True
+        else:
+            _HOST_VERIFY_ACTIVE.add(active_token)
+    if busy:
+        return early("rejected", "host_verify_busy", root_text=root_real,
+                     interp_text=interp_info["path"], argv_tuple=argv_tuple)
+    try:
+        scope = _HostVerifyScope(
+            ctx=ctx, request_id=request_id, root=root_real, interpreter=interp_info["path"],
+            argv=argv_tuple, timeout=timeout, deadline=effective_deadline,
+            deadline_mono=effective_deadline_mono, prompt_fn=prompt_fn,
+            cancel_check=cancel_check, disconnect_check=dcheck, budget_check=bcheck,
+            budget_reserve=reserve_fn, audit_sink=audit_sink,
+        )
+        token = _HOST_VERIFY_SCOPE.set(scope)
+        try:
+            res = agent_tools.dispatch_result("run_tests", scope.tool_args, ctx)
+            res = _host_finalize_dispatch(scope, res)
+            return res
+        except Exception as exc:  # noqa: BLE001
+            status = "unverified" if scope.spawned else "error"
+            reason = f"host_exception:{type(exc).__name__}"
+            err = _host_redact_text(str(exc)[:1000])
+            scope.emit(status, stage="host", reason=reason,
+                       spawned=bool(scope.spawned), returncode=scope.returncode)
+            rec = scope.receipt(status, reason, "host", error=err)
+            return ToolResult(False, _host_render_text(rec), data=rec)
+        finally:
+            scope.invalidate()
+            _HOST_VERIFY_SCOPE.reset(token)
+    finally:
+        with _HOST_VERIFY_ACTIVE_GUARD:
+            _HOST_VERIFY_ACTIVE.discard(active_token)

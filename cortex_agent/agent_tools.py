@@ -999,6 +999,7 @@ class ToolResult:
     ok: bool
     text: str
     error: str = ""   # 完整 traceback，仅用于 trace/调试，不回灌给模型
+    data: Optional[dict] = None   # 私有结构化回执（仅宿主自验执行使用）
 
 
 #: 统一的兜底上限。各工具有自己的截断，这里防的是漏网的（新工具、第三方 MCP）。
@@ -1020,30 +1021,59 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
     异常时 text 是给模型看的简短信息、error 保留 traceback 供排障。
     这里是全部工具（并行/串行/子 agent）的统一收口，pre/post_tool_use 钩子挂在此处；
     没配 hooks.json 时 enabled() 为 False，零开销。"""
+    host_private = None
+    host_scope = tools_general._host_scope_peek()
+    if host_scope is not None:
+        if name != "run_tests":
+            return tools_general._host_scope_reject_result(
+                host_scope, "private_scope_other_tool", "guard", mutate=False)
+        claimed, why = tools_general._host_scope_claim(host_scope, ctx)
+        if not claimed:
+            return tools_general._host_scope_reject_result(
+                host_scope, why, "guard", mutate=False)
+        pre = tools_general._host_verify_preflight(host_scope, ctx, args or {})
+        if pre is not None:
+            return pre
+        host_private = host_scope
     allowed = getattr(ctx, "allowed_tools", None)
     if allowed is not None and name not in allowed:
+        if host_private is not None:
+            return tools_general._host_scope_reject_result(
+                host_private, "allowed_tools_missing", "guard", mutate=False)
         # 工具表没挂不等于调不到：派发是按名字找的，所以子 agent 的边界必须在这里拦
         return ToolResult(False, f"这里不能用 {name}。可用：{'、'.join(sorted(allowed))}")
     if name.startswith("mcp__"):
         # 一等 MCP 工具只是换了个名字，权限、规则、审批全部走同一条路
         server, tool = tool_deferral.split_mcp(name)
         name, args = "mcp_call_tool", {"server": server, "tool": tool, "arguments": args or {}}
-    fn = _DISPATCH.get(name)
+    if host_private is not None:
+        def fn(a, c):
+            return tools_general._host_verify_execute(host_private, c, a)
+    else:
+        fn = _DISPATCH.get(name)
     if not fn:
         return ToolResult(False, f"未知工具：{name}")
     from . import permission_rules
     rule = permission_rules.decide(name, args or {}, getattr(ctx, "workspace", "") or "")
     if rule == "deny":
+        if host_private is not None:
+            return tools_general._host_scope_reject_result(
+                host_private, "rule_deny", "guard", mutate=False)
         return ToolResult(False, f"已拦截：你的权限规则（{permission_rules.rules_file().name}）不允许这一步。"
                                  "不要换个写法绕过去，告诉用户即可。")
     if rule:
         # 规则只对这一次调用有效。并行派发的都是只读工具、不走审批，所以不会串。
         ctx.perm.rule, ctx.rule_ask = rule, rule == "ask"
         try:
-            return _dispatch_inner(fn, name, args, ctx)
+            return _dispatch_inner(fn, name, args, ctx, private=host_private is not None)
         finally:
             ctx.perm.rule, ctx.rule_ask = "", False
-    return _dispatch_inner(fn, name, args, ctx)
+    return _dispatch_inner(fn, name, args, ctx, private=host_private is not None)
+
+
+def _host_execute_verified_tests(ctx: ToolContext, **kwargs) -> ToolResult:
+    """私有宿主入口：只供可信宿主调用，不注册为模型工具、不接主循环。"""
+    return tools_general.host_execute_verified_tests(ctx, **kwargs)
 
 
 def _taints(name: str, args: dict) -> str:
@@ -1061,7 +1091,7 @@ def _taints(name: str, args: dict) -> str:
     return ""
 
 
-def _dispatch_inner(fn, name: str, args: dict, ctx: ToolContext) -> ToolResult:
+def _dispatch_inner(fn, name: str, args: dict, ctx: ToolContext, *, private: bool = False) -> ToolResult:
     if hooks.enabled():
         allowed, reason = hooks.fire_decision(
             "pre_tool_use",
@@ -1071,7 +1101,13 @@ def _dispatch_inner(fn, name: str, args: dict, ctx: ToolContext) -> ToolResult:
         if not allowed:
             return ToolResult(False, f"pre_tool_use hook 拒绝：{reason}")
     try:
-        res = ToolResult(True, _fit_result(fn(args or {}, ctx), ctx))
+        raw = fn(args or {}, ctx)
+        if private and isinstance(raw, ToolResult):
+            # 只有可信宿主自验的私有分支可以把结构化回执原样带回；
+            # 普通工具的返回值仍走旧收口，不能凭 ToolResult.data 绕过。
+            res = raw
+        else:
+            res = ToolResult(True, _fit_result(raw, ctx))
         src = _taints(name, args or {})
         if src:
             ctx.tainted = src
