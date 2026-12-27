@@ -1,6 +1,6 @@
 # Cortex 执行队列
 
-**这里是执行顺序与状态的唯一正本。仅 A01 进行中，限基线复核，尚未准入实现。** 先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
+**这里是执行顺序与状态的唯一正本。仅 A01 进行中，已准入，待实施。** 先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
 
 ## 如何开始
 
@@ -21,7 +21,7 @@
 |---|---|---|---|---|---|---|
 | SC01 | D01、SC28-止重发 | 测试 | 验证 | 入口 | [七项历史请求](tests/test_service_readiness.py)与分派、声明差异，回退点 `74a9f33` | [已验 · 5202efb](STATE.md#sc01-路由与声明基线) |
 | M01 | SC01 | 测试 | 验证 | 评测 | 冻结 G0 题目、预算和双入口问候工具差异，回退点 `32c240c` | [已验 · 73d8fd5](STATE.md#m01-g0-冻结与双入口工具基线) |
-| A01 | M01 | 门禁 | 必要 | 门禁 | 纠正旧禁名，保持新层边界。基点与回退点 `bc48f28`。按用户 2026-12-27 开工授权及已复核方案，准入后仅由豆包 CLI DeepSeek V4.1 Flash 最大档在从登记提交创建的隔离副本 `a01-impl` 修改 `scripts/check_constitution.py` 和 `tests/test_service_readiness.py` | 进行中 · 基线复核中（Python 3.9.6 诊断环境门禁退出 1，五组收集均退出 2），实现阻断 |
+| A01 | M01 | 门禁 | 必要 | 门禁 | 纠正旧禁名，保持新层边界。基点与回退点 `bc48f28`。按用户 2026-12-27 开工授权及已复核方案，仅由豆包 CLI DeepSeek V4.1 Flash 最大档在从登记提交创建的隔离副本 `a01-impl` 修改 `scripts/check_constitution.py` 和 `tests/test_service_readiness.py` | 进行中 · 已准入，待实施（首次登记 `2050e97`。Python 3.12.13 基线复核通过，G5 有 47 项平台跳过待核，未签发验收） |
 | T17 | A01 | 测试 | 验证 | 子任务 | 固定空交集和授权模板对照 | 待办 |
 | A07 | T17、SC17-止写 | 运行 | 必要 | 工具 | 巡检无隐写，验证纯读或拒绝 | 待办 |
 | A08 | A07 | 运行 | 必要 | 审批 | 只读不入队，授权入队仅一次 | 待办 |
