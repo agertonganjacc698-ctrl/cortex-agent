@@ -16,6 +16,8 @@
 | 子片 | 文件上限 | 正反验收 | 复测与失败处理 |
 |---|---|---|---|
 | SC28-止重发 | `cortex_agent/executor.py`、`tests/test_mcp_write.py` | 按 [SC28 假执行器对照](../tasks/SC28.md) 验证成功去重、发前失败、回执丢失、审计失败、并发和重启。结果未知只回查，禁止换键重发 | G4 及 G7 的未决状态，保留原单并阻断有风险的执行路径 |
+| A01-自验执行（E） | `cortex_agent/agent_tools.py`、`cortex_agent/tools_general.py`、`tests/test_parity_rest.py` | 仅私有入口。可信单一宿主、本次原始批准、实挂工具和同根隔离缺一拒绝。固定绝对解释器与 argv，无 shell、裸跑或挂载回退。保持显式只读行为和工具定义，不给 coder 增权 | [05 自验专项](05_EVALS_AND_MIGRATION.md) 与 G0/G3/G4/G5。回退 E0，旧路径持续封锁 |
+| A01-自验收尾（F） | `cortex_agent/verify.py`、`cortex_agent/agent_loop.py`、`tests/test_reasoning_and_verify.py` | 先静证旧直达断开再接 E。读前限根，保留行为门、静审高危反馈和守卫预算。拒绝、异常、未跑及证据不足均不得宣称通过。核双循环和前后台收尾 | [05 自验专项](05_EVALS_AND_MIGRATION.md) 与 G0/G3/G4/G5。回退 F0，保留 E，继续封锁风险 |
 | A02-轻探活 | `cortex_agent/service.py`、`tests/test_service_readiness.py` | 仅对明确请求就绪判断的调用返回轻量结果。核对本监听器直接响应与回环请求，首次及重复轻探均不加载模型、不建库、不触发索引、巡检或调度。未探测能力标未知。保留旧版完整深检 | G1，恢复原深检，禁止虚报就绪 |
 | A02-调用方 | `cortex_agent/self_manage.py`、`tests/test_self_manage.py`、`tests/test_service_readiness.py` | 用临时回环监听器核实启动前检、等待轮询、免等待和已运行分支实际发出的请求及收到的字段。旧服务兼容返回完整快照须单列。拒绝错身份、重定向、鉴权失败和超时绕过 | G1，恢复旧调用路径，禁止重复启动 |
 
