@@ -1,6 +1,6 @@
 # Cortex 执行队列
 
-**这里是执行顺序与状态的唯一正本。仅登记 A01-自验执行（E）待办，尚未准入编码。A01 阻断，当前无进行中项。T17 尚未启动。** 先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
+**这里是执行顺序与状态的唯一正本。A01-自验执行（E）为唯一进行中项，仅做开工准备，尚未准入编码。A01 阻断。T17 尚未启动。** 先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
 
 ## 如何开始
 
@@ -88,7 +88,7 @@
 | D01 | 首先只读锁定提交、未提交差异和测试覆盖。记录解释器、平台、依赖版本、可复现的基线命令、通过与跳过、已知失败、未覆盖入口及回退点。版本混杂或基线不可复现则阻断对应比较，单列安全风险。不改产品、不安装依赖、不访问真实账户 | [已验](docs/tasks/D01-baseline.md) |
 | F04a | P0 紧随 D01。只读比较原样 Python、最小配置、成熟 Rust 单组件，记录瓶颈、许可、平台、维护成本和否决条件。无证据标未决，保留 Python，不影响止写 | [已验](docs/tasks/F04a-assessment.md) |
 | SC28-止重发 | D01、F04a 后，SC01 前。仅验 [MCP 执行器](docs/tasks/SC28.md) 同一动作重复提交。先用假执行器复现丢回执后同键再发，再验未知只回查、并发及重启不重放。G4 和 G7 执行层证据。保留预演和核账，阻断风险写入 | [已验 · c9733f1](docs/tasks/SC28.md) |
-| A01-自验执行（E） | M01 后，仅验私有执行能力，不接入旧路径。设计基点 `398c02b`，限定合案独审 93 分。每片由一人独占 [08](docs/refactor/08_STAGE_A_TASK_CARDS.md) 所列文件，按 [05](docs/refactor/05_EVALS_AND_MIGRATION.md) 留证 | 待办 · 仅登记。主窗口开工前须核实唯一工程师（豆包 CLI DeepSeek V4.1 Flash max）和授权隔离副本。真实 Linux 环境未证，独测须用 Helium xhigh 新窗口，缺真实正例不得签片 |
+| A01-自验执行（E） | M01 后，仅验私有执行能力，不接入旧路径。设计基点 `398c02b`，限定合案独审 93 分。每片由一人独占 [08](docs/refactor/08_STAGE_A_TASK_CARDS.md) 所列文件，按 [05](docs/refactor/05_EVALS_AND_MIGRATION.md) 留证 | 进行中 · 仅开工准备。本次登记提交为 E0（父提交 `a34724f`）。仅由豆包 CLI DeepSeek V4.1 Flash max 在授权隔离副本 `verify-e-impl` 独占实施。完成补充上游复核并获主窗口明确放行后方可编码。真实 Linux 环境未证，独测须用 Helium xhigh 新窗口，缺真实正例不得签片 |
 | A01-自验收尾（F） | 依赖 E 独验归档。断开旧直达后接入 E，验证双循环与最终输出。沿用 E 的人员核验及独测要求 | 待办 · 仅列依赖，尚未开工登记 |
 | SC17-止写 | T17 后、A07 前。属 SC17 子片，不计入 58 项。仅限 `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py` 和 `tests/test_subagent_roles.py`。阻断子任务隐写，保留授权主线。复跑 G3、迁移共测和 G3–G6 全组。未验不开，复开须经 SC17 正式切换 | 待办 |
 | A02-轻探活 | SC02 后。区分明确请求的就绪检查与完整能力深检。测首次和连续轻探的加载和文件增量，保留旧接口与鉴权。G1 | 待办 |
