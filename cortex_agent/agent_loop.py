@@ -8,10 +8,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import sys
 import time
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -181,6 +183,10 @@ class TurnStatus:
     wrote_code: bool = False       # 本轮是否写过文件（决定收尾前是否走自验证门禁）
     wrote_code_files: bool = False # 本轮是否写过**真正的代码/配置**（行为门禁只认它，文档不算）
     verify_rounds: int = 0         # 已触发的自验证逼修复轮数
+    written_paths: set[str] = field(default_factory=set)
+    verify_results: dict[str, str] = field(default_factory=dict)
+    verify_note: str = ""
+    verify_identity: tuple | None = None
     behavioral_task: bool = False  # UI/输出/行为任务：测试之外还需要运行路径证据
     runtime_validated: bool = False
     behavior_gate_rounds: int = 0
@@ -217,6 +223,8 @@ class TurnStatus:
             ))
             if result.ok and not blocked:
                 self.wrote_code = True
+                self.written_paths.update(_written_paths(args) or [""])
+                self.verify_note = "写入后尚未验证。"
                 if _wrote_code_files(args):
                     self.wrote_code_files = True
                 self.runtime_validated = False
@@ -324,7 +332,7 @@ def _limit_payload(max_steps: int, status: TurnStatus, ctx: ToolContext | None =
         text += "\n未做到：" + ("；".join(incomplete) if incomplete else "无")
         attention = list(getattr(ctx, "progress_attention", []) or [])
         text += "\n注意：" + ("；".join(attention[-5:]) if attention else "任务因工具步数上限中断，不能视为全部完成。")
-    return text
+    return text + ("\n" + status.verify_note if status.verify_note else "")
 
 
 def _append_limit_context(messages: list, text: str) -> None:
@@ -687,10 +695,57 @@ def _write_resume_artifact(ctx: ToolContext, status: TurnStatus, text: str) -> N
         pass
 
 
+def _run_verification(ctx, status, guard, repo, tests, timeout, key, version):
+    """执行只走私有宿主。按内容记下尝试，连回执丢失也不能自动重发。"""
+    from . import agent_tools, tools_general, verify
+
+    argv = ("-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", *tests)
+    args = {"command": shlex.join([sys.executable, *argv])}
+    if key in status.verify_results:
+        _, revoked = tools_general._host_effective_tools(ctx)
+        return status.verify_results[key] + ("；当前权限已撤回" if revoked else "")
+    blocked = _guard_tool_call(ctx, {"name": "run_tests", "arguments": args}, guard)
+    if blocked:
+        if guard is not None:
+            guard.observe("run_tests", args, False, blocked.text)
+        return blocked.text
+    if status.verify_rounds >= _VERIFY_CAP:
+        return "已达自验轮次上限，本版未执行"
+    budget = status.budget
+    if budget is None or budget.exhausted() or verify._version(repo) != version:
+        return "预算不足或工作区已变化，未执行"
+    def still_current():
+        # E 已在当前请求中锁定根版本，不能用审查与审批之间被替换的仓库。
+        scope = tools_general._host_scope_peek()
+        return not budget.exhausted() and scope is not None and scope.binding["root_version"] == version
+
+    status.verify_results[key] = "自验回执异常，状态未知，勿重试"
+    try:
+        result = agent_tools._host_execute_verified_tests(
+            ctx, root=str(repo), interpreter=sys.executable, argv=argv,
+            timeout=timeout, deadline=time.time() + timeout, budget=budget, budget_check=still_current)
+        data = result.data or {}
+        if data.get("budget_charged") is True:
+            status.tool_calls += 1  # 配额已由宿主原子记账
+        state, rc = data.get("status"), data.get("returncode")
+        if state == "exited" and type(rc) is int:
+            note = ("命令失败" if rc else "命令已退出") + f"（退出码 {rc}），测试结果未验证"
+        else:
+            note = {"rejected": "执行被拒绝", "cancelled": "执行已取消",
+                    "timeout": "执行超时", "error": "执行异常"}.get(state, "执行状态未知")
+            reason = data.get("reason")
+            if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_]{1,80}", reason):
+                note += f"（{reason}）"
+        status.verify_results[key] = note
+        return note
+    finally:
+        if guard is not None:
+            guard.observe("run_tests", args, False, status.verify_results[key])
+
+
 def _verify_gate_feedback(ctx: ToolContext, status: TurnStatus,
-                          narrate: Callable[[str], None]) -> str | None:
-    """本轮写过源码且模型想收尾时，跑完成前自验证门禁。返回注回文本(未通过)或 None(放行)。
-    非代码轮/非 git 仓/门禁关/已达上限 → None。异常一律放行，绝不因门禁卡死主流程。"""
+                          narrate: Callable[[str], None], guard=None) -> str | None:
+    """反馈轮数只限制重写，最终答复始终保留自验状态。"""
     if not status.wrote_code:
         return None
     if (status.behavioral_task and status.wrote_code_files
@@ -702,22 +757,27 @@ def _verify_gate_feedback(ctx: ToolContext, status: TurnStatus,
             " 这是界面/输出/交互类任务。测试通过不等于目标行为已生效；"
             "请用 run_command 或 run_python 验证真实运行路径（至少运行一个最小可执行场景）并核对关键输出，再给最终结论。"
         )
-    if status.verify_rounds >= _VERIFY_CAP:
-        return None
-    if not config.get_setting("verify_before_done", True):
-        return None
+    from . import verify
+    previous = status.verify_note
     try:
-        from . import verify
-        res = verify.gate(getattr(ctx, "workspace", "") or ".",
+        if not config.get_setting("verify_before_done", True):
+            status.verify_note = "已关闭自验，写入后未验证。"
+            return None
+
+        def execute(*args):
+            return _run_verification(ctx, status, guard, *args)
+
+        res = verify.gate(ctx.workspace, ctx=ctx, execute=execute, turn=status,
                           run_tests=bool(config.get_setting("verify_run_tests", True)),
                           timeout=int(config.get_setting("verify_test_timeout", 120)))
-    except Exception:   # noqa: BLE001
-        return None
-    if res.get("ok"):
+        status.verify_note = "" if res["ok"] else res["feedback"] or "自验未验证。"
+    except Exception:
+        status.verify_note = transcript.gate_text(transcript.VERIFY_GATE, "，自验异常，未验证。")
+    if not status.verify_note or previous == status.verify_note or status.verify_rounds >= _VERIFY_CAP:
         return None
     status.verify_rounds += 1
     narrate(ui.message("warn", "完成前自验证未通过，先修复再收尾。"))
-    return res.get("feedback") or None
+    return status.verify_note
 
 
 _CRITIQUE_CAP = 1          # 最多逼修正几轮。自查是帮手不是关卡，绝不因为它把一轮耗光。
@@ -1320,10 +1380,15 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
         tool_calls = msg.get("tool_calls") or []
         if not tool_calls:
             content = msg.get("content", "") or ""
-            messages.append({"role": "assistant", "content": content})
+            if not status.wrote_code:
+                messages.append({"role": "assistant", "content": content})
             if _drain_background(ctx, messages, narrate, guard, wait=True):
                 continue
-            fb = _verify_gate_feedback(ctx, status, narrate)
+            if ctx.cancel_check and ctx.cancel_check():
+                raise KeyboardInterrupt
+            fb = _verify_gate_feedback(ctx, status, narrate, guard)
+            if status.wrote_code and ctx.cancel_check and ctx.cancel_check():
+                raise KeyboardInterrupt
             if fb is None:
                 fb = _progress_gate_feedback(ctx, narrate)
             if fb is None:
@@ -1335,10 +1400,15 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
             if fb is not None:
                 messages.append({"role": "user", "content": fb})
                 continue
-            content = _finalize_citations(ctx, content)
-            messages[-1]["content"] = content
+            content = status.verify_note or _finalize_citations(ctx, content)
+            if status.wrote_code:
+                if ctx.cancel_check and ctx.cancel_check():
+                    raise KeyboardInterrupt
+                messages.append({"role": "assistant", "content": content})
+            else:
+                messages[-1]["content"] = content
             return content
-        _append_tool_call_msg(messages, msg.get("content"), tool_calls)
+        _append_tool_call_msg(messages, None if status.wrote_code else msg.get("content"), tool_calls)
         _dispatch_tool_calls(ctx, messages, status, tool_calls, step_idx, max_steps, narrate,
                              guard=guard)
         silent_steps = 0 if str(msg.get("content") or "").strip() else silent_steps + 1
@@ -1362,8 +1432,7 @@ def _drain_background(ctx: ToolContext, messages: list, narrate: Callable[[str],
         narrate(ui.message("info", "等后台子 agent 回来…"))
         bg_agents.wait_any(session, getattr(ctx, "cancel_check", None) or (lambda: False))
     notes = bg_agents.collect(session)
-    if not wait:
-        notes += tools_general.finished_background(ctx)
+    notes += tools_general.finished_background(ctx)
     if not notes:
         return False
     messages.append({"role": "user", "content": transcript.gate_text(
@@ -1506,7 +1575,7 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             # 最后一格：跑完这一步就没了，且预算还没用完 —— 记成撞天花板，
             # 免得收尾文案把它说成"步数上限"并给出一条没用的建议。
             turn_budget.mark_ceiling()
-        if cancel_check():
+        if cancel_check() or (status.wrote_code and ctx.cancel_check and ctx.cancel_check()):
             raise KeyboardInterrupt
         _maybe_compact(messages, provider, step_idx, narrate, ctx, status)
         status.before_model_step(step_idx, narrate)
@@ -1514,7 +1583,7 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
         printed_any = False
         draft_open = False
         buffered_text: list[str] = []
-        defer_text = bool(
+        defer_text = status.wrote_code or bool(
             (
                 getattr(ctx, "progress_required", False)
                 and not getattr(ctx, "progress_final", {})
@@ -1545,14 +1614,25 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
         tool_calls = final.get("tool_calls") or []
         if not tool_calls:
             content = final.get("content", "") or ""
-            messages.append({"role": "assistant", "content": content})
+            if not status.wrote_code:
+                messages.append({"role": "assistant", "content": content})
             gate = ""
             if _drain_background(ctx, messages, narrate, guard, wait=True):
                 superseded_by = "background"
                 continue
-            fb = _verify_gate_feedback(ctx, status, narrate)
+            if (ctx.cancel_check and ctx.cancel_check()) or (status.wrote_code and cancel_check()):
+                raise KeyboardInterrupt
+            fb = _verify_gate_feedback(ctx, status, narrate, guard)
             if fb is not None:
                 gate = "verify"
+                if on_answer_reset is not None:
+                    try:
+                        on_answer_reset("gate:verify")
+                    except Exception:
+                        pass
+                rendered_any = False
+            if status.wrote_code and (cancel_check() or (ctx.cancel_check and ctx.cancel_check())):
+                raise KeyboardInterrupt
             if fb is None:
                 fb = _progress_gate_feedback(ctx, narrate)
                 if fb is not None:
@@ -1574,11 +1654,17 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
                 # 门禁要求的是**整篇重写**，所以刚吐出去的那一稿到此作废。
                 superseded_by = f"gate:{gate}"
                 continue
-            content = _finalize_citations(ctx, content)
-            messages[-1]["content"] = content
+            content = status.verify_note or _finalize_citations(ctx, content)
+            if status.wrote_code:
+                if cancel_check() or (ctx.cancel_check and ctx.cancel_check()):
+                    raise KeyboardInterrupt
+                messages.append({"role": "assistant", "content": content})
+            else:
+                messages[-1]["content"] = content
             if defer_text and content:
                 _render_text(content)
-                render("\n")
+                if not status.wrote_code:
+                    render("\n")
             # 收尾前最后看一眼收件箱。模型正要收工的那一刻恰恰是用户最常补话的
             # 时刻（"等等，顺便把 X 也改了"）—— 这里不看，那句话就要等到下一轮，
             # 而用户明明是在这一轮还没结束时说的。
@@ -1594,11 +1680,12 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             return {"text": content, "usage": total_usage}
         if cancel_check():
             raise KeyboardInterrupt
+        preamble = "" if status.wrote_code else final.get("content") or ""
         _emit_safe(emit, stream_json.assistant_event(
-            getattr(ctx, "session_id", ""), final.get("content") or "", tool_calls))
+            getattr(ctx, "session_id", ""), preamble, tool_calls))
         # 这一步的正文是"工具前的开场白"。它不是答案，等下一稿开始时该让位。
         superseded_by = "tool_call"
-        _append_tool_call_msg(messages, final.get("content"), tool_calls)
+        _append_tool_call_msg(messages, preamble, tool_calls)
         _dispatch_tool_calls(ctx, messages, status, tool_calls, step_idx, max_steps, narrate,
                              emit=emit, guard=guard)
         # 这一步到底说没说话，看模型这一步的正文 —— 不看 printed_any：带引证的轮次
@@ -1607,4 +1694,7 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
         if _nudge_progress_narration(ctx, messages, silent_steps):
             silent_steps = 0
     text = _finalize_limit(ctx, messages, status, max_steps, extra_payload={"usage": total_usage})
+    if status.wrote_code:
+        _render_text(text)
+        _emit_safe(emit, stream_json.assistant_event(ctx.session_id, text, []))
     return {"text": text, "usage": total_usage}
