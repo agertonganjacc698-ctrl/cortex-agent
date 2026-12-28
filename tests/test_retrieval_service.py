@@ -617,9 +617,13 @@ class _ServiceStreamProvider:
 class _ServiceTaskContinueProvider:
     def __init__(self):
         self.calls = 0
+        self.visible = []
+        self.replies = {}
 
     def chat(self, messages, tools=None, temperature=0.3, timeout=120.0):
         self.calls += 1
+        self.visible.append({tool["function"]["name"] for tool in tools or []})
+        self.replies.update({m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"})
         if self.calls == 1:
             assert "继续 Cortex 长任务" in messages[-1]["content"]
             return {
@@ -715,9 +719,13 @@ def test_service_chat_stream_with_fake_provider(cortex_home):
     assert events[-1][0] == "final"
 
 
-def test_service_task_continue_runs_agent_and_updates_task(cortex_home):
+def test_service_task_continue_runs_agent_and_updates_task(cortex_home, monkeypatch):
+    from functools import partial
+
     from cortex_agent import service, task_runner
 
+    allowed = frozenset({"task_read", "task_step"})
+    monkeypatch.setattr(service, "ToolContext", partial(service.ToolContext, allowed_tools=allowed))
     task = task_runner.create("Continue via service", steps=["inspect", "finish"])
     task_runner.start_next(task["id"])
     task_runner.record_interruption(
@@ -727,16 +735,34 @@ def test_service_task_continue_runs_agent_and_updates_task(cortex_home):
         state={"session_id": "svc-resume", "max_steps": 1, "tool_calls": 1},
     )
 
+    provider = _ServiceTaskContinueProvider()
     result = service.task_continue(
         task["id"],
         {"max_steps": 5, "persist": False},
-        provider=_ServiceTaskContinueProvider(),
+        provider=provider,
     )
 
     assert result["ok"] is True
+    assert provider.visible and all(names == allowed for names in provider.visible)
+    assert task["id"] in provider.replies["task-read"]
     assert result["chat"]["text"] == "任务已继续并更新步骤"
     assert result["task"]["steps"][0]["status"] == "completed"
     assert any(m["role"] == "tool" for m in result["chat"]["messages"])
+
+
+def test_service_task_continue_denies_ungranted_task_tools(cortex_home):
+    from cortex_agent import service, task_runner
+
+    task = task_runner.create("Continue without grants", steps=["inspect"])
+    provider = _ServiceTaskContinueProvider()
+    service.task_continue(task["id"], {"max_steps": 5, "persist": False}, provider=provider)
+
+    assert provider.visible and all(names.isdisjoint({"task_read", "task_step"}) for names in provider.visible)
+    assert "不能用 task_read" in provider.replies["task-read"]
+    assert "不能用 task_step" in provider.replies["task-step"]
+    saved = task_runner.load(task["id"])
+    assert saved["status"] == "in_progress"
+    assert saved["steps"][0]["status"] == "in_progress"
 
 
 def test_service_task_continue_does_not_unblock_without_model(cortex_home, monkeypatch):
