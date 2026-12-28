@@ -17,3 +17,4 @@
 |---|---|
 | 本地与 CI 全量测试 | `python -m pytest -q` 按 [testpaths](pyproject.toml) 收集，[根目录钩子](conftest.py) 在筛选前检查两套用例均非空，见[收集回归](tests/test_pytest_collection.py) |
 | 测试与评测副作用 | [pytest 隔离与回收](conftest.py)、[产品评测临时报告](tests/test_evals.py)、[构建缺依赖时不写入](tests/test_build_standalone.py) |
+| Python 行内豁免 | [`python scripts/check_suppressions.py`](scripts/check_suppressions.py) 对照 Git 基线查增量、同行原因、期限和批准人字段。审批真实性由人核对。见[回归](tests/test_suppressions.py) |
