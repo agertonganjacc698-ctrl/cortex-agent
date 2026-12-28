@@ -98,15 +98,30 @@ def _route_gaps(implemented, declared):
     return missing, implemented - declared
 
 
+@contextmanager
+def _api_server():
+    with service.make_server("127.0.0.1", 0, api_token=TOKEN) as server:
+        task = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        task.start()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+        try:
+            yield conn
+        finally:
+            conn.close()
+            server.shutdown()
+            task.join(2)
+
+
 def test_dispatch_and_manifest_baseline(monkeypatch):
     monkeypatch.setattr(service.retrieval, "capabilities", lambda: {})
     declared = {_route(e["method"], e["path"]) for e in service.manifest()["endpoints"]}
     implemented = _dispatch_routes()
     missing, unlisted = _route_gaps(implemented, declared)
     assert not missing
-    # SC02 may close gaps. Replay the historical omissions separately from today's manifest.
+    # SC02 closes the implemented historical omissions; only other historical gaps may stay unlisted.
     historical = HISTORICAL_REQUESTS.keys() | OTHER_HISTORICAL_GAPS
-    assert unlisted <= historical
+    assert HISTORICAL_REQUESTS.keys() <= declared
+    assert unlisted <= OTHER_HISTORICAL_GAPS
     assert _route_gaps(implemented, declared - historical) == (set(), historical)
 
 
@@ -135,19 +150,37 @@ def test_historical_http_dispatch(monkeypatch, method, template):
     leaf = Mock(return_value=payload)
     monkeypatch.setattr(module, name, leaf)
     headers = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"}
-    with service.make_server("127.0.0.1", 0, api_token=TOKEN) as server:
-        task = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
-        task.start()
-        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
-        try:
-            conn.request(method, template.format(id="sc01") + "?from=0", body, headers)
-            reply = conn.getresponse()
-            assert (reply.status, json.loads(reply.read())) == (status, expected)
-            leaf.assert_called_once_with(*args)
-        finally:
-            conn.close()
-            server.shutdown()
-            task.join(2)
+    with _api_server() as conn:
+        conn.request(method, template.format(id="sc01") + "?from=0", body, headers)
+        reply = conn.getresponse()
+        assert (reply.status, json.loads(reply.read())) == (status, expected)
+        leaf.assert_called_once_with(*args)
+
+
+def test_delete_rejects_multi_segment_session_path(monkeypatch):
+    leaf = Mock(return_value={"ok": True})
+    monkeypatch.setattr(service, "chat_session_delete", leaf)
+    with _api_server() as conn:
+        conn.request("DELETE", "/v1/chat/sessions/sc02/live?from=0",
+                     headers={"Authorization": "Bearer " + TOKEN})
+        reply = conn.getresponse()
+        assert (reply.status, json.loads(reply.read())) == (
+            404, {"ok": False, "error": "not_found", "path": "/v1/chat/sessions/sc02/live"})
+        leaf.assert_not_called()
+
+
+@pytest.mark.parametrize("method,template", HISTORICAL_REQUESTS)
+def test_historical_http_requires_authorization(monkeypatch, method, template):
+    module, name, args = HISTORICAL_REQUESTS[method, template]
+    leaf = Mock(side_effect=AssertionError("unauthorized request reached handler"))
+    monkeypatch.setattr(module, name, leaf)
+    body = json.dumps(args[0]) if method == "POST" else None
+    with _api_server() as conn:
+        conn.request(method, template.format(id="sc01"), body,
+                     {"Content-Type": "application/json"})
+        reply = conn.getresponse()
+        assert (reply.status, json.loads(reply.read())) == (401, {"ok": False, "error": "unauthorized"})
+        leaf.assert_not_called()
 
 
 @contextmanager

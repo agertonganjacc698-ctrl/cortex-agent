@@ -301,6 +301,8 @@ def manifest() -> dict[str, Any]:
             {"method": "POST", "path": "/v1/model/configure", "description": "configure the active cortex model without returning secrets"},
             {"method": "GET", "path": "/v1/config/vision", "description": "vision fallback chain status (tier 1 main brain / 2 sidecar / 3 local CV)"},
             {"method": "POST", "path": "/v1/config/vision", "description": "configure the tier-2 sidecar vision model without returning secrets"},
+            {"method": "GET", "path": "/v1/config/search", "description": "web search provider status without secrets"},
+            {"method": "POST", "path": "/v1/config/search", "description": "configure the web search provider without returning secrets"},
             {"method": "GET", "path": "/v1/config/feishu", "description": "Feishu setup state for the KLIEOP wizard (no secrets); ?probe=1 verifies live"},
             {"method": "POST", "path": "/v1/config/feishu", "description": "configure Feishu credentials, target chat, and approval whitelist"},
             {"method": "POST", "path": "/v1/config/feishu/action", "description": "wizard helpers: test / chats / members / patrol"},
@@ -320,12 +322,17 @@ def manifest() -> dict[str, Any]:
             {"method": "POST", "path": "/v1/chat/sessions", "description": "create an embedded chat session"},
             {"method": "POST", "path": "/v1/chat/sessions/import", "description": "seed a chat session without an LLM turn (if_absent=true prevents overwrites)"},
             {"method": "GET", "path": "/v1/chat/sessions/{id}", "description": "load embedded chat session"},
+            {"method": "DELETE", "path": "/v1/chat/sessions/{id}", "description": "delete an embedded chat session"},
+            {"method": "GET", "path": "/v1/chat/sessions/{id}/live", "description": "follow a live chat turn as server-sent events"},
             {"method": "POST", "path": "/v1/chat", "description": "run one read-only embedded agent turn"},
             {"method": "POST", "path": "/v1/chat/stream", "description": "run one read-only embedded agent turn as server-sent events"},
             {"method": "POST", "path": "/v1/chat/inject", "description": "append a follow-up instruction into the turn that is currently running"},
             {"method": "POST", "path": "/v1/chat/question", "description": "answer an ask_user_question option card"},
             {"method": "POST", "path": "/v1/chat/cancel", "description": "really stop the turn that is running (stops spending tokens)"},
             {"method": "GET", "path": "/v1/chat/live-sessions", "description": "session ids that have a turn running right now"},
+            {"method": "GET", "path": "/v1/chat/permissions/pending", "description": "pending remote permission requests"},
+            {"method": "POST", "path": "/v1/chat/permission", "description": "resolve a pending remote permission request"},
+            {"method": "POST", "path": "/v1/chat/rewind", "description": "rewind an embedded chat session"},
             {"method": "GET", "path": "/v1/skills", "description": "list active built-in and user skills"},
             {"method": "GET", "path": "/v1/skills/search", "description": "search active skills"},
             {"method": "GET", "path": "/v1/skills/{id}", "description": "load skill detail"},
@@ -3581,12 +3588,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(404, {"ok": False, "error": str(exc)})
             return
         if parsed.path.startswith("/v1/chat/sessions/"):
-            session_id = parsed.path.rsplit("/", 1)[-1]
-            try:
-                self._json(200, chat_session_delete(session_id))
-            except FileNotFoundError as exc:
-                self._json(404, {"ok": False, "error": str(exc)})
-            return
+            session_id = parsed.path[len("/v1/chat/sessions/"):]
+            if session_id and "/" not in session_id:
+                try:
+                    self._json(200, chat_session_delete(session_id))
+                except FileNotFoundError as exc:
+                    self._json(404, {"ok": False, "error": str(exc)})
+                return
         self._json(404, {"ok": False, "error": "not_found", "path": parsed.path})
 
     def _read_json(self, *, strict: bool = False) -> dict[str, Any]:
