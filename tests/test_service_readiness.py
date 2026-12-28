@@ -183,6 +183,67 @@ def test_historical_http_requires_authorization(monkeypatch, method, template):
         leaf.assert_not_called()
 
 
+@pytest.fixture
+def deep_health_forbidden(monkeypatch):
+    def fail(*args, **kwargs):
+        pytest.fail("light readiness touched deep health or side effects")
+
+    for target, name in (
+        (service, "health"),
+        (service.config, "get_model_config"),
+        (service.model_health, "status"),
+        (service.knowledge, "list_cards"),
+        (service.knowledge, "list_user_cards"),
+        (service.retrieval, "capabilities"),
+        (service, "_vision_chain_status"),
+        (service.memory, "sync_markdown_index"),
+        (service.memory, "maybe_prune_episodes"),
+    ):
+        monkeypatch.setattr(target, name, fail)
+    return fail
+
+
+@pytest.mark.parametrize("path", ["/health?ready=1", "/v1/health?ready=1"])
+def test_ready_probe_is_lightweight_first_and_repeated(deep_health_forbidden, path):
+    headers = {"Authorization": "Bearer " + TOKEN}
+    with _api_server() as conn:
+        for _ in range(2):
+            conn.request("GET", path, headers=headers)
+            reply = conn.getresponse()
+            body = json.loads(reply.read())
+            assert reply.status == 200
+            assert (body["ok"], body["name"], body["version"], body["ready"]) == (
+                True, "cortex-agent", service.__version__, True)
+            assert body["capabilities"] == "unknown"
+            conn.close()
+
+
+def test_ready_probe_requires_explicit_ready_one(monkeypatch, deep_health_forbidden):
+    deep = Mock(return_value={"ok": True, "deep": True})
+    monkeypatch.setattr(service, "health", deep)
+    monkeypatch.setattr(service, "ready_health", deep_health_forbidden)
+    paths = ("/health", "/v1/health", "/health?ready=true")
+    headers = {"Authorization": "Bearer " + TOKEN}
+    with _api_server() as conn:
+        for path in paths:
+            conn.request("GET", path, headers=headers)
+            reply = conn.getresponse()
+            assert (reply.status, json.loads(reply.read())) == (200, {"ok": True, "deep": True})
+            conn.close()
+    assert deep.call_count == len(paths)
+
+
+@pytest.mark.parametrize("path", ["/health?ready=1", "/v1/health?ready=1"])
+def test_ready_probe_requires_authorization(monkeypatch, deep_health_forbidden, path):
+    monkeypatch.setattr(service, "ready_health", deep_health_forbidden)
+    with _api_server() as conn:
+        for headers in ({}, {"Authorization": "Bearer wrong"}):
+            conn.request("GET", path, headers=headers)
+            reply = conn.getresponse()
+            assert (reply.status, json.loads(reply.read())) == (401, {"ok": False, "error": "unauthorized"})
+            conn.close()
+
+
 @contextmanager
 def endpoint(redirect=None):
     hits = []
@@ -401,8 +462,8 @@ def test_stop_timeout_uses_single_deadline(monkeypatch):
         assert signals == [42]
 
 
-def test_http_controls_use_authenticated_listener_without_touching_other_processes(monkeypatch):
-    monkeypatch.setattr(service, "health", lambda: {"ok": True})  # legacy response without name
+def test_http_controls_use_authenticated_listener_without_touching_other_processes(
+        monkeypatch, deep_health_forbidden):
     monkeypatch.setattr(sm, "_probe_health", lambda *a, **kw: {"ok": False, "reachable": True, "error": "http_401"})
     with service.make_server("127.0.0.1", 0, api_token=TOKEN) as server:
         task = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
@@ -422,6 +483,7 @@ def test_http_controls_use_authenticated_listener_without_touching_other_process
             status, data = post("start")
             assert status == 200 and data["result"]["already_running"]
             assert data["result"]["service"]["port"] == server.server_port
+            assert data["result"]["service"]["health"]["ready"] is True
             assert TOKEN not in repr(data)
             assert post("stop")[1]["ok"] is False  # embedded listener
             assert task.is_alive()

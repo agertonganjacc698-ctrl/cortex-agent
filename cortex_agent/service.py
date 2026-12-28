@@ -227,6 +227,22 @@ def health() -> dict[str, Any]:
     }
 
 
+def ready_health() -> dict[str, Any]:
+    """轻探活：只证明 HTTP 监听器在监听，不读模型、知识库、索引或后台状态。"""
+    return {
+        "ok": True,
+        "name": "cortex-agent",
+        "version": __version__,
+        "ready": True,
+        "capabilities": "unknown",
+        "model": "unknown",
+        "model_health": "unknown",
+        "knowledge": "unknown",
+        "retrieval": "unknown",
+        "vision_chain": "unknown",
+    }
+
+
 def _vision_chain_status() -> dict[str, Any]:
     """/health 里的视觉链快照。绝不能因为它出错而让整个 /health 挂掉——
     ops 的自动启动、状态卡、模型同步全靠 /health 活着。"""
@@ -1117,7 +1133,8 @@ def _management_port(body: dict[str, Any], default: int = DEFAULT_PORT) -> int |
 
 
 def system_service_status(payload: dict[str, Any] | None = None, *,
-                          listener: tuple[str, int] | None = None) -> dict[str, Any]:
+                          listener: tuple[str, int] | None = None,
+                          ready_only: bool = False) -> dict[str, Any]:
     body = payload or {}
     host = str(body.get("host") or (listener[0] if listener else DEFAULT_HOST))
     port = _management_port(body, listener[1] if listener else DEFAULT_PORT)
@@ -1129,7 +1146,7 @@ def system_service_status(payload: dict[str, Any] | None = None, *,
     own = listener is not None and _matches_listener(body, listener)
     state = self_manage.service_status(host, port, probe=probe and not own)
     if own and probe:
-        snapshot = health()
+        snapshot = ready_health() if ready_only else health()
         ready = snapshot.get("ok") is True
         state.update(health=snapshot, health_running=ready, running=ready or state["pid_running"])
     return {"ok": True, "service": state}
@@ -1154,7 +1171,7 @@ def system_service_start(payload: dict[str, Any], *,
     if listener and port == listener[1]:
         if not _matches_listener(payload, listener):
             return {"ok": False, "error": "listener_mismatch"}
-        state = system_service_status(listener=listener)["service"]
+        state = system_service_status(listener=listener, ready_only=True)["service"]
         ready = state["health_running"]
         return {"ok": ready, "result": {"ok": ready, "already_running": True, "service": state}}
     result = self_manage.service_start(
@@ -2899,7 +2916,7 @@ class _Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         if parsed.path in ("/health", "/v1/health"):
-            self._json(200, health())
+            self._json(200, ready_health() if _first(qs, "ready") == "1" else health())
             return
         if parsed.path == "/v1/manifest":
             self._json(200, manifest())
