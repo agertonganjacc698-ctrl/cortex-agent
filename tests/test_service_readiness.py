@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
+import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -429,3 +430,18 @@ def test_cli_owns_only_its_listener_and_stops_worker_event(monkeypatch):
     service.run()
     assert actions == [True, "closed", False, "closed"]
     assert all(event.is_set() for event in worker_events)
+
+
+@pytest.mark.parametrize("skip, expected", [(False, 1), (True, 0)])
+def test_constitution_without_evals_never_claims_test_success(tmp_path, monkeypatch, capsys, skip, expected):
+    from scripts import check_constitution
+
+    args = ["check_constitution.py", "--root", str(tmp_path)]
+    if skip:
+        args.append("--skip-tests")
+    monkeypatch.setattr(sys, "argv", args)
+    assert check_constitution.main() == expected
+    out = capsys.readouterr().out
+    assert ("仅静态检查" if skip else "缺少 cortex_agent/evals") in out
+    assert "[PASS] cortex_agent/evals" not in out
+    assert "ALL GREEN" not in out
