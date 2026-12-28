@@ -223,7 +223,7 @@ def worth_compacting(messages: list[dict], keep_recent: Optional[int] = None) ->
 
 def compact(messages: list[dict], provider, *, keep_system: bool = True,
             keep_recent: Optional[int] = None, extra_note: str = "",
-            return_usage: bool = False):
+            return_usage: bool = False, purpose: Optional[str] = None):
     """把旧历史压成摘要、保留最近 keep_recent 条消息原文（在 tool 配对边界切分）。
     返回 (新消息列表, 摘要文本)。失败则原样返回。
     新列表 = [system?, {user: 摘要}, {assistant: 确认}] + 最近原文。keep_recent=0 即旧行为全量摘要。
@@ -232,7 +232,10 @@ def compact(messages: list[dict], provider, *, keep_system: bool = True,
     会走样，而"计划到第几步了"是状态，压一次就该原样过一次，不能交给模型复述。
 
     return_usage=True 时返回 (新消息列表, 摘要, 用量估算) 三元组 —— 压缩是**运行时自己
-    发起**的一次模型调用，钱是真花的，成本闸不能把它漏在外面。默认 False，老调用方不变。"""
+    发起**的一次模型调用，钱是真花的，成本闸不能把它漏在外面。默认 False，老调用方不变。
+
+    purpose：本次压缩的用途。不传时仍把摘要原样单参交给 reflect_summary_async，
+    由后者默认拒绝；显式受限用途在这里直接拦掉，不触碰异步反思。"""
 
     def _out(msgs, summary, usage=None):
         return (msgs, summary, usage or {}) if return_usage else (msgs, summary)
@@ -264,7 +267,12 @@ def compact(messages: list[dict], provider, *, keep_system: bool = True,
     # 喂一遍模型 —— 同一段对话没必要付两次钱，而且摘要本身已经提炼过。
     try:
         from . import memory_reflect
-        memory_reflect.reflect_summary_async(summary.strip())
+        # 未标用途时保持原样单参调用，由 reflect_summary_async 默认拒绝；
+        # 显式受限用途在压缩处就拦住；只有显式授权用途才把用途传下去。
+        if purpose is None:
+            memory_reflect.reflect_summary_async(summary.strip())
+        elif memory_reflect._is_authorized_purpose(purpose):
+            memory_reflect.reflect_summary_async(summary.strip(), purpose=purpose)
     except Exception:  # noqa: BLE001 —— 记忆是锦上添花，压缩绝不能因它失败
         pass
     return _out(new, summary.strip(), {"prompt_tokens": int(_est_text(text)),

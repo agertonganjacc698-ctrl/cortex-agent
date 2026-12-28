@@ -55,6 +55,18 @@ _LAST_TS_KEY = "memory_last_reflect_ts"
 # 让节流永远失效。
 _LAST_RUN_KEY = "memory_last_reflect_run_ts"
 
+# 写个人记忆的用途闸：定时 / 批处理 / 未标用途（None、空串或任何未知值）一律拒绝。
+# 只有明确属于个人轮末（maybe_reflect_async 默认）或人工整理的用途才放行；
+# 两个异步入口共用这一判据，拒绝早于起线程、拿锁、调模型和落盘。
+PURPOSE_PERSONAL = "personal"
+PURPOSE_MANUAL = "manual"
+_AUTHORIZED_PURPOSES = frozenset({PURPOSE_PERSONAL, PURPOSE_MANUAL})
+
+
+def _is_authorized_purpose(purpose: Optional[str]) -> bool:
+    return isinstance(purpose, str) and purpose in _AUTHORIZED_PURPOSES
+
+
 _SYS = """你是一个记忆巩固器。输入是一段时间内的零散经历（对话片段、决策、巡检记录），
 你的任务是从中提炼出**值得长期记住的规律与结论**，写进分类记忆。
 
@@ -409,8 +421,13 @@ def is_running() -> bool:
     return _RUNNING
 
 
-def maybe_reflect_async(*, on_done=None, force: bool = False) -> bool:
+def maybe_reflect_async(*, on_done=None, force: bool = False,
+                        purpose: str = PURPOSE_PERSONAL) -> bool:
     """够门槛就在后台跑一次反思。返回是否真的起了线程。
+
+    purpose 由调用方显式声明：轮末默认已由上游判为个人；人工整理传
+    PURPOSE_MANUAL 或 force=True。非授权用途（定时、批处理等）最先被拒，
+    早于线程、锁、模型、落盘，force 也不能越过用途闸。
 
     三层互斥，缺一不可：
       1. `_RUNNING`  —— 同一进程内两轮挨得近，别起两个线程；
@@ -422,6 +439,8 @@ def maybe_reflect_async(*, on_done=None, force: bool = False) -> bool:
     """
     global _RUNNING
     try:
+        if not _is_authorized_purpose(purpose):
+            return False
         if _RUNNING or not (force or should_reflect()):
             return False
         with _RUN_LOCK:
@@ -501,8 +520,14 @@ def reflect_on_text(text: str, provider=None) -> Dict[str, Any]:
     return _apply_ops(data.get("operations"), [])
 
 
-def reflect_summary_async(text: str) -> bool:
-    """压缩收尾时调用：后台把摘要里的结论沉淀下来。绝不阻塞压缩本身。"""
+def reflect_summary_async(text: str, purpose: Optional[str] = None) -> bool:
+    """压缩收尾时调用：后台把摘要里的结论沉淀下来。绝不阻塞压缩本身。
+
+    压缩摘要默认不带个人用途，因此默认拒绝；只有调用方显式传入授权用途
+    才会起线程。拒绝早于配置读取、线程、锁、模型与落盘。
+    """
+    if not _is_authorized_purpose(purpose):
+        return False
     if not (text or "").strip():
         return False
     if not config.get_setting("memory_reflect_on_compact", True):
