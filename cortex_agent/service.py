@@ -23,7 +23,7 @@ from . import (
     progress_reporting, retrieval, routing, security, self_manage, sessions, skills, stream_json,
     task_runner, task_scope, traces, transcript, turn_inbox, workspace,
 )
-from .agent_tools import ToolContext
+from .agent_tools import PUBLIC_SHARED_TOOL_NAMES, ToolContext
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -1784,6 +1784,15 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None) -> dict[str, 
     if payload.get("asin"):
         ctx.asin = str(payload.get("asin") or "")
 
+    tool_route = routing.classify(
+        message,
+        ops_bridge=bool(ctx.ops_bridge),
+        has_attachments=bool(payload.get("images") or payload.get("attachments")
+                             or payload.get("references")),
+    )
+    turn_tools = _restrict_tools(ctx, _tools_for(
+        payload, tool_route, ctx.session_id, str(getattr(ctx, "turn_model", "") or "")))
+
     messages, created_at, turn_base = _chat_messages(message, payload, ctx)
     events: list[dict[str, Any]] = []
 
@@ -1804,8 +1813,7 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None) -> dict[str, 
         # 好好的同一个能力，网页端从来没生效过。
         ctx.provider = provider
         text = agent_loop.run_turn(provider, ctx, messages, max_steps=(_int(payload.get("max_steps"), 0) or None),
-                                   narrate=narrate, tools=_tools_for(payload, session_id=ctx.session_id,
-                                                    model=str(getattr(ctx, "turn_model", "") or "")))
+                                   narrate=narrate, tools=turn_tools)
     except LLMError as exc:
         failure = _model_failure(model_cfg, exc)
         if payload.get("persist", True):
@@ -2029,7 +2037,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # 等收尾再说就晚了 —— 那时候用户已经在等回答，看不看进度条都无所谓了。
     # 组工具清单可能要连 MCP（外部进程/网络），是准备阶段里最容易卡住的一步
     stage("tools", "准备可用工具")
-    turn_tools = _tools_for(payload, route, ctx.session_id, str(getattr(ctx, "turn_model", "") or ""))
+    turn_tools = _restrict_tools(ctx, _tools_for(
+        payload, route, ctx.session_id, str(getattr(ctx, "turn_model", "") or "")))
     send("context", context.snapshot(messages, turn_tools, model_cfg.get("model", "")))
 
     # 自动技能匹配：serve 一直只注入知识证据、不选技能（CLI 会）。开了 auto_skill
@@ -3748,6 +3757,39 @@ def _wants_domain_context(said: str, ctx: Any = None) -> bool:
         return True
     said = str(said or "")
     return _is_amazon_domain(said) or not _looks_like_code_task(said)
+
+
+def _schema_name(schema: Any) -> str:
+    if not isinstance(schema, dict):
+        return ""
+    fn = schema.get("function")
+    return str(fn.get("name") or "") if isinstance(fn, dict) else ""
+
+
+def _restrict_tools(ctx: ToolContext, tools: list | None) -> list:
+    """给两入口共用：候选与内部 ctx.allowed_tools 取交集，并把交集绑回 ctx。
+
+    tools=None 才以 TOOL_SCHEMAS 为候选；ctx.allowed_tools 仅 None 回退公开/共享名单，
+    空集零工具，非集合不可信按空集拒绝；tool_search 始终剔除。
+    """
+    from .agent_tools import TOOL_SCHEMAS
+    candidates = list(TOOL_SCHEMAS if tools is None else tools)
+    raw = getattr(ctx, "allowed_tools", None)
+    if raw is None:
+        allowed = PUBLIC_SHARED_TOOL_NAMES
+    elif isinstance(raw, (set, frozenset)):
+        allowed = frozenset(x for x in raw if isinstance(x, str))
+    else:
+        allowed = frozenset()
+    scoped = []
+    for schema in candidates:
+        name = _schema_name(schema)
+        if name and name != "tool_search" and name in allowed:
+            scoped.append(schema)
+    names = frozenset(n for n in (_schema_name(t) for t in scoped) if n)
+    ctx.allowed_tools = names
+    ctx.live_tools = list(scoped)
+    return scoped
 
 
 def _tools_for(payload: dict[str, Any], route: "routing.Route | None" = None,

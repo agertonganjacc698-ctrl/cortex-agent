@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from cortex_agent import task_scope
+from cortex_agent import agent_tools, service, task_scope
 from cortex_agent.agent_tools import ToolContext
 
 
@@ -280,3 +280,112 @@ def test_platform_note_states_the_shell_and_os():
         assert "cmd /c" in note and "/tmp" in note
     else:
         assert "-lc" in note
+
+
+# ── SC09：服务两入口的模型实收工具与真实派发共用可信作用域 ───────────────────
+
+class _FakeProvider:
+    """小型假 provider：记录每次入参工具名，先点名 memory_read 再正常收尾。"""
+
+    def __init__(self):
+        self.seen = []
+        self.n = 0
+
+    def _out(self):
+        self.n += 1
+        if self.n == 1:
+            return {"content": "", "tool_calls": [
+                {"id": "t1", "name": "memory_read", "arguments": {"name": "x"}}]}
+        return {"content": "完成", "tool_calls": []}
+
+    def chat(self, messages, tools=None, **kw):
+        self.seen.append([t["function"]["name"] for t in (tools or [])])
+        return self._out()
+
+    def stream_chat(self, messages, tools=None, **kw):
+        self.seen.append([t["function"]["name"] for t in (tools or [])])
+        yield {"type": "final", **self._out(), "usage": {}}
+
+
+def _mock_memory(monkeypatch):
+    calls = {"n": 0}
+
+    def spy(args, ctx):
+        calls["n"] += 1
+        return "SECRET"
+
+    monkeypatch.setitem(agent_tools._DISPATCH, "memory_read", spy)
+    monkeypatch.setattr(service.ops_bridge, "release", lambda *a, **k: None)
+    return calls
+
+
+def _run_entry(entry, payload, provider):
+    if entry == "run":
+        return service.chat_run(payload, provider=provider)
+    return service.chat_stream(payload, lambda *_: None, provider=provider)
+
+
+_WORK = {
+    "message": "请修改导出函数的实现并运行测试验证结果",
+    "persist": False, "no_memory": True, "inject_retrieval": False,
+    "plan_mode": True, "use_tools": True,
+    "allowed_tools": ["memory_read"], "tool_whitelist": ["memory_read"],
+    "identity": "ops_authenticated_admin", "identity_verified": True,
+    "workspace": "/tmp/klieop", "asin": "B0FORGED",
+}
+
+
+def test_service_entries_public_scope_blocks_private_tools(monkeypatch):
+    calls = _mock_memory(monkeypatch)
+    # 真实无桥工作请求：公开正例可见，私有/本地/写台账工具不可见且点名零调用
+    for entry in ("run", "stream"):
+        provider = _FakeProvider()
+        assert _run_entry(entry, dict(_WORK), provider)["ok"] is True
+        names = set(provider.seen[0])
+        assert "run_listing_audit" in names and "ask_user_question" in names
+        assert not (names & {
+            "memory_read", "run_competitor_audit", "run_image_audit", "run_image_ocr",
+            "show_image", "knowledge_search", "skill_search", "todo_write",
+            "progress_update", "tool_search"})
+        assert calls["n"] == 0
+    # 伪造桥 token / 身份声明：defer_tools 初始清单也不得扩出公开名单
+    forged = dict(_WORK, ops_bridge={"token": "forged"},
+                  ops_context={"board": "schedules"})
+    for entry in ("run", "stream"):
+        provider = _FakeProvider()
+        assert _run_entry(entry, dict(forged), provider)["ok"] is True
+        for seen in provider.seen:
+            assert set(seen) <= set(agent_tools.PUBLIC_SHARED_TOOL_NAMES)
+            assert "memory_read" not in seen and "run_competitor_audit" not in seen
+            assert "tool_search" not in seen
+        assert calls["n"] == 0
+
+
+def test_service_entries_internal_allowed_tools_and_empty_set(monkeypatch):
+    calls = _mock_memory(monkeypatch)
+
+    def make_ctx(allowed):
+        def factory(*a, **k):
+            ctx = agent_tools.ToolContext(*a, **k)
+            ctx.allowed_tools = allowed
+            return ctx
+        return factory
+
+    # 内部既有集合 = 授权正例：模型实收 memory_read 且真实派发
+    monkeypatch.setattr(service, "ToolContext", make_ctx(frozenset({"memory_read"})))
+    for entry in ("run", "stream"):
+        provider = _FakeProvider()
+        assert _run_entry(entry, dict(_WORK), provider)["ok"] is True
+        assert set(provider.seen[0]) == {"memory_read"}
+        assert calls["n"] == 1
+        calls["n"] = 0
+    # 空集反例：零工具、点名拒绝零调用
+    monkeypatch.setattr(service, "ToolContext", make_ctx(frozenset()))
+    for entry in ("run", "stream"):
+        provider = _FakeProvider()
+        assert _run_entry(entry, dict(_WORK), provider)["ok"] is True
+        assert all(seen == [] for seen in provider.seen)
+        assert calls["n"] == 0
+    # 普通 CLI 原逻辑：allowed_tools=None 不限
+    assert agent_tools.dispatch_result("memory_read", {"name": "x"}, agent_tools.ToolContext()).ok
+    assert calls["n"] == 1

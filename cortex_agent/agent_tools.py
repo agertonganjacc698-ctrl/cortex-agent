@@ -50,7 +50,7 @@ class ToolContext:
     turn_model: str = ""                                       # 这一轮实际用的模型名
     write_root: str = ""                                       # 只许写这个目录（可写子 agent 的克隆）
     sandbox: str = ""                                          # 强制命令进沙箱：strict / workspace / readonly
-    allowed_tools: Any = None                                  # 只许调这些工具；None = 不限
+    allowed_tools: Any = None                                  # 只许调这些工具；只信内部赋的 set/frozenset，None = 不限（普通 CLI）
     checkpoint_turn: Any = None                                # 这是会话的第几轮（按轮回退用），None = 不记
     result_cards: list = field(default_factory=list)           # 板块结果的可视化描述，主循环排空后发事件
     tainted: str = ""                                          # 本轮读过哪类外部内容（空=没有）
@@ -116,6 +116,22 @@ class ToolContext:
     # 跑的是哪条命令、输出是什么，只能一遍遍判"只有声称、无证据"（真机冒烟实测，
     # 连判三轮相同后撞上无进展熔断）。判定的上限是证据通道的上限。
     goal_evidence: list[str] = field(default_factory=list)
+
+
+# 服务缺少可信作用域（或只有公开/用户显式共享输入）时允许暴露的工具。
+# 不含记忆、本地路径/命令、账号巡检执行、私库检索、子代理与动态搜索等私有能力。
+PUBLIC_SHARED_TOOL_NAMES = frozenset({
+    "ask_user_question",
+    "run_listing_audit",
+    "run_review_audit",
+    "run_offer_audit",
+    "klieop_ops_list_tools",
+    "klieop_ops_call_tool",
+    "klieop_ops_read_result",
+    "web_search",
+    "web_fetch",
+    "self_critique",
+})
 
 
 # OpenAI function-calling schema
@@ -379,6 +395,20 @@ TOOL_SCHEMAS = [
                               "required": ["question", "options"]}}},
             "required": ["questions"]}}},
 ] + tools_general.GENERAL_TOOL_SCHEMAS
+
+
+def _allowed_tool_scope(ctx: ToolContext) -> Optional[frozenset[str]]:
+    """内部赋的 set/frozenset 才是可信边界；None=不限（CLI）。
+
+    绝不信 payload 自报的白名单/身份/目录/ASIN/桥 token 等构造出来的值；
+    空集拒绝全部工具，非集合值也不可信（按空集拒绝）。
+    """
+    raw = getattr(ctx, "allowed_tools", None)
+    if raw is None:
+        return None
+    if isinstance(raw, (set, frozenset)):
+        return frozenset(x for x in raw if isinstance(x, str))
+    return frozenset()
 
 
 def _patrol_denial(ctx: ToolContext) -> str:
@@ -1079,6 +1109,9 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
         if denial:
             return ToolResult(False, denial)
     allowed = getattr(ctx, "allowed_tools", None)
+    if name == "tool_search" and allowed is not None:
+        # 受限作用域不允许动态扩展本地工具（也不触发工具缓存扩张）。
+        return ToolResult(False, "当前工具范围受限，不能使用 tool_search 扩展工具。")
     if allowed is not None and name not in allowed:
         if host_private is not None:
             return tools_general._host_scope_reject_result(
@@ -1230,6 +1263,9 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
     **所有角色都是只读的**：子 agent 跑在后台，写/执行类工具的审批没有人能应答。
     """
     from . import agent_loop, bg_agents, config, subagents  # 延迟导入避免循环依赖
+    parent_scope = _allowed_tool_scope(ctx)
+    if parent_scope is not None and "dispatch_subagent" not in parent_scope:
+        return "这里不能用 dispatch_subagent。请交由获准的主线处理。"
     session = getattr(ctx, "session_id", "") or ""
     check = str(args.get("check_id") or "").strip()
     if check:
@@ -1299,7 +1335,11 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
         have = {t["function"]["name"] for t in schemas}
         schemas = schemas + [t for t in TOOL_SCHEMAS if t["function"]["name"] in _SUBAGENT_OPS - have]
 
+    if parent_scope is not None:
+        # 子代理不能比受限父级看到更多工具（也不吃父级白名单之外的子代理默认集）。
+        schemas = [t for t in schemas if t["function"]["name"] in parent_scope]
     sub_ctx.allowed_tools = frozenset(t["function"]["name"] for t in schemas)
+    sub_ctx.live_tools = list(schemas)
 
     def go() -> str:
         out = agent_loop.run_turn(provider, sub_ctx, sub_messages, max_steps=max_steps,
