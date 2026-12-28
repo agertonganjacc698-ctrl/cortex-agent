@@ -172,3 +172,62 @@ def test_mcp_patrol_authorized_mapping_and_reports(cortex_home, tmp_path, monkey
     assert (out / "cortex-patrol-B0PUBLIC01.md").read_text(encoding="utf-8") == ctx.last_report
     assert "B0PUBLIC01" in ctx.last_report and "AI 复核" in ctx.last_report
     assert "examplebrand karaoke machine" in Path(ctx.last_detail_csv).read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def lingxing_patrol(monkeypatch):
+    from cortex_agent import lingxing_openapi, lingxing_optimizer, shadow
+
+    store = {"sid": 123, "window_days": 14, "count": 1,
+             "candidates": [{"lever": "否词", "target_name": "example karaoke"}]}
+    configured = Mock(return_value=True)
+    run_store = Mock(return_value=store)
+    record = Mock()
+    monkeypatch.setattr(lingxing_openapi, "is_configured", configured)
+    monkeypatch.setattr(lingxing_optimizer, "run_store", run_store)
+    monkeypatch.setattr(shadow, "record", record)
+    return configured, run_store, record
+
+
+@pytest.mark.parametrize("permissions,args", [
+    ({"plan_mode": True}, {"from_lingxing": True, "sid": 123}),
+    ({"ops_readonly": True}, {"from_lingxing": True, "sid": 123}),
+    ({"allowed_tools": set()}, {"from_lingxing": True, "sid": 123}),
+    ({}, {}),
+    ({}, {"from_lingxing": True}),
+    ({}, {"from_lingxing": True, "sid": True}),
+    ({}, {"from_lingxing": "false", "sid": 123}),
+    ({}, {"from_unknown": True, "sid": 123}),
+    ({}, {"from_lingxing": True, "sid": 123, "from_unknown": True}),
+    ({}, {"from_lingxing": True, "sid": 123, "source": "local.csv"}),
+    ({}, {"from_lingxing": True, "sid": 123, "from_mcp": "fixture"}),
+    ({}, {"from_mcp": "fixture", "asin": "B0PUBLIC01", "source": "local.csv"}),
+    ({}, {"from_lingxing": True, "sid": 123, "from_mcp": "fixture", "source": "local.csv"}),
+])
+def test_patrol_invalid_source_or_permissions(cortex_home, monkeypatch, lingxing_patrol, permissions, args):
+    monkeypatch.setattr(mcp_source, "fetch_to_csv", Mock(return_value="local.csv"))
+    monkeypatch.setattr(agent_tools.patrol_mod, "patrol", Mock(side_effect=AssertionError))
+    ctx = agent_tools.ToolContext(asin="sid:321", lingxing_result={"sid": 321}, actions=["old"],
+                                  last_report="旧报告", last_detail_csv="old.csv", **permissions)
+    result = agent_tools.dispatch_result("run_patrol", args, ctx)
+    direct = agent_tools._t_run_patrol(args, ctx)
+    if permissions:
+        assert not result.ok
+    assert "run_patrol" in result.text and direct == result.text
+    for call in (*lingxing_patrol, mcp_source.fetch_to_csv, agent_tools.patrol_mod.patrol):
+        call.assert_not_called()
+    assert (ctx.asin, ctx.lingxing_result, ctx.actions) == ("sid:321", {"sid": 321}, ["old"])
+    assert (ctx.last_report, ctx.last_detail_csv) == ("旧报告", "old.csv")
+
+
+def test_lingxing_patrol_authorized(cortex_home, lingxing_patrol):
+    configured, run_store, record = lingxing_patrol
+    ctx = agent_tools.ToolContext(allowed_tools={"run_patrol"})
+    args = {"from_lingxing": True, "sid": 123, "days": 14}
+    result = agent_tools.dispatch_result("run_patrol", args, ctx)
+    assert result.ok and "领星店铺巡检 — sid 123" in result.text
+    assert "窗口 14 天" in result.text and "example karaoke" in result.text
+    configured.assert_called_once_with()
+    run_store.assert_called_once_with(123, days=14)
+    record.assert_called_once_with(123, run_store.return_value["candidates"])
+    assert ctx.asin == "sid:123" and ctx.lingxing_result == run_store.return_value

@@ -122,8 +122,9 @@ class ToolContext:
 TOOL_SCHEMAS = [
     {"type": "function", "function": {
         "name": "run_patrol",
-        "description": "跑只读广告巡检。数据源三选一：本地 CSV(source)、MCP 服务器(from_mcp)、"
-                       "或领星 OpenAPI 店铺维度(from_lingxing=true + sid，最真实，推荐)。",
+        "description": "广告巡检不会修改广告。数据源三选一：本地 CSV(source)、MCP 服务器(from_mcp)、"
+                       "或领星 OpenAPI(from_lingxing=true + sid)。CSV 和 MCP 会写报告和巡检记忆，"
+                       "MCP 还会写临时 CSV，领星会记录影子账。",
         "parameters": {"type": "object", "properties": {
             "source": {"type": "string", "description": "搜索词报告 CSV 路径（用 MCP/领星 时留空）"},
             "from_mcp": {"type": "string", "description": "MCP 服务器名（用 MCP 拉数时填）"},
@@ -396,33 +397,41 @@ def _t_run_patrol(args: dict, ctx: ToolContext) -> str:
     denial = _patrol_denial(ctx)
     if denial:
         return denial
-    asin = args.get("asin")
-    profile = profiles.resolve(asin=asin or ctx.asin)
-    site = args.get("site") or profile.get("site") or "US"
-    csv = args.get("source")
-    if args.get("from_lingxing"):
+    csv = args.get("source", "")
+    mcp = args.get("from_mcp", "")
+    lingxing = args.get("from_lingxing", False)
+    if (not isinstance(csv, str) or not isinstance(mcp, str) or not isinstance(lingxing, bool)
+            or csv.isspace() or mcp.isspace()
+            or any(key.startswith("from_") and key not in {"from_mcp", "from_lingxing"} for key in args)
+            or sum((bool(csv), bool(mcp), lingxing)) != 1):
+        return "run_patrol 需要且仅允许一种来源：source(CSV)、from_mcp 或 from_lingxing=true。"
+    if lingxing:
+        sid = args.get("sid")
+        if type(sid) is not int or sid <= 0:
+            return "run_patrol 走领星巡检需要正整数 sid（用 cortex lingxing sellers 查店铺）。"
         from . import lingxing_optimizer as opt, lingxing_report as lrep
         from .lingxing_openapi import LingXingError, is_configured
         if not is_configured():
             return "领星 OpenAPI 未配置（请先在终端 `cortex lingxing setup`）。"
-        if not args.get("sid"):
-            return "走领星巡检需要 sid（用 `cortex lingxing sellers` 查店铺）。"
         try:
-            result = opt.run_store(int(args["sid"]), days=int(args.get("days", 30)))
+            result = opt.run_store(sid, days=int(args.get("days", 30)))
         except LingXingError as e:
             return f"领星拉数失败：{e}"
-        ctx.asin = f"sid:{args['sid']}"
+        ctx.asin = f"sid:{sid}"
         ctx.lingxing_result = result   # 供 execute_actions 写入
         from . import shadow
-        shadow.record(args["sid"], result.get("candidates", []))   # 影子台账
+        shadow.record(sid, result.get("candidates", []))   # 影子台账
         return lrep.render(result, color=False)
-    if args.get("from_mcp"):
+    asin = args.get("asin")
+    profile = profiles.resolve(asin=asin or ctx.asin)
+    site = args.get("site") or profile.get("site") or "US"
+    if mcp:
         from .mcp_source import fetch_to_csv
         from .mcp_client import MCPError
         if not asin:
             return "错误：用 MCP 拉数需要 asin。"
         try:
-            csv = fetch_to_csv(args["from_mcp"], asin, site, days=int(args.get("days", 30)))
+            csv = fetch_to_csv(mcp, asin, site, days=int(args.get("days", 30)))
         except MCPError as e:
             return f"MCP 拉数失败：{e}"
     if not csv:
