@@ -266,8 +266,8 @@ def test_malicious_patch_paths_are_refused(repo, monkeypatch):
         assert "拒绝合并" in at.dispatch("apply_agent_changes", {"agent_id": jid}, ctx)
 
 
-def test_coder_outside_git_is_refused(tmp_path, cortex_home):
-    ctx = at.ToolContext(session_id="nogit", workspace=str(tmp_path), provider=Coder([]))
+def test_coder_outside_git_is_refused(outside_git, cortex_home):
+    ctx = at.ToolContext(session_id="nogit", workspace=str(outside_git), provider=Coder([]))
     assert "不是 git 仓库" in at.dispatch("dispatch_subagent", {"task": "x", "role": "coder"}, ctx)
 
 

@@ -17,6 +17,7 @@
 |---|---|
 | 本地与 CI 全量测试 | `python -m pytest -q` 按 [testpaths](pyproject.toml) 收集，[根目录钩子](conftest.py) 在筛选前检查两套用例均非空，见[收集回归](tests/test_pytest_collection.py) |
 | 测试与评测副作用 | [pytest 隔离与回收](conftest.py)、[产品评测临时报告](tests/test_evals.py)、[构建缺依赖时不写入](tests/test_build_standalone.py) |
+| 测试仓库边界 | [非仓目录](tests/conftest.py)用于[检查点](tests/test_checkpoint.py)和[工程代理](tests/test_parity_rest.py)，[项目切换](tests/test_task_scope.py)用独立样本 |
 | Python 行内豁免 | [`python scripts/check_suppressions.py`](scripts/check_suppressions.py) 对照 Git 基线拦截新增整文件和区间豁免，核对同行原因、期限和批准人字段。审批真实性由人核对。见[回归](tests/test_suppressions.py) |
 | Python 版本兼容 | [CI 版本矩阵](.github/workflows/ci.yml) 收集并运行[存储测试](cortex_agent/evals/test_store.py)等回归 |
 | 新分层体量与导入方向 | [分层门禁](scripts/check_constitution.py) 查模块、行数和静态导入 |

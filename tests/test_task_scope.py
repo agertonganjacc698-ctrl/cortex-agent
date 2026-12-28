@@ -7,6 +7,8 @@ from cortex_agent.agent_tools import ToolContext
 
 
 def _repos(tmp_path: Path) -> tuple[Path, Path]:
+    # 临时目录可能嵌在真实仓库里，项目根查找到此为止。
+    (tmp_path / ".git").mkdir()
     agent = tmp_path / "cortex"
     ops = tmp_path / "klieop"
     for root in (agent, ops):

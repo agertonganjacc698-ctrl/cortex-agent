@@ -34,6 +34,19 @@ _REBIND_MODULES = ("cortex_agent.memory", "cortex_agent.memory_core", "cortex_ag
                 "cortex_agent.traces", "cortex_agent.policy")
 
 
+@pytest.fixture
+def outside_git(tmp_path, monkeypatch):
+    """空工作目录。上级 gitfile 指向不存在的仓库，阻止 Git 向上发现宿主仓库。"""
+    for name in ("GIT_DIR", "GIT_WORK_TREE"):
+        monkeypatch.delenv(name, raising=False)
+    # coder 会重建子进程环境，单设 GIT_CEILING_DIRECTORIES 不生效。
+    (tmp_path / ".git").write_text("gitdir: missing.git\n", encoding="ascii")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    assert not (workspace / ".git").exists()
+    return workspace
+
+
 def _rebind_home(monkeypatch, path: str):
     """把 CORTEX_HOME 和所有按它定路径的模块指向 path，返回重载后的 config"""
     monkeypatch.setenv("CORTEX_HOME", path)
