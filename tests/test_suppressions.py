@@ -116,3 +116,30 @@ def test_ci_after_squash_uses_the_supplied_commit(repo):
     check(repo, ci_base="HEAD", expected=1)
     check(repo, ci_base="unknown", expected=2)
     check(repo, ci_base="HEAD^", expected=2)
+
+
+@pytest.mark.parametrize("directive", [
+    "# explanation # ruff: noqa: F401", "# explanation # flake8: noqa",
+    "# ruff: disable[F401]", "# ruff: file-ignore[F401]", "# ruff: ignore[F401]",
+    "import sys  # ruff: disable[F401]", "import sys  # ruff: file-ignore[F401]",
+])
+def test_nonlocal_or_standalone_waiver_cannot_be_approved(repo, directive):
+    future = (date.today() + timedelta(days=60)).isoformat()
+    line = f"{directive}  # reason=兼容旧扩展 | expires={future} | approved-by=李明"
+    (repo / "scope.py").write_text(line + "\nimport sys\n", encoding="utf-8")
+    assert "scope.py:1" in check(repo, expected=1)
+
+
+@pytest.mark.parametrize("line", [
+    "import sys  # ruff: ignore[F401]",
+    "import sys  # legacy # ruff: ignore [F401]",
+    "while True: break  # pragma: no branch",
+])
+def test_inline_waiver_across_cr_lines(repo, line):
+    source = repo / "inline.py"
+    data = f"value = {line!r}\r{line}".encode()
+    source.write_bytes(data + b"\r")
+    assert "inline.py:2" in check(repo, expected=1)
+    future = (date.today() + timedelta(days=60)).isoformat()
+    source.write_bytes(data + f"  # reason=兼容旧扩展 | expires={future} | approved-by=李明\r".encode())
+    check(repo)

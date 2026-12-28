@@ -13,7 +13,12 @@ from datetime import date
 from pathlib import Path
 
 ROLLOUT = "49322c6e45cfa7c86a9cad6e6ae1be75c23cc0c0"
-DIRECTIVE = re.compile(r"#\s*(?:(?:(?:ruff|flake8)\s*:\s*)?noqa|type\s*:\s*ignore|pragma\s*:?\s*no\s*cover)\b", re.I)
+NONLOCAL = re.compile(
+    r"#\s*(?:(?:ruff|flake8)\s*:\s*noqa\b|ruff\s*:\s*(?:file-ignore|disable)\s*\[)", re.I,
+)
+DIRECTIVE = re.compile(
+    r"#\s*(?:noqa\b|type\s*:\s*ignore\b|pragma\s*:?\s*no\s*(?:cover|branch)\b|ruff\s*:\s*ignore\s*\[)", re.I,
+)
 DETAILS = re.compile(r"#\s*reason=([^|#]+)\|\s*expires=(\d{4}-\d{2}-\d{2})\s*\|\s*approved-by=([^|#]+)$")
 HINT = "请修正违规或移除豁免。确需保留时，在违规行末补 # reason=具体原因 | expires=YYYY-MM-DD | approved-by=人类批准人"
 
@@ -40,21 +45,25 @@ def baseline(explicit: str | None) -> str:
 
 
 def suppressions(data: bytes):
+    # 与 Python 源文件读取相同，先统一物理换行，让 CR 行也独立分词。
+    data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     for token in tokenize.tokenize(io.BytesIO(data).readline):
         if token.type != tokenize.COMMENT:
             continue
-        # 单独成行的说明可能引用指令。保留真正的文件级禁用和同行尾注。
-        if not token.line[:token.start[1]].strip():
-            if not DIRECTIVE.match(token.string) or re.match(r"#\s*noqa\s+[^:#\s]", token.string, re.I):
+        # 文件和区间指令可能藏在说明之后。普通独立说明仍可引用行内指令。
+        standalone = not token.line[:token.start[1]].strip()
+        if not NONLOCAL.search(token.string):
+            if standalone:
+                if not DIRECTIVE.match(token.string) or re.match(r"#\s*noqa\s+[^:#\s]", token.string, re.I):
+                    continue
+            elif not DIRECTIVE.search(token.string):
                 continue
-        elif not DIRECTIVE.search(token.string):
-            continue
         yield token.start[0], token.line.rstrip("\r\n"), token.string
 
 
 def invalid(line: str, comment: str) -> str:
-    if line.lstrip().startswith("#") or re.search(r"#\s*(?:ruff|flake8)\s*:\s*noqa", comment, re.I):
-        return "禁止整文件或独立注释豁免"
+    if line.lstrip().startswith("#") or NONLOCAL.search(comment):
+        return "禁止整文件、区间或独立注释豁免"
     fields = DETAILS.search(comment)
     if not fields:
         return "缺少同行审批信息"
