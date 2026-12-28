@@ -1762,7 +1762,8 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
              authorized_scope: str = "",
              evidence_result: dict[str, Any] | None = None,
              inventory_context: dict[str, Any] | None = None,
-             host_skills: Sequence[skills.Skill] | None = None) -> dict[str, Any]:
+             host_skills: Sequence[skills.Skill] | None = None,
+             step_context: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run one embedded agent turn for KLIEOP.
 
     The HTTP service defaults to read-only plan mode so write/execute tools do
@@ -1785,6 +1786,8 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
     plan_mode = payload.get("plan_mode")
     if plan_mode is None:
         plan_mode = True
+    if step_context is not None:
+        plan_mode = True
     # 非流式入口没有回传确认卡的通道，所以 approval="remote" 在这里仍然是只读
     # （问不到人就不能写）。只有 approval="auto"（调用方已一次性授权）能开写。
     auto_approval = _approval_mode(payload.get("approval")) == "auto"
@@ -1797,11 +1800,12 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
     if auto_approval and not plan_mode:
         ctx.perm.accept_edits = True
     ctx.goal_mode = bool(payload.get("goal_mode")) and not bool(plan_mode)
-    if isinstance(payload.get("ops_bridge"), dict):
-        ctx.ops_bridge = dict(payload.get("ops_bridge") or {})
-        ctx.ops_unattended = _ops_unattended(payload)
-    if isinstance(payload.get("ops_context"), dict):
-        ctx.ops_context = dict(payload.get("ops_context") or {})
+    if step_context is None:
+        if isinstance(payload.get("ops_bridge"), dict):
+            ctx.ops_bridge = dict(payload.get("ops_bridge") or {})
+            ctx.ops_unattended = _ops_unattended(payload)
+        if isinstance(payload.get("ops_context"), dict):
+            ctx.ops_context = dict(payload.get("ops_context") or {})
     ctx.session_id = _checked_session_id(payload.get("session_id"))
     ctx.turn_model = str(model_cfg.get("model") or "")
     ctx.turn_id = str(payload.get("turn_id") or "")
@@ -1813,6 +1817,20 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
     # 绝不从 payload / HTTP / workspace / asin / 桥 token 推导授权。
     ctx.authorized_scope = _clean_authorized_scope(authorized_scope)
     ctx.no_memory = bool(payload.get("no_memory"))
+    if step_context is not None:
+        ctx.ops_bridge = {}
+        ctx.ops_context = {}
+        ctx.ops_unattended = False
+        ctx.system_extra = ""
+        ctx.workspace = ""
+        ctx.workspace_declared = ""
+        ctx.asin = ""
+        ctx.task_id = ""
+        ctx.no_memory = True
+        ctx.goal_mode = False
+        _prepare_step_turn(ctx, message, _turn_kind(message), step_context,
+                           use_tools=payload.get("use_tools") is not False,
+                           max_steps=max(0, _int(payload.get("max_steps"), 0)))
     _isolate_legacy_session(payload, ctx)
 
     tool_route = routing.classify(
@@ -1821,8 +1839,11 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
         has_attachments=bool(payload.get("images") or payload.get("attachments")
                              or payload.get("references")),
     )
-    turn_tools = _restrict_tools(ctx, _tools_for(
-        payload, tool_route, ctx.session_id, str(getattr(ctx, "turn_model", "") or "")))
+    if ctx.step_mode:
+        turn_tools = _restrict_tools(ctx, _step_tools_for(payload, ctx))
+    else:
+        turn_tools = _restrict_tools(ctx, _tools_for(
+            payload, tool_route, ctx.session_id, str(getattr(ctx, "turn_model", "") or "")))
 
     turn_kind = _turn_kind(message)
     messages, created_at, turn_base = _chat_messages(
@@ -1864,14 +1885,16 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
                 except Exception:  # noqa: BLE001 —— 落盘失败不能盖掉真正的报错
                     pass
         return {"ok": False, "error": "model_error", "detail": str(exc), "events": events,
-                "session_id": ctx.session_id, **failure}
+                "session_id": _public_session_id(ctx), **failure}
     finally:
-        ops_bridge.release(payload.get("ops_bridge"))
-    model_health.record(model_cfg)
+        if step_context is None:
+            ops_bridge.release(payload.get("ops_bridge"))
+    if not getattr(ctx, "step_mode", False):
+        model_health.record(model_cfg)
 
     result: dict[str, Any] = {
         "ok": True,
-        "session_id": ctx.session_id,
+        "session_id": _public_session_id(ctx),
         "text": text,
         "events": events,
         "messages": _public_turn_messages(messages, turn_user_index, persisted_user),
@@ -1885,13 +1908,13 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
         # 老前端读不到这个键也不会有任何变化。
         "goal": dict(getattr(ctx, "goal_state", {}) or {}),
     }
-    if isinstance(payload.get("response_schema"), dict):
+    if isinstance(payload.get("response_schema"), dict) and not getattr(ctx, "step_mode", False):
         result["structured"] = structured.coerce(text, payload["response_schema"], provider)
     if ctx.vision_tier:
         result["vision_tier"] = dict(ctx.vision_tier)
     if ctx.memory_recall:
         result["memory_recall"] = dict(ctx.memory_recall)
-    if ctx.task_id:
+    if ctx.task_id and not getattr(ctx, "step_mode", False):
         try:
             result["task"] = task_runner.load(ctx.task_id)
         except (FileNotFoundError, OSError, ValueError):
@@ -1917,7 +1940,8 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
                 authorized_scope: str = "",
                 evidence_result: dict[str, Any] | None = None,
                 inventory_context: dict[str, Any] | None = None,
-                host_skills: Sequence[skills.Skill] | None = None) -> dict[str, Any]:
+                host_skills: Sequence[skills.Skill] | None = None,
+                step_context: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run one embedded agent turn and emit SSE-style events through send(event, data).
 
     每条事件在发给这个客户端的同时，**也记进这条会话的活轮日志**（live_turn）。
@@ -1934,12 +1958,14 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
                             authorized_scope=authorized_scope,
                             evidence_result=evidence_result,
                             inventory_context=inventory_context,
-                            host_skills=host_skills)
+                            host_skills=host_skills,
+                            step_context=step_context)
     finally:
         live = holder.get("live")
         if live is not None:
             live.end()
-        ops_bridge.release((payload or {}).get("ops_bridge"))
+        if step_context is None:
+            ops_bridge.release((payload or {}).get("ops_bridge"))
 
 
 def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | None,
@@ -1947,7 +1973,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
                  holder: dict[str, Any], *, authorized_scope: str = "",
                  evidence_result: dict[str, Any] | None = None,
                  inventory_context: dict[str, Any] | None = None,
-                 host_skills: Sequence[skills.Skill] | None = None) -> dict[str, Any]:
+                 host_skills: Sequence[skills.Skill] | None = None,
+                 step_context: dict[str, Any] | None = None) -> dict[str, Any]:
     from .providers import LLMError, build_chain
 
     def send(event: str, data: dict[str, Any]) -> None:
@@ -1986,6 +2013,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         # 只读仍是默认。开了审批/放行的调用方通常会显式传 plan_mode=false；
         # 没传就仍按只读走，宁可少做也不要在没人看着的时候动线上数据。
         plan_mode = True
+    if step_context is not None:
+        plan_mode = True
     ctx = ToolContext(
         # execute 只在"有人兜底"的前提下打开：逐项审批是"写之前问到人"，
         # 完全放行是"人已经提前一次性授权了这一轮"。两者都不是无声开写。
@@ -1998,11 +2027,12 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # **计划模式下不生效**：只读档里写不了任何东西，目标自然也达不成，开了它只会
     # 让模型在门禁前反复空转。老调用方不传这个字段 → 行为逐字不变。
     ctx.goal_mode = bool(payload.get("goal_mode")) and not bool(plan_mode)
-    if isinstance(payload.get("ops_bridge"), dict):
-        ctx.ops_bridge = dict(payload.get("ops_bridge") or {})
-        ctx.ops_unattended = _ops_unattended(payload)
-    if isinstance(payload.get("ops_context"), dict):
-        ctx.ops_context = dict(payload.get("ops_context") or {})
+    if step_context is None:
+        if isinstance(payload.get("ops_bridge"), dict):
+            ctx.ops_bridge = dict(payload.get("ops_bridge") or {})
+            ctx.ops_unattended = _ops_unattended(payload)
+        if isinstance(payload.get("ops_context"), dict):
+            ctx.ops_context = dict(payload.get("ops_context") or {})
     ctx.session_id = _checked_session_id(payload.get("session_id"))
     ctx.turn_model = str(model_cfg.get("model") or "")
     ctx.turn_id = str(payload.get("turn_id") or "")
@@ -2013,12 +2043,26 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         ctx.asin = str(payload.get("asin") or "")
     ctx.authorized_scope = _clean_authorized_scope(authorized_scope)
     ctx.no_memory = bool(payload.get("no_memory"))
+    if step_context is not None:
+        ctx.ops_bridge = {}
+        ctx.ops_context = {}
+        ctx.ops_unattended = False
+        ctx.system_extra = ""
+        ctx.workspace = ""
+        ctx.workspace_declared = ""
+        ctx.asin = ""
+        ctx.task_id = ""
+        ctx.no_memory = True
+        ctx.goal_mode = False
+        _prepare_step_turn(ctx, message, _turn_kind(message), step_context,
+                           use_tools=payload.get("use_tools") is not False,
+                           max_steps=max(0, _int(payload.get("max_steps"), 0)))
     _isolate_legacy_session(payload, ctx)
     if remote_approval or auto_approval:
         # 放行档也接上审批通道：普通写操作照样不弹（accept_edits 先判），但发邮件、
         # 改广告这类**对外动作**由 ops 要求逐条确认，没有通道就只能拒绝。
         ctx.perm.prompt_fn = RemoteApproval(
-            send, ctx.session_id, client_gone=client_gone,
+            send, _public_session_id(ctx), client_gone=client_gone,
             timeout=float(payload.get("approval_timeout") or DEFAULT_APPROVAL_TIMEOUT),
         ).prompt
     if auto_approval:
@@ -2036,7 +2080,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # 一字不变（没有通道 → ask_user_question 立刻按推荐项继续，不等）。
     # 审批档位不参与判断：问问题不是写操作，只读档下照样该问。
     if payload.get("interactive") is True:
-        ctx.ask_fn = ask_mod.RemoteAsk(send, ctx.session_id, client_gone=client_gone).ask
+        ctx.ask_fn = ask_mod.RemoteAsk(send, _public_session_id(ctx), client_gone=client_gone).ask
 
     # 这一轮走哪条路线（闲聊快车道 / 板块直达 / 常规）。判不准一律落 work，
     # 也就是改动前的行为。见 routing.py 顶部那段"慢的是步数不是模型"。
@@ -2087,8 +2131,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # 会话 id 到手就开活轮日志 —— 从 start 这条事件起，所有事件都同时记一份，
     # 别的连接（切回来的页面、刷新后的页面、另一台机器）据此把进度接上。
     if payload.get("persist", True) and not _session_persist_blocked(payload, ctx):
-        holder["live"] = live_turn.begin(ctx.session_id)
-    send("start", {"ok": True, "session_id": ctx.session_id, "read_only": bool(plan_mode),
+        holder["live"] = live_turn.begin(_public_session_id(ctx))
+    send("start", {"ok": True, "session_id": _public_session_id(ctx), "read_only": bool(plan_mode),
                    "goal_mode": bool(getattr(ctx, "goal_mode", False)),
                    "approval": approval_mode,
                    "lane": route.lane, "lane_reason": route.reason,
@@ -2098,8 +2142,11 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # 等收尾再说就晚了 —— 那时候用户已经在等回答，看不看进度条都无所谓了。
     # 组工具清单可能要连 MCP（外部进程/网络），是准备阶段里最容易卡住的一步
     stage("tools", "准备可用工具")
-    turn_tools = _restrict_tools(ctx, _tools_for(
-        payload, route, ctx.session_id, str(getattr(ctx, "turn_model", "") or "")))
+    if ctx.step_mode:
+        turn_tools = _restrict_tools(ctx, _step_tools_for(payload, ctx))
+    else:
+        turn_tools = _restrict_tools(ctx, _tools_for(
+            payload, route, ctx.session_id, str(getattr(ctx, "turn_model", "") or "")))
     send("context", context.snapshot(messages, turn_tools, model_cfg.get("model", "")))
 
     # 自动技能匹配：serve 一直只注入知识证据、不选技能（CLI 会）。开了 auto_skill
@@ -2107,6 +2154,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # 闲聊路线不选技能：一句问候配一本 1600 字的运营手册，除了把模型往
     # "按手册做审计"带没有别的作用。
     if (turn_kind == "normal"
+            and not getattr(ctx, "step_mode", False)
             and payload.get("auto_skill") and not str(payload.get("skill") or "").strip()
             and not route.is_chat and not route.is_quick
             # 同一道领域闸：写代码的轮次不该被塞进一本运营手册
@@ -2116,7 +2164,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
             message, messages, system_text=str(payload.get("system") or ""),
             host_skills=host_skills)
         if matched:
-            send("skill_match", stream_json.skill_match_event(ctx.session_id, matched))
+            send("skill_match", stream_json.skill_match_event(_public_session_id(ctx), matched))
 
     # ── 用户这句话，**现在就落盘** ──────────────────────────────────────────
     # 此前一整轮只在收尾时写一次盘。于是这一轮没跑完之前，磁盘上根本没有这条会话：
@@ -2166,16 +2214,25 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     turn_steps: dict[str, dict] = {}
     turn_skills: list[dict] = []
 
+    def _public_emit_event(ev: dict) -> dict:
+        if (not getattr(ctx, "step_mode", False)
+                or not isinstance(ev, dict) or "session_id" not in ev):
+            return ev
+        out = dict(ev)
+        out["session_id"] = _public_session_id(ctx)
+        return out
+
     def emit(ev: dict) -> None:
         # run_turn_stream 的结构化事件通道原本只喂 CLI 的 stream-json。这里只放行
         # 步骤类事件：assistant/tool_result 的内容前端已经能从 token/final 拿到，
         # 再发一份就是重复。
         kind = str(ev.get("type") or "")
+        public_ev = _public_emit_event(ev)
         if kind in ("step", "skill_match", "file_change", "goal"):
-            send(kind, ev)
+            send(kind, public_ev)
         # 结果卡片：**调用方显式要才发**（老界面会把不认识的事件当成文字叙述印出来）
         if kind == "result_card" and payload.get("stream_cards") is True:
-            send(kind, ev)
+            send(kind, public_ev)
             st = turn_steps.get(str(ev.get("id") or ""))
             if st is not None:
                 st.setdefault("cards", []).append(ev.get("card"))
@@ -2196,11 +2253,13 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     consumed_injects: list[dict[str, Any]] = []
 
     def _inject_check() -> list[dict[str, Any]]:
+        if getattr(ctx, "step_mode", False):
+            return []
         return turn_inbox.drain(ctx.session_id)
 
     def _on_inject(item: dict[str, Any]) -> None:
         consumed_injects.append(dict(item))
-        send("injected", {"session_id": ctx.session_id, "id": str(item.get("id") or ""),
+        send("injected", {"session_id": _public_session_id(ctx), "id": str(item.get("id") or ""),
                           "text": security.redact_text(str(item.get("text") or "")),
                           "ts": float(item.get("ts") or time.time())})
 
@@ -2331,7 +2390,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
             # 终端叠着看没问题，网页把 token 拼进同一个气泡就成了"同一张表连出
             # 三遍"。这条事件告诉前端：前面那一稿作废，从下一个 token 重新开始。
             on_answer_reset=lambda reason: send(
-                "answer_reset", {"reason": str(reason), "session_id": ctx.session_id}),
+                "answer_reset", {"reason": str(reason), "session_id": _public_session_id(ctx)}),
             # 追加指令：跑到一半时用户又说的话，在步边界插进当前这一轮。
             inject_check=_inject_check,
             on_inject=_on_inject,
@@ -2352,7 +2411,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         _persist(None)
         _finish_turn_times()
         data = {"ok": False, "error": "model_error", "detail": str(exc),
-                "session_id": ctx.session_id, **_model_failure(model_cfg, exc)}
+                "session_id": _public_session_id(ctx), **_model_failure(model_cfg, exc)}
         send("error", data)
         return data
     except KeyboardInterrupt:
@@ -2362,9 +2421,10 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         # 不发 error：界面会把它画成红色的失败，而这不是失败，是用户改主意了。
         _persist(None)
         _finish_turn_times()
-        leftover_on_cancel = turn_inbox.drain_remaining(ctx.session_id)
+        leftover_on_cancel = ([] if getattr(ctx, "step_mode", False)
+                              else turn_inbox.drain_remaining(ctx.session_id))
         data = {
-            "ok": True, "cancelled": True, "session_id": ctx.session_id,
+            "ok": True, "cancelled": True, "session_id": _public_session_id(ctx),
             "text": str(getattr(holder.get("live"), "text", "") or ""),
             # 停在半路的这一轮里，用户排着的追加指令一条都没被读到 —— 端回去，
             # 由调用方决定是丢掉还是当成下一轮。
@@ -2379,12 +2439,13 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         _finish_turn_times()
         raise
 
-    model_health.record(model_cfg)
+    if not getattr(ctx, "step_mode", False):
+        model_health.record(model_cfg)
     _persist(out.get("usage") or {})
     _finish_turn_times()
     data = {
         "ok": True,
-        "session_id": ctx.session_id,
+        "session_id": _public_session_id(ctx),
         "text": out.get("text", ""),
         "usage": out.get("usage") or {},
         "messages": _public_turn_messages(messages, turn_user_index, persisted_user),
@@ -2402,7 +2463,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         # 真实位置 —— 下一轮就是从这里起步的。
         "context": context.snapshot(messages, turn_tools, model_cfg.get("model", "")),
     }
-    if isinstance(payload.get("response_schema"), dict):
+    if isinstance(payload.get("response_schema"), dict) and not getattr(ctx, "step_mode", False):
         data["structured"] = structured.coerce(str(out.get("text") or ""), payload["response_schema"], provider)
     if ctx.vision_tier:
         data["vision_tier"] = dict(ctx.vision_tier)
@@ -2412,7 +2473,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # 留观区的当面确认。**必须放在 final 之前**：它走的是选项卡那条通道，而通道
     # 依赖这条还活着的 SSE —— 轮末那个"记情景 + 触发反思"的钩子里连接已经关了，
     # 在那儿弹卡等于弹给空气。有冷却（一天一次），没有够格的条目就什么都不做。
-    if _memory_confirm_on(payload, ctx, turn_kind=turn_kind):
+    if (not getattr(ctx, "step_mode", False)
+            and _memory_confirm_on(payload, ctx, turn_kind=turn_kind)):
         try:
             confirm = memory_reflect.maybe_confirm_pending(getattr(ctx, "ask_fn", None))
             if confirm.get("asked"):
@@ -2434,7 +2496,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
                             for i in consumed_injects]
     # 收件箱里还剩下的：模型已经收工，这几句话这一轮读不到了。**不能无声吞掉** ——
     # 端给前端，由它当成下一轮发出去。
-    leftover = turn_inbox.drain_remaining(ctx.session_id)
+    leftover = ([] if getattr(ctx, "step_mode", False)
+                else turn_inbox.drain_remaining(ctx.session_id))
     if leftover:
         data["injected_pending"] = [{"id": str(i.get("id") or ""),
                                      "text": str(i.get("text") or "")} for i in leftover]
@@ -4016,13 +4079,26 @@ def _restrict_tools(ctx: ToolContext, tools: list | None, *,
 
     tools=None 才以 TOOL_SCHEMAS 为候选；ctx.allowed_tools 仅 None 回退公开/共享名单，
     空集零工具，非集合不可信按空集拒绝；tool_search 始终剔除。
+    步骤模式只以本步挂载能力为默认候选，已有 allowed_tools 边界只缩不扩。
     no_memory=True 时在交集里再去掉手动记忆工具与可绕过限制的子代理；
     带可信 authorized_scope 的跨店轮次同样不暴露没有店铺隔离的手动记忆工具。
     """
     from .agent_tools import TOOL_SCHEMAS
     candidates = list(TOOL_SCHEMAS if tools is None else tools)
     raw = getattr(ctx, "allowed_tools", None)
-    if raw is None:
+    step_mode = bool(getattr(ctx, "step_mode", False))
+    if step_mode:
+        base = getattr(ctx, "step_mounted", frozenset())
+        if not isinstance(base, (set, frozenset)):
+            base = frozenset()
+        base = frozenset(x for x in base if isinstance(x, str))
+        if raw is None:
+            allowed = base
+        elif isinstance(raw, (set, frozenset)):
+            allowed = base & frozenset(x for x in raw if isinstance(x, str))
+        else:
+            allowed = frozenset()
+    elif raw is None:
         allowed = PUBLIC_SHARED_TOOL_NAMES
     elif isinstance(raw, (set, frozenset)):
         allowed = frozenset(x for x in raw if isinstance(x, str))
@@ -4043,6 +4119,8 @@ def _restrict_tools(ctx: ToolContext, tools: list | None, *,
     names = frozenset(n for n in (_schema_name(t) for t in scoped) if n)
     ctx.allowed_tools = names
     ctx.live_tools = list(scoped)
+    if step_mode:
+        ctx.step_mounted = names
     return scoped
 
 
@@ -4073,6 +4151,193 @@ def _tools_for(payload: dict[str, Any], route: "routing.Route | None" = None,
 def _turn_kind(message: str) -> str:
     """两个公开入口共用的本轮材料类别；只按用户原话判断。"""
     return context.classify_turn(task_scope._user_said(message))
+
+
+_STEP_PRODUCT_WORDS = ("替代品", "替代", "平替", "替换", "substitut", "replacement", "alternative")
+_STEP_FINANCE_WORDS = ("利润", "毛利", "赚", "profit", "margin")
+
+
+def _step_needs(message: str, turn_kind: str) -> frozenset[str]:
+    if turn_kind != "inventory":
+        return frozenset()
+    original = task_scope._user_said(message).lower()
+    needs = {"inventory"}
+    if any(word in original for word in _STEP_PRODUCT_WORDS):
+        needs.add("product")
+    if any(word in original for word in _STEP_FINANCE_WORDS):
+        needs.add("finance")
+    return frozenset(needs)
+
+
+def _public_session_id(ctx: ToolContext) -> str:
+    if getattr(ctx, "step_mode", False):
+        public = str(getattr(ctx, "step_public_session_id", "") or "")
+        if public:
+            return public
+    return str(getattr(ctx, "session_id", "") or "")
+
+
+def _prepare_step_turn(ctx: ToolContext, message: str, turn_kind: str,
+                       step_context: Any, *, use_tools: bool = True,
+                       max_steps: int = 0) -> None:
+    """只从可信宿主显式步骤建立本步有效边界；失败时保持隔离并零私有目录工具。"""
+    from . import agent_tools
+    ctx.step_mode = True
+    if not getattr(ctx, "step_public_session_id", ""):
+        ctx.step_public_session_id = str(getattr(ctx, "session_id", "") or "")
+    ctx.session_id = sessions.new_id()
+    ctx.step_authorized = False
+    ctx.step_scope = ""
+    ctx.step_marketplace = ""
+    ctx.step_sku = ""
+    ctx.step_auth_version = ""
+    ctx.step_roles = frozenset()
+    ctx.step_selected = frozenset()
+    ctx.step_needs = frozenset()
+    ctx.step_catalog_duties = frozenset()
+    ctx.step_mounted = frozenset()
+    ctx.step_sources = {}
+    ctx.step_max_steps = (
+        max_steps if isinstance(max_steps, int)
+        and not isinstance(max_steps, bool) and max_steps > 0 else 0
+    )
+    ctx.step_use_tools = bool(use_tools)
+    if not isinstance(step_context, dict):
+        return
+    expected_scope = _authorized_scope_of(ctx)
+    scope = step_context.get("scope")
+    marketplace = step_context.get("marketplace")
+    sku = step_context.get("sku")
+    auth_version = step_context.get("auth_version")
+    roles_raw = step_context.get("roles")
+    selected_raw = step_context.get("selected")
+    if (
+        not expected_scope
+        or not isinstance(scope, str) or not scope or scope != expected_scope
+        or marketplace != "DE"
+        or not isinstance(sku, str) or not sku.strip()
+        or not isinstance(auth_version, str) or not auth_version.strip()
+        or not isinstance(roles_raw, (set, frozenset))
+        or not isinstance(selected_raw, (set, frozenset))
+    ):
+        return
+    if (any(not isinstance(x, str) for x in roles_raw)
+            or any(not isinstance(x, str) for x in selected_raw)):
+        return
+    roles = frozenset(roles_raw)
+    selected = frozenset(selected_raw)
+    if not roles <= agent_tools.STEP_ROLE_NAMES or not selected <= agent_tools.STEP_ROLE_NAMES:
+        return
+    if not roles or turn_kind != "inventory":
+        return
+    allowed_raw = getattr(ctx, "allowed_tools", None)
+    if allowed_raw is None:
+        allowed_duties = agent_tools.STEP_ROLE_NAMES
+    elif isinstance(allowed_raw, (set, frozenset)):
+        allowed_names = frozenset(x for x in allowed_raw if isinstance(x, str))
+        if not allowed_names:
+            return
+        allowed_duties = frozenset(
+            duty for duty, spec in agent_tools.STEP_CAPABILITY_SPECS.items()
+            if spec["tool"] in allowed_names
+        )
+        if not allowed_duties:
+            return
+    else:
+        return
+    needs = _step_needs(message, turn_kind)
+    duties = roles & needs & allowed_duties
+    if not duties:
+        return
+    sources_raw = step_context.get("sources")
+    if not isinstance(sources_raw, dict):
+        return
+    selected_effective = duties & selected
+    mounted_duties = selected_effective if use_tools else frozenset()
+    ctx.step_scope = scope
+    ctx.step_marketplace = "DE"
+    ctx.step_sku = sku
+    ctx.step_auth_version = auth_version
+    ctx.step_roles = duties
+    ctx.step_selected = selected_effective
+    ctx.step_needs = needs & duties
+    ctx.step_catalog_duties = duties
+    ctx.step_mounted = frozenset(
+        agent_tools.STEP_CAPABILITY_SPECS[duty]["tool"] for duty in mounted_duties
+    )
+    projected = {}
+    for duty in sorted(duties):
+        raw = sources_raw.get(duty)
+        if raw is None:
+            continue
+        item = agent_tools.project_step_source(
+            duty, raw, scope=scope, marketplace="DE", sku=sku,
+            auth_version=auth_version, include_fields=(duty in mounted_duties),
+        )
+        if item is not None:
+            projected[duty] = item
+    ctx.step_sources = projected
+    ctx.step_authorized = True
+
+
+def _step_tools_for(payload: dict[str, Any], ctx: ToolContext) -> list:
+    if payload.get("use_tools") is False or not getattr(ctx, "step_authorized", False):
+        return []
+    from . import agent_tools
+    return agent_tools.step_tool_schemas(getattr(ctx, "step_mounted", frozenset()))
+
+
+def _step_prompt_block(ctx: ToolContext) -> str:
+    from . import agent_tools
+    if (not getattr(ctx, "step_authorized", False)
+            or not getattr(ctx, "step_catalog_duties", frozenset())):
+        return (
+            "\n\n[本步隔离] 当前步骤无有效授权或不是库存业务轮次：零私有材料、零目录、零工具；"
+            "不得回退旧库存、历史、记忆、技能、通用桥或公开工具。"
+        )
+    roles = "、".join(sorted(getattr(ctx, "step_roles", ()))) or "（无）"
+    selected = "、".join(sorted(getattr(ctx, "step_selected", ()))) or "（空）"
+    needs = "、".join(sorted(getattr(ctx, "step_needs", ()))) or "（无）"
+    mounted = "、".join(sorted(getattr(ctx, "step_mounted", ()))) or "（无）"
+    lines = [
+        "",
+        "[本步状态 / 预算]",
+        f"marketplace: {ctx.step_marketplace}",
+        f"SKU: {ctx.step_sku}",
+        f"auth_version: {ctx.step_auth_version}",
+        f"roles: {roles}",
+        f"selected: {selected}",
+        f"needs: {needs}",
+        f"mounted: {mounted}",
+        "只读约束: 仅限本步与当前原话，不扩权、不跨步、不写回。",
+    ]
+    if getattr(ctx, "step_max_steps", 0) > 0:
+        lines.append(f"步数上限: {ctx.step_max_steps}（仅本轮上限）")
+    lines.extend(["", "[获准能力与来源用途摘要（目录不是证据）]"])
+    sources = getattr(ctx, "step_sources", {})
+    for duty in sorted(getattr(ctx, "step_catalog_duties", ())):
+        spec = agent_tools.STEP_CAPABILITY_SPECS.get(duty)
+        if not isinstance(spec, dict):
+            continue
+        src = sources.get(duty) if isinstance(sources, dict) else None
+        src_text = "来源: 无有效宿主材料"
+        if isinstance(src, dict):
+            sname = src.get("source")
+            version = src.get("version")
+            window = src.get("window")
+            if all(isinstance(x, str) and x.strip() for x in (sname, version, window)):
+                src_text = f"来源 {sname} / 窗口 {window} / 版本 {version}"
+        lines.append(
+            f"- 职责 {duty} | 能力 {spec['tool']} | 用途 {spec['purpose']} | {src_text}"
+        )
+    if not getattr(ctx, "step_mounted", frozenset()):
+        if getattr(ctx, "step_use_tools", True):
+            lines.append("本步未挂载工具；目录和来源摘要不等于证据，不得读取或编造业务字段。")
+        else:
+            lines.append("本轮 use_tools=False 不挂载工具；目录和来源摘要不等于证据，不得读取或编造业务字段。")
+    else:
+        lines.append("只能调用本步已挂载工具读取业务字段；目录和来源摘要不等于证据，不得凭目录编造或透传整包/嵌套明细。")
+    return "\n".join(lines)
 
 
 #: 审批档位的别名 → 规范值。CLI 那边叫 `approve-all`，工作台叫 `auto`，说的是同一档；
@@ -4166,6 +4431,8 @@ def _memory_mode(payload: dict[str, Any], ctx: ToolContext) -> str:
 
 def _session_persist_blocked(payload: dict[str, Any], ctx: ToolContext) -> bool:
     """跨店/业务线索轮次不写回无作用域旧会话；个人与定时轮次保留旧行为。"""
+    if getattr(ctx, "step_mode", False):
+        return True
     if _authorized_scope_of(ctx):
         return True
     return _memory_mode(payload, ctx) != "personal" and not _scheduled_turn(payload, ctx)
@@ -4173,6 +4440,8 @@ def _session_persist_blocked(payload: dict[str, Any], ctx: ToolContext) -> bool:
 
 def _isolate_legacy_session(payload: dict[str, Any], ctx: ToolContext) -> None:
     """旧格式会话里可能混着注入块，区分不了原话时只读旧档，换新会话继续。"""
+    if getattr(ctx, "step_mode", False):
+        return
     if _session_persist_blocked(payload, ctx):
         return
     sid = str(getattr(ctx, "session_id", "") or "")
@@ -4343,7 +4612,7 @@ def _record_turn_memory(payload: dict[str, Any], ctx: ToolContext,
     该记的。拿断开当中断会把这类正常轮次全漏掉。
     """
     try:
-        if context.is_restricted(turn_kind):
+        if getattr(ctx, "step_mode", False) or context.is_restricted(turn_kind):
             return
         if not _memory_write_on(payload, ctx):
             return
@@ -4372,8 +4641,9 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
                    inventory_context: Any = None,
                    host_skills: Sequence[skills.Skill] | None = None) -> tuple[list[dict[str, Any]], float | None, int]:
     # chat / quick / board 路线本来就关了汇报闭环，这里只处理 work 路线
+    step_mode = bool(getattr(ctx, "step_mode", False))
     mode = _memory_mode(payload, ctx)
-    restricted = context.is_restricted(turn_kind)
+    restricted = True if step_mode else context.is_restricted(turn_kind)
     kind = turn_kind if restricted else "normal"
     lvl = guard_level.apply(ctx, str(getattr(ctx, "turn_model", "") or ""))
     system = (_RESTRICTED_SYSTEM if restricted
@@ -4421,7 +4691,15 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
         system += ("\n\n[KLIEOP 嵌入模式] 当前逐项审批：可以执行写操作，每一次写入会弹确认卡给用户点，"
                    "所以直接调用对应工具即可，不要因为怕改坏而退回「只给方案」。工具参数要写准，"
                    "并在确认卡的说明里讲清这一步会改什么。")
-    if restricted and _scheduled_turn(payload, ctx):
+    if step_mode:
+        system += (
+            "\n\n[本步隔离与只读] 仅依据用户原话、本步授权目录和本步工具真实返回作答；"
+            "目录或来源摘要不是证据，未调用工具不得声称已读取或推测业务字段。"
+            "禁止使用通用桥、历史、记忆、技能、子代理或 tool_search 扩权，禁止写回和跨步复用。"
+        )
+        if not getattr(ctx, "step_authorized", False):
+            system += "\n[本步拒绝] 当前步骤授权无效或未提供有效职责：零私有材料、零目录、零工具。"
+    if restricted and not step_mode and _scheduled_turn(payload, ctx):
         system += "\n\n[SC04 无人值守] 这一轮无人值守：只读取和出报告，要改的列成建议。"
     if ctx.ops_bridge and not restricted:
         system += (
@@ -4465,7 +4743,10 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
             system += f"\n\n[提示] 调用方请求的技能 `{skill_id}` 未找到，请按通用流程处理。"
     created_at = None
     hide_session = _session_persist_blocked(payload, ctx)
-    if restricted and kind in ("concept", "inventory"):
+    if step_mode:
+        saved = None
+        reusable = False
+    elif restricted and kind in ("concept", "inventory"):
         saved = None
     elif restricted:
         reusable = not (hide_session or _has_business_clues(payload, ctx)
@@ -4477,7 +4758,7 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
     if restricted:
         created_at = saved.get("created") if isinstance(saved, dict) else None
         messages = [{"role": "system", "content": system}]
-        if kind == "greeting":
+        if kind == "greeting" and not step_mode:
             if isinstance(saved, dict):
                 for sk in ("scope", "authorized_scope"):
                     sv = saved.get(sk)
@@ -4600,27 +4881,32 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
                 ctx.memory_recall = {"count": len(names), "names": names}
         except Exception:  # noqa: BLE001 —— 召回失败就当没召回，绝不能拖垮这一轮
             pass
-    attachments_note = _attachments_note(payload)
-    persisted_plain = message + attachments_note
-    # 图片处理只跑一次：模型输入和持久化原话共用这次结果，只在模型那份上加本轮注入。
-    persisted_content = _with_payload_images(persisted_plain, payload, ctx)
-    extra = ""
-    if restricted:
-        if kind == "inventory":
-            extra += "\n\n" + context.inventory_block(
-                _authorized_scope_of(ctx), inventory_context)
-        if isinstance(payload.get("response_schema"), dict):
-            extra += structured.instruction(payload["response_schema"])
+    if step_mode:
+        persisted_plain = task_scope._user_said(message)
+        persisted_content = persisted_plain
+        extra = _step_prompt_block(ctx)
     else:
-        if route is not None and route.is_board:
-            extra += routing.board_hint(route)
-        if route is not None and route.is_quick:
-            extra += routing.quick_hint(route)
-        extra += evidence_block + memory_block
-        if isinstance(payload.get("response_schema"), dict):
-            extra += structured.instruction(payload["response_schema"])
-        if payload.get("persist", True):
-            extra += agent_loop.turn_context_note(ctx.ops_context if ctx.ops_bridge else None)
+        attachments_note = _attachments_note(payload)
+        persisted_plain = message + attachments_note
+        # 图片处理只跑一次：模型输入和持久化原话共用这次结果，只在模型那份上加本轮注入。
+        persisted_content = _with_payload_images(persisted_plain, payload, ctx)
+        extra = ""
+        if restricted:
+            if kind == "inventory":
+                extra += "\n\n" + context.inventory_block(
+                    _authorized_scope_of(ctx), inventory_context)
+            if isinstance(payload.get("response_schema"), dict):
+                extra += structured.instruction(payload["response_schema"])
+        else:
+            if route is not None and route.is_board:
+                extra += routing.board_hint(route)
+            if route is not None and route.is_quick:
+                extra += routing.quick_hint(route)
+            extra += evidence_block + memory_block
+            if isinstance(payload.get("response_schema"), dict):
+                extra += structured.instruction(payload["response_schema"])
+            if payload.get("persist", True):
+                extra += agent_loop.turn_context_note(ctx.ops_context if ctx.ops_bridge else None)
     ctx.persisted_user_message = {"role": "user", "content": persisted_content}
     # 本轮起点：这之前都是历史，这之后（含这条 user 和后续工具/回答）才是本轮新增。
     # 落盘时只写这一段，见 sessions.append_turn —— 整份覆盖会吃掉并发的另一轮。

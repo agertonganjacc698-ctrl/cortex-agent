@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import traceback
 from dataclasses import dataclass, field
@@ -57,6 +58,21 @@ class ToolContext:
     rule_ask: bool = False                                     # 当前调用命中了用户写的 ask 规则
     ops_denied: set = field(default_factory=set)               # 本轮被用户拒绝过的（能力+参数）
     live_tools: Any = None                                     # 本轮真正挂给模型的工具表（按需加载会往里加）
+    step_mode: bool = False                                    # 仅可信宿主显式传入步骤时置位，隔离旧路径
+    step_authorized: bool = False                              # 步骤身份校验通过且本步有获准职责
+    step_scope: str = ""                                       # 当前步骤授权的 scope
+    step_marketplace: str = ""                                 # 当前步骤站点（仅 DE）
+    step_sku: str = ""                                         # 当前步骤 SKU
+    step_auth_version: str = ""                                # 当前步骤授权版本
+    step_roles: frozenset = field(default_factory=frozenset)   # 当前步骤获准职责
+    step_selected: frozenset = field(default_factory=frozenset)  # 宿主本步选择的职责
+    step_needs: frozenset = field(default_factory=frozenset)   # 原话意图命中的职责
+    step_catalog_duties: frozenset = field(default_factory=frozenset)
+    step_mounted: frozenset = field(default_factory=frozenset)  # 实际挂载的工具名
+    step_sources: dict = field(default_factory=dict)           # 白名单投影后的有效来源元数据与字段
+    step_max_steps: int = 0                                    # 本轮显式步数上限（仅展示上限，不伪造剩余值）
+    step_use_tools: bool = True                                # 本轮是否允许挂载本步工具
+    step_public_session_id: str = ""                           # 对外回执保留的请求会话 id；内部执行使用新 id
     # 本轮有哪几项是**替用户定的**（超时/无通道按推荐项走）。收尾说明必须是
     # 确定性的：界面读这一份自己画，不能指望模型在总结里顺口提一句。
     auto_decisions: list = field(default_factory=list)
@@ -132,6 +148,170 @@ PUBLIC_SHARED_TOOL_NAMES = frozenset({
     "web_fetch",
     "self_critique",
 })
+
+# 仅当前可信步骤可按需挂载的只读能力；不进入 TOOL_SCHEMAS / PUBLIC_SHARED_TOOL_NAMES。
+STEP_ROLE_NAMES = frozenset({"product", "finance", "inventory"})
+STEP_CAPABILITY_SPECS = {
+    "product": {
+        "tool": "product_lookup",
+        "purpose": "读取本步授权的商品变体与替代品摘要",
+        "fields": ("variant", "substitute"),
+    },
+    "finance": {
+        "tool": "finance_calculate",
+        "purpose": "汇总同币种单位毛利与获准预计缺货量，并给出乘积估算",
+        "fields": ("currency", "unit_margin", "shortage_qty"),
+    },
+    "inventory": {
+        "tool": "inventory_lookup",
+        "purpose": "读取本步授权的库存、销量、在途、到货与补货周期摘要",
+        "fields": ("available", "sales_window", "sales", "inbound_qty", "eta", "lead_days"),
+    },
+}
+STEP_TOOL_NAMES = frozenset(spec["tool"] for spec in STEP_CAPABILITY_SPECS.values())
+# 常见 ISO 4217 币种代码；缺失、空串、嵌套或非法代码都不参与乘积估算。
+_STEP_CURRENCY_CODES = frozenset({
+    "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM",
+    "BBD", "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BRL", "BSD", "BTN",
+    "BWP", "BYN", "BZD", "CAD", "CDF", "CHF", "CLP", "CNY", "COP", "CRC", "CUP",
+    "CVE", "CZK", "DJF", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD",
+    "FKP", "GBP", "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD", "HNL",
+    "HTG", "HUF", "IDR", "ILS", "INR", "IQD", "IRR", "ISK", "JMD", "JOD", "JPY",
+    "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAK", "LBP",
+    "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP",
+    "MRU", "MUR", "MVR", "MWK", "MXN", "MYR", "MZN", "NAD", "NGN", "NIO", "NOK",
+    "NPR", "NZD", "OMR", "PAB", "PEN", "PGK", "PHP", "PKR", "PLN", "PYG", "QAR",
+    "RON", "RSD", "RUB", "RWF", "SAR", "SBD", "SCR", "SDG", "SEK", "SGD", "SHP",
+    "SLE", "SOS", "SRD", "SSP", "STN", "SVC", "SYP", "SZL", "THB", "TJS", "TMT",
+    "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "UYU", "UZS",
+    "VES", "VND", "VUV", "WST", "XAF", "XCD", "XOF", "XPF", "YER", "ZAR", "ZMW",
+    "ZWL",
+})
+_STEP_TOOL_DUTIES = {spec["tool"]: duty for duty, spec in STEP_CAPABILITY_SPECS.items()}
+_STEP_SCHEMAS = {
+    duty: {
+        "type": "function",
+        "function": {
+            "name": spec["tool"],
+            "description": spec["purpose"],
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    }
+    for duty, spec in STEP_CAPABILITY_SPECS.items()
+}
+
+
+def step_tool_schemas(names: Any) -> list:
+    if not isinstance(names, (set, frozenset)):
+        return []
+    wanted = frozenset(x for x in names if isinstance(x, str))
+    return [
+        _STEP_SCHEMAS[duty]
+        for duty in ("product", "finance", "inventory")
+        if STEP_CAPABILITY_SPECS[duty]["tool"] in wanted
+    ]
+
+
+def _step_nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _step_scalar(value: Any) -> Any:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        return value if value.strip() else None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return None
+
+
+def _step_number(value: Any) -> int | float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = float(value)
+        except ValueError:
+            return None
+        return parsed if math.isfinite(parsed) else None
+    return None
+
+
+def _step_display(value: Any) -> str:
+    if isinstance(value, bool) or isinstance(value, (dict, list, tuple, set)):
+        return "未知"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def project_step_source(duty: str, raw: Any, *, scope: str, marketplace: str,
+                        sku: str, auth_version: str, include_fields: bool = False) -> dict | None:
+    """把宿主单步来源投影为白名单元数据/业务字段；不复制嵌套或整包。"""
+    spec = STEP_CAPABILITY_SPECS.get(duty)
+    if not isinstance(spec, dict) or not isinstance(raw, dict):
+        return None
+    expected = {
+        "scope": scope,
+        "marketplace": marketplace,
+        "sku": sku,
+        "auth_version": auth_version,
+    }
+    for key in ("scope", "marketplace", "sku", "auth_version"):
+        value = raw.get(key)
+        if not isinstance(value, str) or value != expected[key]:
+            return None
+    for key in ("source", "version", "window", "ref"):
+        if not _step_nonempty_str(raw.get(key)):
+            return None
+    status = raw.get("status")
+    if status not in ("ok", "empty", "failed", "unqueried"):
+        return None
+    item = {
+        "source": raw["source"],
+        "version": raw["version"],
+        "window": raw["window"],
+        "ref": raw["ref"],
+        "status": status,
+    }
+    if not include_fields or status != "ok":
+        return item
+    fields: dict[str, Any] = {}
+    if duty == "product":
+        for key in spec["fields"]:
+            value = _step_scalar(raw.get(key))
+            fields[key] = "未知" if value is None else value
+    elif duty == "finance":
+        currency_raw = raw.get("currency")
+        currency_text = currency_raw.strip() if isinstance(currency_raw, str) else ""
+        currency_ok = (
+            isinstance(currency_raw, str)
+            and len(currency_text) == 3
+            and currency_text.isascii()
+            and currency_text.upper() in _STEP_CURRENCY_CODES
+        )
+        fields["currency"] = currency_text if currency_ok else "未知"
+        unit_margin = _step_number(raw.get("unit_margin"))
+        shortage_qty = _step_number(raw.get("shortage_qty"))
+        fields["unit_margin"] = "未知" if unit_margin is None else unit_margin
+        fields["shortage_qty"] = "未知" if shortage_qty is None else shortage_qty
+        if (currency_ok and unit_margin is not None and shortage_qty is not None):
+            fields["estimate"] = unit_margin * shortage_qty
+        else:
+            fields["estimate"] = "未知"
+    else:
+        for key in spec["fields"]:
+            value = _step_scalar(raw.get(key))
+            fields[key] = "未知" if value is None else value
+    item["fields"] = fields
+    return item
 
 
 # OpenAI function-calling schema
@@ -1085,6 +1265,71 @@ def _fit_result(text: Any, ctx: ToolContext) -> str:
     return text[:_RESULT_HARD_MAX // 2] + f"\n…（结果共 {len(text)} 字，以上是开头。{tail}）"
 
 
+def _step_identity_ok(ctx: ToolContext) -> bool:
+    if getattr(ctx, "step_mode", False) is not True:
+        return False
+    if getattr(ctx, "step_authorized", False) is not True:
+        return False
+    scope = getattr(ctx, "step_scope", "")
+    if not _step_nonempty_str(scope) or scope != getattr(ctx, "authorized_scope", ""):
+        return False
+    if getattr(ctx, "step_marketplace", "") != "DE":
+        return False
+    if not _step_nonempty_str(getattr(ctx, "step_sku", "")):
+        return False
+    return _step_nonempty_str(getattr(ctx, "step_auth_version", ""))
+
+
+def _t_step_lookup(duty: str, args: dict, ctx: ToolContext) -> str:
+    spec = STEP_CAPABILITY_SPECS[duty]
+    if not _step_identity_ok(ctx):
+        return "当前步骤未授权，不能读取。"
+    if args is not None and (not isinstance(args, dict) or bool(args)):
+        return f"{spec['tool']} 不接受任何参数。"
+    mounted = getattr(ctx, "step_mounted", frozenset())
+    allowed = getattr(ctx, "allowed_tools", None)
+    if (not isinstance(mounted, (set, frozenset)) or spec["tool"] not in mounted
+            or not isinstance(allowed, (set, frozenset)) or spec["tool"] not in allowed):
+        return "当前步骤未挂载该能力。"
+    sources = getattr(ctx, "step_sources", None)
+    item = sources.get(duty) if isinstance(sources, dict) else None
+    if not isinstance(item, dict):
+        return "当前步骤没有可用来源。"
+    if not all(_step_nonempty_str(item.get(key)) for key in ("source", "version", "window", "ref")):
+        return "当前步骤没有可用来源。"
+    status = item.get("status")
+    if status not in ("ok", "empty", "failed", "unqueried"):
+        return "当前步骤没有可用来源。"
+    lines = [
+        f"source: {item['source']}",
+        f"window: {item['window']}",
+        f"version: {item['version']}",
+        f"ref: {item['ref']}",
+        f"SKU: {getattr(ctx, 'step_sku', '')}",
+        f"status: {status}",
+    ]
+    if status != "ok":
+        labels = {"empty": "零命中", "failed": "查询失败", "unqueried": "未查询"}
+        lines[-1] = f"status: {status}（{labels[status]}）"
+        return "\n".join(lines)
+    fields = item.get("fields")
+    if not isinstance(fields, dict):
+        fields = {}
+    keys = list(spec["fields"])
+    if duty == "finance":
+        keys.append("estimate")
+    for key in keys:
+        lines.append(f"{key}: {_step_display(fields.get(key, '未知'))}")
+    return "\n".join(lines)
+
+
+_STEP_DISPATCH = {
+    "product_lookup": lambda a, c: _t_step_lookup("product", a, c),
+    "finance_calculate": lambda a, c: _t_step_lookup("finance", a, c),
+    "inventory_lookup": lambda a, c: _t_step_lookup("inventory", a, c),
+}
+
+
 def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
     """派发工具并返回结构化结果：ok 反映是否抛异常（而非靠字符串猜），
     异常时 text 是给模型看的简短信息、error 保留 traceback 供排障。
@@ -1104,6 +1349,20 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
         if pre is not None:
             return pre
         host_private = host_scope
+    if name in STEP_TOOL_NAMES:
+        if not _step_identity_ok(ctx):
+            return ToolResult(False, "当前步骤未授权，不能读取该能力。")
+        mounted = getattr(ctx, "step_mounted", frozenset())
+        allowed_raw = getattr(ctx, "allowed_tools", None)
+        if (not isinstance(mounted, (set, frozenset)) or name not in mounted
+                or not isinstance(allowed_raw, (set, frozenset)) or name not in allowed_raw):
+            return ToolResult(False, f"这里不能用 {name}。")
+        if args is not None and (not isinstance(args, dict) or bool(args)):
+            return ToolResult(False, f"{name} 不接受非空参数。")
+        duty = _STEP_TOOL_DUTIES.get(name)
+        sources = getattr(ctx, "step_sources", None)
+        if not isinstance(sources, dict) or not isinstance(sources.get(duty), dict):
+            return ToolResult(False, "当前步骤来源校验失败，不能读取该能力。")
     if name == "run_patrol":
         denial = _patrol_denial(ctx)
         if denial:
@@ -1128,6 +1387,8 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
     if host_private is not None:
         def fn(a, c):
             return tools_general._host_verify_execute(host_private, c, a)
+    elif name in STEP_TOOL_NAMES:
+        fn = _STEP_DISPATCH.get(name)
     else:
         fn = _DISPATCH.get(name)
     if not fn:
@@ -1229,6 +1490,7 @@ READONLY_TOOLS = (PARALLEL_SAFE - {"dispatch_subagent"}) | {
     "run_listing_audit", "run_review_audit", "run_offer_audit",
     "run_competitor_audit", "run_image_audit", "run_image_ocr",
     "task_read", "task_resume",
+    "product_lookup", "finance_calculate", "inventory_lookup",
 }
 
 
