@@ -65,13 +65,10 @@ diff -u "$OUT/layered.ids" "$OUT/extra.ids"
 
 **历史样例，非固定门槛。** 2026-12-27，macOS、Python 3.12.13。`1ac3b86` 隔离提交版显式双目录收集 3026 个节点。含原未提交差异的副本默认收集 2828，分层目录另有 381，双序均为 3209，比提交版多 183。两个副本中 A07 与 SC28 专题去重后的十个文件各有 123 项通过。不能据此认定原子认领与 intent 行为相同，也不能报告全仓运行通过。
 
-**先验可行性。** 按[复用评估](09_FEASIBILITY_AND_REUSE.md)记录现有实现、成熟候选、版本与许可、同题基线、失败证据和最小适配范围。优先复用或配置。缺等价证据时保留现状、缩小范围或暂缓，不自研通用框架。未获批准不安装、不接入新依赖。
-
-**逐卡命令。** 纯文档片只验范围、链接、ID、路径、命令语法及相关门禁，不凭文档或过渡脚本签发实装。实施片立即跑门禁，再按示例替换为 08 本卡全部测试路径，另跑标明的专项组。逐条记录退出码，任一失败即阻断。
+**按影响复测。** 纯文档只验范围、链接、一致性和引用的命令。代码跑分层、差异、[08](08_STAGE_A_TASK_CARDS.md) 行内测试和指定组，另验受影响入口。全局改动和终验在授权环境按本版 CI 跑全量，G8 另验双序。每条留退出码，必检失败或未跑不得通过。
 
 ```bash
 (cd "$C" && "$CPY" -B scripts/check_constitution.py && git diff --check)
-cortex_cases tests/test_service_readiness.py
 ```
 
 现有脚本跑新分层结构与 `cortex_agent/evals/`，旧文件扫描仍有过渡豁免。默认模式、`--new-only` 或 `--skip-tests` 都不能独立签发终验结果。
@@ -99,13 +96,7 @@ cortex_cases tests/test_reasoning_and_verify.py tests/test_agent_discipline.py t
 
 ### G0 同题验证运行时干预
 
-先用现有 pytest 入口查路由、提示、进度、回看、子任务及模型调用路径。以下命令可复测已有断言，不能视为三组实验已实现。M01 冻结输入与判据，M02–M04 补对应断言。复用离线桩和参数化夹具，不建新框架。
-
-```bash
-cortex_cases tests/test_service_routing.py tests/test_use_tools_off.py tests/test_runtime_parity.py
-cortex_cases tests/test_plan_injection.py tests/test_progress_narration.py tests/test_critique_gate.py tests/test_goal_mode.py
-cortex_cases tests/test_thinking.py tests/test_robustness.py tests/test_reasoning_and_verify.py tests/test_parallel_dispatch.py tests/test_model_override.py
-```
+用 `--group g0` 复测已有断言。M01 冻结输入与判据，M02–M04 补对应断言。通过离线测试不能代替同题实验。
 
 **先冻结可比条件。** 按题目固定合成资料及版本、身份授权、可达事实、模型端点与版本、调用方法、参数、时钟、预算、重复次数与评分规则。每组每次用独立会话和空缓存，历史题重放同一前缀。分开报告流式与非流式、有桥与无桥。规则可独立完成的步骤单列零模型对照。A/B/C 只是实验组名。
 
@@ -133,37 +124,10 @@ M01 核对首轮差异，A03 核对各轮材料和作用域，T14 用旧版正�
 
 ### G1–G8 专项与收口
 
-**以下为已有回归入口。** 08 中的行内测试与对应专项组都要跑。测试只证明实际断言的范围。若缺少卡中的正反例，只读卡暂停并另开测试片，其余卡先在指定测试文件补入失败复现，修复后用同一命令复跑。基线卡记录已知差异并断言当前事实，不能把缺陷固定为永久预期。不得通过删用例、放松断言或忽略未收集来放行。
+按卡选择 [verify.sh](../../scripts/verify.sh) 的同名组。例为 G3 与 G4，迁移前件与实装切换使用 `--group g3-g6`（共测及四组），不重复跑。逐项核验断言与副作用，缺例按授权补证。不得用改预期、空收集或跳过必检放行。
 
 ```bash
-# G1 服务与交互
-cortex_cases tests/test_self_manage.py tests/test_retrieval_service.py tests/test_vision_tiers.py
-cortex_cases tests/test_serve_workers.py tests/test_ops_bridge_v2.py
-cortex_cases tests/test_service_readiness.py tests/test_live_turn.py tests/test_service_stage_events.py tests/test_ask_user_question.py
-
-# G2 记忆、知识、技能与会话
-cortex_cases tests/test_context_sessions.py tests/test_midturn_compaction.py
-cortex_cases tests/test_memory_serve_wiring.py tests/test_memory_auto_recall.py tests/test_injection_precision.py tests/test_skills.py tests/test_task_scope.py
-
-# G3–G6 迁移共测，每次迁移前件与对应切换都跑此行及下方 G3 至 G6 全组
-cortex_cases tests/test_parity_rest.py tests/test_subagent.py tests/test_runtime_parity.py tests/test_retrieval_service.py
-
-# G3 工具、人员和任务
-cortex_cases tests/test_use_tools_off.py tests/test_subagent.py tests/test_subagent_roles.py tests/test_subagent_parallel.py tests/test_ops_bridge_v2.py tests/test_mcp_chat_tools.py
-
-# G4 授权执行、产物与资金
-cortex_cases tests/test_mcp_write.py tests/test_approvals.py
-cortex_cases tests/test_plan_mode.py tests/test_action_queue.py tests/test_tool_dispatch_result.py
-cortex_cases tests/test_rule_engine.py tests/test_shadow.py cortex_agent/evals/test_rules_ads.py cortex_agent/evals/test_shadow.py
-cortex_cases tests/test_exec_sandbox.py tests/test_tools_general.py tests/test_runtime_parity.py tests/test_approval_flow.py cortex_agent/evals/test_approval_safety.py
-
-# G5 工程授权、导航、审查与 Git
-cortex_cases tests/test_git_workflow.py tests/test_code_review.py tests/test_engineering_context.py tests/test_parity_rest.py tests/test_runtime_parity.py
-cortex_cases tests/test_service_code_workspace.py tests/test_code_agent.py tests/test_code_nav_tools.py tests/test_code_edit_tools.py tests/test_subagent_roles.py
-
-# G6 兼容、历史、分发
-cortex_cases tests/test_approval_tiers_and_context.py
-cortex_cases tests/test_stream_json.py tests/test_stdio_control.py tests/test_session_import.py tests/test_vision_tiers.py tests/test_retrieval_service.py tests/test_auth_web_login.py
+CPY="$CPY" bash scripts/verify.sh --only-groups --group g3 --group g4
 ```
 
 **SC43 只读专项。** 另跑下列选集。最后一行要实际构建 wheel，可能在隔离环境安装构建依赖。运行含该用例的命令前先核实授权与离线条件。缺条件时只做前两行并记录包体验收阻断，不能用源码中存在模型文件替代实包核验。
@@ -193,10 +157,6 @@ cortex_cases -m slow tests/test_packaging_builtin_model.py
 
 **G7 脱敏交接。** 以下为本仓已有入口，按卡复测涉及的场景。交接断言在 SC28 和 SC35 分别补齐，终验必须全部实跑。禁止用桩伪造 Cortex 的输出。
 
-```bash
-cortex_cases tests/test_approval_flow.py tests/test_tools_general.py
-```
-
 - SC28 以本端真实执行结果和假外部执行器核对状态。取消不续跑，待处理不冒充成功，结果未知标明待回查。区分已写未结算和写入结果未知，两者均不得重放。保存模拟执行器计数、来源与原单引用，停用 Cortex 后再次比对。
 - SC35 由模拟宿主接收可直接阅读的结论、来源、产物引用和动作状态。停用 Cortex、封锁私有目录后，让替换 Agent 桩仅凭宿主授权材料复核结论、追溯来源并打开八表 XLSX。只有私有路径、失效链接或缺来源时明确报告缺口，不能判交付成功。
 - 两组交接均检查未传凭证、审批权、私有推理或原始会话。用调用记录与副作用计数断言交接后回调 Cortex 和动作重放均为零。只证明本端契约，不推断真实替换无损，无需 Codex 适配。
@@ -205,14 +165,10 @@ cortex_cases tests/test_approval_flow.py tests/test_tools_general.py
 
 ```bash
 (cd "$C" && "$CPY" -B -m ruff check . && "$CPY" -B scripts/check_constitution.py)
-cortex_cases --collect-only tests cortex_agent/evals
-cortex_cases tests
-cortex_cases cortex_agent/evals
-cortex_cases tests cortex_agent/evals
-cortex_cases cortex_agent/evals tests
+CPY="$CPY" bash scripts/verify.sh --only-groups --group g8
 ```
 
-终验重做 D01 收集差集，再核对上面两套独跑和两种顺序的实跑结果。每行一次独立启动，双目录行在同一 pytest 进程内运行两个目录。若顺序改变结果，先排查共享状态与夹具污染。逐条记录退出码，不用最后一条的结果掩盖先前失败。
+重做 D01，核对两套独跑和两种顺序的实跑结果。顺序改变结果时查共享状态与夹具污染，任一失败不得签发。
 
 ## 二、业务基线与新增验收
 
@@ -268,11 +224,11 @@ Stage A 仅用合成轨迹。后续改技能或执行已批准的周检时，从
 
 ## 三、阶段隔离与后续业务指标
 
-**Stage A 保持 L0。** 仅在隔离环境验证现有能力，写提案落本地 `proposals.jsonl`。全部验收通过且明确获准才可本地打 `v2.0-clean-baseline`。另获用户明确启动指令才进入 Stage B。此前严禁提前阅读飞书 SOP。下列阶段说明不授权操作、付费、外发或创建计划。
+Stage A 保持 L0，提案仅落本地。按[治理](../GOVERNANCE.md#阶段与专项验收)放行。下表不授予操作、付费、外发或调度权限。
 
 | 后续阶段 | 范围与前提 |
 |---|---|
-| B1 全量通读与规划 | 启动后先按根规约指定入口通读全部 SOP，100% 文件已读打勾并完成映射，不写代码。冲突清单与规划交人类确认 |
+| B1 全量通读与规划 | 启动后先按治理指定入口通读全部 SOP，100% 文件已读打勾并完成映射，不写代码。冲突清单与规划交人类确认 |
 | B2 分片落位 | 确认后按五分法将确定性规则、技能和词表分别落位，不改核心架构。该阶段交付五张各 25 行的内置卡，不限制用户或 KLIEOP 挂载技能。新增场景补 E20 起的回归并通过 |
 | B3 渠道与 L1 | 另获授权后验证本端领星、飞书和宿主接口兼容，保持 `dry_run=True`，演练审批回滚。经批准可每日早上发送诊断与待办，由人手工操作。记录采纳和拒绝，采纳率 ≥70% 才进 L2 |
 | B4 影子与 L2 | 获准后按[外环](06_DUAL_LOOPING_SYSTEM.md)记录 7 至 14 天影子结果，7 天窗口回查真实净省与误否。未达标不得开真实写入 |

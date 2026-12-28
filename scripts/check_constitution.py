@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""
-scripts/check_constitution.py — Amazon Cortex v2 自动化宪法门禁脚本
-
-用途：把 00_AGENTS_CONSTITUTION.md 的人工红线变成机器硬检查。
-用法：python scripts/check_constitution.py [--skip-tests] [--new-only]
-    --skip-tests 只查宪法红线；--new-only 过渡模式仅查新架构（Card 06–12 用，当前等价默认）。
-    默认模式在 Card 13 清理前仍按 LEGACY_STAGE_A_EXCLUDE 排除旧仓路径，清理后转为全仓严查。
-"""
+"""Stage A 分层静态检查，默认另跑 cortex_agent/evals，保留过渡豁免。"""
 
 from __future__ import annotations
 
@@ -49,7 +42,7 @@ FROZEN_CORE_WHITELIST = frozenset({
 LINE_LIMIT_EXEMPTIONS = {"cortex_agent/amazon/rules_ads.py": 400}
 FROZEN_LINE_LIMIT_EXEMPTIONS = {"cortex_agent/amazon/rules_ads.py": 400}
 
-# 禁止出现的历史包袱文件名关键词（00_AGENTS_CONSTITUTION.md 第 2 条）
+# 禁止出现的历史包袱文件名关键词
 # 旧工程模块已合法化，不再按名称禁止；只保留词汇表、向量、MCP 与历史测试前缀。
 FORBIDDEN_NAME_KEYWORDS = (
     "onnx_embedding", "wordpiece", "memory_vectors", "memory_decay", "mcp_pool", "mcp_server",
@@ -1240,8 +1233,8 @@ def check_imports_and_placeholders(root: Path, code_files: list[Path]) -> tuple[
 
 def run_pytest(root: Path) -> tuple[bool, str]:
     evals_dir = root / PACKAGE_DIR / "evals"
-    if not evals_dir.exists():
-        return True, "未发现 evals/ 目录，跳过 pytest（仅 A1 建壳阶段允许）"
+    if not evals_dir.is_dir():
+        return False, "缺少 cortex_agent/evals 目录，请恢复评测集后重试。"
 
     cmd = [sys.executable, "-m", "pytest", str(evals_dir), "-q"]
     proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
@@ -1284,16 +1277,13 @@ def main() -> int:
 
     print("[PASS] 宪法红线（目录白名单 / 行数上限 / 单向依赖 / 防偷懒占位）全部通过")
 
-    if not args.skip_tests:
-        ok, output = run_pytest(root)
-        if not ok:
-            print("\n[FAIL] pytest 验收未通过：")
-            print(output)
-            return 1
-        print(f"[PASS] pytest 验收通过：\n{output}")
+    if args.skip_tests:
+        print("仅静态检查，未运行测试。")
+        return 0
 
-    print("\n=== ALL GREEN：允许 git commit 并进入下一张任务卡 ===")
-    return 0
+    ok, output = run_pytest(root)
+    print(f"[{'PASS' if ok else 'FAIL'}] cortex_agent/evals\n{output}")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

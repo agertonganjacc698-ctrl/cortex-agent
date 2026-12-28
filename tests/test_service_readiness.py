@@ -1237,4 +1237,20 @@ def test_current_repository_passes_constitution_gate(monkeypatch, capsys):
     mod = _load_constitution_gate()
     code, out, calls = _run_gate(mod, REPO_ROOT, monkeypatch, capsys)
     assert (code, len(calls)) == (0, 1)
-    assert "ALL GREEN" in out
+    assert "[PASS] cortex_agent/evals" in out
+    assert "ALL GREEN" not in out
+
+
+@pytest.mark.parametrize("skip, expected", [(False, 1), (True, 0)])
+def test_constitution_without_evals_never_claims_test_success(tmp_path, monkeypatch, capsys, skip, expected):
+    from scripts import check_constitution
+
+    args = ["check_constitution.py", "--root", str(tmp_path)]
+    if skip:
+        args.append("--skip-tests")
+    monkeypatch.setattr(sys, "argv", args)
+    assert check_constitution.main() == expected
+    out = capsys.readouterr().out
+    assert ("仅静态检查" if skip else "缺少 cortex_agent/evals") in out
+    assert "[PASS] cortex_agent/evals" not in out
+    assert "ALL GREEN" not in out
