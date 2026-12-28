@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Optional
 
 from . import config, transcript
@@ -385,3 +386,136 @@ def snapshot(messages: list[dict], tools: Optional[list] = None, model: str = ""
         "estimated": True,
         "model": str(model or ""),
     }
+
+
+# ── A03 本轮材料策略：问候 / 公开概念 / 德国站库存 ─────────────────────────
+_PUNCT_RE = re.compile(r"[\s\u3000!！。.~～?？,，、…:：;；\"'“”‘’()（）\[\]【】]+")
+_GREETING_RE = re.compile(
+    r"^(?:(?:你好|您好|在吗|在不在|在么|在嘛|嗨|哈喽|哈咯|哈啰|早安|早上好|上午好|中午好|"
+    r"下午好|晚上好|晚安|谢谢|多谢|hello|hi|hey|hiya|hithere|goodmorning|goodafternoon|"
+    r"goodevening|thanks|thankyou)[呀啊哦呢嘛吧啦你]*)+$")
+_ALIAS_RE = re.compile(
+    r"^(?:(?:请|以后|今后|平时|你|就|可以|都)*叫我|我叫)[\u4e00-\u9fffA-Za-z0-9_\-]{1,8}[吧啊呀哦]?$")
+_ASK_RE = re.compile(r"谁|什么|啥|怎么|如何|哪|吗|多少")
+_PERSONAL_RE = re.compile(r"我|你|咱们|店铺|账号|账户|诊断|帮我")
+_RESTRICTED_KINDS = ("greeting", "concept", "inventory")
+
+
+def _compact(text: str) -> str:
+    return _PUNCT_RE.sub("", str(text or "").lower())
+
+
+def _is_direct_greeting(text: str) -> bool:
+    norm = _compact(text)
+    return bool(norm) and len(norm) <= 30 and bool(_GREETING_RE.fullmatch(norm))
+
+
+def _is_alias(text: str) -> bool:
+    norm = _compact(text)
+    return (bool(norm) and len(norm) <= 16 and not _ASK_RE.search(norm)
+            and bool(_ALIAS_RE.fullmatch(norm)))
+
+
+def _is_public_concept(text: str) -> bool:
+    low = re.sub(r"\s+", " ", str(text or "").strip().lower()).strip("?？。.!！")
+    compact = re.sub(r"\s+", "", low)
+    if not compact or len(compact) > 40 or _PERSONAL_RE.search(compact):
+        return False
+    if re.fullmatch(r"(?:请问)?(?:什么是|啥是|何为).{1,20}", compact):
+        return True
+    if re.fullmatch(
+            r"(?:请问)?.{1,20}?(?:是什么意思|是啥意思|什么意思|啥意思|怎么定义|如何定义|"
+            r"的定义是什么|定义是什么|的定义|怎么理解|如何理解|怎么解释|是什么|是啥)", compact):
+        return True
+    if re.fullmatch(r"(?:what\s+(?:is|are)|what's|define)\s+[a-z0-9 _\-/]{2,40}", low):
+        return True
+    return bool(re.fullmatch(r"[a-z0-9 _\-/]{2,40}\s+meaning", low))
+
+
+def is_restricted(kind: object) -> bool:
+    return kind in _RESTRICTED_KINDS
+
+
+def classify_turn(message: str) -> str:
+    """本轮材料类别：normal / greeting / concept / inventory。"""
+    text = str(message or "").strip()
+    if not text:
+        return "normal"
+    if _is_public_concept(text):
+        return "concept"
+    if "德国" in text and re.search(r"断货|缺货", text):
+        return "inventory"
+    if _is_direct_greeting(text) or _is_alias(text):
+        return "greeting"
+    return "normal"
+
+
+def greeting_history(messages: object, limit: int = 4) -> list[str]:
+    """问候轮只留直接问候与确定称呼约定，丢掉旧诊断/工具结果。"""
+    if not isinstance(messages, list):
+        return []
+    kept: list[str] = []
+    for row in messages:
+        if not isinstance(row, dict) or row.get("role") != "user" or row.get("tool_calls"):
+            continue
+        content = row.get("content")
+        if isinstance(content, str) and (
+                _is_direct_greeting(content) or _is_alias(content)):
+            kept.append(content.strip())
+    return kept[-max(0, int(limit)):]
+
+
+_INVENTORY_LABELS = (
+    ("available", "可用库存(available)"),
+    ("sales_window", "销售窗口(sales_window)"),
+    ("sales", "窗口销量(sales)"),
+    ("inbound_qty", "在途数量(inbound_qty)"),
+    ("eta", "到货日期(eta)"),
+    ("lead_days", "备货天数(lead_days)"),
+    ("source", "来源(source)"),
+    ("version", "版本(version)"),
+)
+_INVENTORY_DENIED = (
+    "[本轮授权库存资料]\n"
+    "资料不足：未提供与本次授权目标一致的有效库存资料，无法判断德国站该商品是否断货。"
+    "不要推断，也不要从其他站点、历史或页面补充。")
+
+
+def _inventory_scalar(value: object) -> str:
+    if isinstance(value, bool):
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return ""
+        return str(value)
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def inventory_block(authorized_scope: object, inventory_context: object) -> str:
+    """校验宿主提供的合成库存单项并渲染成仅本轮材料；失败不泄露任何传入值。"""
+    scope = authorized_scope.strip() if isinstance(authorized_scope, str) else ""
+    item = inventory_context if isinstance(inventory_context, dict) else None
+    if not scope or item is None:
+        return _INVENTORY_DENIED
+    raw_scope = item.get("scope")
+    if not isinstance(raw_scope, str) or raw_scope != scope:
+        return _INVENTORY_DENIED
+    if item.get("marketplace") != "DE":
+        return _INVENTORY_DENIED
+    sku = _inventory_scalar(item.get("sku"))
+    if not sku:
+        return _INVENTORY_DENIED
+    lines = ["[本轮授权库存资料 —— 仅限本轮使用，不落盘，不得从其他站点或历史补充]",
+             "市场：DE", f"SKU：{sku}"]
+    for key, label in _INVENTORY_LABELS:
+        value = _inventory_scalar(item.get(key))
+        if key == "eta" and not value:
+            value = "未知（到货日期未知）"
+        lines.append(f"{label}：{value or '未知'}")
+    lines.append("规则：只依据以上授权库存资料回答；未知数量或到货日期必须明示未知，"
+                 "不得推断，不得从其他站点、历史或页面补全；资料不足时只提示资料不足。")
+    return "\n".join(lines)

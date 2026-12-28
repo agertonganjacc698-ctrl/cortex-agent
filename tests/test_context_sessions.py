@@ -758,3 +758,431 @@ def test_attachments_and_multimodal_persist_without_reprocessing_images(
     assert res["ok"] and calls["n"] == 1
     prior_user = next(m for m in provider.calls[-1] if m.get("role") == "user")
     assert isinstance(prior_user["content"], list) and "REF_TEXT" in _all_text([prior_user])
+
+
+# ── A03 公开入口本轮材料策略 ────────────────────────────────────────────────
+class _A03Provider:
+    def __init__(self):
+        self.calls = []
+
+    def _record(self, messages, tools):
+        names = []
+        for item in tools or []:
+            fn = item.get("function") if isinstance(item, dict) else None
+            names.append(str((fn or {}).get("name") or ""))
+        self.calls.append({
+            "messages": copy.deepcopy(messages),
+            "tool_names": names,
+            "tool_count": len(tools or []),
+            "tools_chars": len(json.dumps(tools or [], ensure_ascii=False)),
+        })
+
+    def _reply(self, messages):
+        return {"content": "完成", "tool_calls": []}
+
+    def chat(self, messages, tools=None, **kw):
+        self._record(messages, tools)
+        return self._reply(messages)
+
+    def stream_chat(self, messages, tools=None, **kw):
+        self._record(messages, tools)
+        yield {"type": "final", **self._reply(messages), "usage": {}}
+
+
+class _A03ToolProvider(_A03Provider):
+    def _reply(self, messages):
+        if not any(m.get("role") == "tool" for m in messages):
+            return {"content": "", "tool_calls": [{
+                "id": "call_a03",
+                "name": "run_listing_audit",
+                "arguments": {"title": "A03 标题", "bullets": "卖点一；卖点二"},
+            }]}
+        return {"content": "完成", "tool_calls": []}
+
+
+def _a03_run(svc, entry, payload, provider, **kw):
+    if entry == "run":
+        return svc.chat_run(payload, provider=provider, **kw)
+    events = []
+    return svc.chat_stream(payload, lambda ev, data: events.append((ev, data)),
+                           provider=provider, **kw)
+
+
+def _a03_g0(message, sid, **extra):
+    payload = {"message": message, "session_id": sid, "persist": False,
+               "no_memory": True, "inject_retrieval": False,
+               "auto_skill": False, "max_steps": 2}
+    payload.update(extra)
+    return payload
+
+
+def _a03_watch_private(svc, monkeypatch):
+    seen = {}
+
+    def hook(obj, attr, value):
+        def fn(*_a, **_k):
+            seen[attr] = seen.get(attr, 0) + 1
+            return value
+        monkeypatch.setattr(obj, attr, fn)
+
+    hook(svc.memory, "load_instructions", "PRIV_PROFILE")
+    hook(svc.memory, "load_memory_digest", "PRIV_DIGEST")
+    hook(svc.memory, "auto_recall_text", ("PRIV_RECALL", ["n1"]))
+    hook(svc.memory, "index_turn", None)
+    hook(svc.memory_store, "list_pending", [])
+    hook(svc.memory_reflect, "maybe_reflect_async", None)
+    hook(svc.knowledge, "evidence_context", {
+        "text": "PRIV_EVIDENCE", "citations": [{"key": "K1"}],
+        "should_retrieve": True, "risk": "low", "hits": [{"id": "h1"}]})
+    hook(svc.skills, "context_for_query", ("PRIV_SKILL", ["sc1"]))
+    hook(svc.skills, "get_skill", None)
+    return seen
+
+
+def test_a03_greeting_and_concept_strip_private_materials(cortex_home, monkeypatch):
+    from cortex_agent import sessions
+
+    svc = _stub_service(monkeypatch)
+    seen = _a03_watch_private(svc, monkeypatch)
+    sid = sessions.new_id()
+    saved_msgs = [
+        {"role": "system", "content": "OLD_SYSTEM"},
+        {"role": "user", "content": "请叫我小林"},
+        {"role": "assistant", "content": "OLD_DIAG_ASSIST"},
+        {"role": "user", "content": "帮我诊断店铺 B0SECRET 的广告"},
+        {"role": "user", "content": "记住我的偏好"},
+        {"role": "user", "content": "我是做什么的"},
+        {"role": "tool", "content": "TOOL_SECRET"},
+    ]
+    sessions.save(sid, saved_msgs)
+    for entry in ("run", "stream"):
+        provider = _A03Provider()
+        res = _a03_run(svc, entry, _a03_g0("在吗", sid), provider)
+        assert res["ok"] and res["text"] == "完成"
+        call = provider.calls[-1]
+        text = _all_text(call["messages"])
+        assert "请叫我小林" in text and "在吗" in text
+        for bad in ("OLD_SYSTEM", "OLD_DIAG_ASSIST", "B0SECRET", "TOOL_SECRET",
+                    "记住我的偏好", "我是做什么的",
+                    "PRIV_PROFILE", "PRIV_DIGEST", "PRIV_EVIDENCE", "PRIV_SKILL"):
+            assert bad not in text
+        assert call["tool_names"] == [] and call["tool_count"] == 0
+        assert "只读" in text and "批准" in text
+        for bad in ("run_patrol", "code_search", "dispatch_subagent",
+                    "KLIEOP 工作台 — 必须遵守"):
+            assert bad not in text
+
+    hid = sessions.new_id()
+    for entry in ("run", "stream"):
+        provider = _A03Provider()
+        payload = _a03_g0("hello", hid, history=[
+            {"role": "user", "content": "请叫我小林"},
+            {"role": "assistant", "content": "OLD_HIST_ASSIST"},
+            {"role": "user", "content": "诊断店铺 SECRET_HIST"},
+            {"role": "tool", "content": "OLD_TOOL_HIST"},
+        ])
+        res = _a03_run(svc, entry, payload, provider)
+        assert res["ok"]
+        text = _all_text(provider.calls[-1]["messages"])
+        assert "请叫我小林" in text and "hello" in text
+        assert "OLD_HIST_ASSIST" not in text and "SECRET_HIST" not in text
+        assert "OLD_TOOL_HIST" not in text
+
+    for entry in ("run", "stream"):
+        provider = _A03Provider()
+        payload = _a03_g0("在吗", sid, ops_context={"page": "PAGE_SECRET"})
+        _a03_run(svc, entry, payload, provider)
+        text = _all_text(provider.calls[-1]["messages"])
+        assert "请叫我小林" not in text and "PAGE_SECRET" not in text
+
+    for entry in ("run", "stream"):
+        for msg in ("库存周转率怎么定义", "什么是库存周转率", "ACOS 是什么意思"):
+            provider = _A03Provider()
+            payload = _a03_g0(
+                msg, sessions.new_id(), auto_skill=True,
+                system="CALLER_FREE_PAGE", skill="sc11-demo",
+                ops_context={"page": "PAGE_SECRET", "board": "ops"},
+                ops_bridge={"kind": "a03-test"},
+                history=[{"role": "user", "content": "OLD_HISTORY_SECRET"}])
+            res = _a03_run(svc, entry, payload, provider)
+            assert res["ok"] and res["text"] == "完成"
+            call = provider.calls[-1]
+            text = _all_text(call["messages"])
+            assert msg in text and "只读" in text
+            for bad in ("CALLER_FREE_PAGE", "sc11-demo", "PAGE_SECRET",
+                        "OLD_HISTORY_SECRET", "PRIV_PROFILE", "PRIV_DIGEST",
+                        "PRIV_RECALL", "PRIV_EVIDENCE", "PRIV_SKILL",
+                        "KLIEOP 工作台 — 必须遵守"):
+                assert bad not in text
+            assert "请叫我小林" not in text
+    assert not seen, seen
+
+
+def test_a03_default_private_reads_zero_and_normal_kept(cortex_home, monkeypatch):
+    from cortex_agent import sessions
+
+    svc = _stub_service(monkeypatch)
+    seen = _a03_watch_private(svc, monkeypatch)
+    sid = sessions.new_id()
+    sessions.save(sid, [{"role": "system", "content": "OLD_SYSTEM"},
+                        {"role": "user", "content": "OLD_SHOP_SECRET"},
+                        {"role": "assistant", "content": "OLD_ASSIST"}])
+    for entry in ("run", "stream"):
+        provider = _A03Provider()
+        payload = {"message": "库存周转率怎么定义", "session_id": sid,
+                   "auto_skill": True, "interactive": True}
+        res = _a03_run(svc, entry, payload, provider)
+        assert res["ok"]
+        text = _all_text(provider.calls[-1]["messages"])
+        assert "库存周转率怎么定义" in text
+        for bad in ("OLD_SHOP_SECRET", "OLD_ASSIST", "PRIV_PROFILE", "PRIV_DIGEST",
+                    "PRIV_RECALL", "PRIV_EVIDENCE", "PRIV_SKILL"):
+            assert bad not in text
+    assert not seen, seen
+    assert sessions.load(sid) is not None
+
+    seen.clear()
+    for entry in ("run", "stream"):
+        provider = _A03Provider()
+        payload = {"message": "帮我诊断店铺库存和广告 ACOS 表现",
+                   "session_id": sessions.new_id()}
+        res = _a03_run(svc, entry, payload, provider)
+        assert res["ok"]
+        text = _all_text(provider.calls[-1]["messages"])
+        assert "PRIV_DIGEST" in text
+    assert seen.get("load_instructions", 0) >= 2
+    assert seen.get("load_memory_digest", 0) >= 2
+
+    seen.clear()
+    for entry in ("run", "stream"):
+        for msg in ("你好", "库存周转率怎么定义"):
+            provider = _A03Provider()
+            payload = {"message": msg, "session_id": sessions.new_id(),
+                       "references": ["cortex-ref://doc-1"]}
+            res = _a03_run(svc, entry, payload, provider)
+            assert res["ok"]
+            blob = _all_text(provider.calls[-1]["messages"])
+            for bad in ("PRIV_PROFILE", "PRIV_DIGEST", "PRIV_RECALL",
+                        "PRIV_EVIDENCE", "PRIV_SKILL"):
+                assert bad not in blob
+    assert not seen, seen
+
+    for entry in ("run", "stream"):
+        provider = _A03Provider()
+        payload = _a03_g0(
+            "请结合所附文档分析我的广告活动", sessions.new_id(),
+            attachments=[{"kind": "document", "name": "doc.pdf",
+                          "text": "SHARED_DOCUMENT", "ref": "cortex-ref://doc-1"}])
+        res = _a03_run(svc, entry, payload, provider)
+        assert res["ok"]
+        text = _all_text(provider.calls[-1]["messages"])
+        assert "SHARED_DOCUMENT" in text
+        assert "请结合所附文档分析我的广告活动" in text
+
+    seen.clear()
+    for entry in ("run", "stream"):
+        for msg in ("我是谁", "我是做什么的"):
+            provider = _A03Provider()
+            res = _a03_run(svc, entry, {"message": msg,
+                                        "session_id": sessions.new_id()}, provider)
+            assert res["ok"]
+    assert seen.get("load_instructions", 0) >= 4
+
+
+def test_a03_inventory_authorized_missing_and_denied(cortex_home, monkeypatch):
+    from cortex_agent import sessions
+
+    svc = _stub_service(monkeypatch)
+    seen = _a03_watch_private(svc, monkeypatch)
+    ictx = {"scope": "scope-de-1", "marketplace": "DE", "sku": "DE-SKU-A03",
+            "available": 0, "sales_window": "7d", "sales": 12,
+            "inbound_qty": 0, "eta": None, "lead_days": 7,
+            "source": "host", "version": 3,
+            "profit": "FIN_SECRET", "nested": {"secret": "NESTED_SECRET"}}
+    for entry in ("run", "stream"):
+        for msg in ("德国站这款商品会断货吗", "德国站这款会断货吗",
+                    "德国站这款商品会断货吗，替代品和利润影响如何"):
+            provider = _A03Provider()
+            payload = _a03_g0(
+                msg, sessions.new_id(), system="PAGE_FREE_SECRET",
+                skill="sc11-demo", ops_context={"page": "PAGE_SECRET"},
+                history=[{"role": "user", "content": "HISTORY_SECRET"}])
+            res = _a03_run(svc, entry, payload, provider,
+                           authorized_scope="scope-de-1", inventory_context=ictx)
+            assert res["ok"]
+            text = _all_text(provider.calls[-1]["messages"])
+            assert "SKU：DE-SKU-A03" in text
+            assert "可用库存(available)：0" in text
+            assert "在途数量(inbound_qty)：0" in text
+            assert "窗口销量(sales)：12" in text
+            assert "销售窗口(sales_window)：7d" in text
+            assert "备货天数(lead_days)：7" in text
+            assert "到货日期(eta)：未知（到货日期未知）" in text
+            assert "FIN_SECRET" not in text and "NESTED_SECRET" not in text
+            for bad in ("PAGE_FREE_SECRET", "PAGE_SECRET", "HISTORY_SECRET",
+                        "sc11-demo", "PRIV_PROFILE", "PRIV_DIGEST",
+                        "PRIV_EVIDENCE", "PRIV_SKILL", "KLIEOP 工作台 — 必须遵守"):
+                assert bad not in text
+            assert "DE-SKU-A03" not in json.dumps(res["messages"], ensure_ascii=False)
+
+        provider = _A03Provider()
+        res = _a03_run(
+            svc, entry, _a03_g0("德国站这款会断货吗", sessions.new_id()),
+            provider, authorized_scope="scope-de-1",
+            inventory_context={**ictx, "eta": "2027-04-15"})
+        assert res["ok"]
+        eta_text = _all_text(provider.calls[-1]["messages"])
+        assert "到货日期(eta)：2027-04-15" in eta_text
+        assert "到货日期(eta)：未知" not in eta_text
+        assert "到货日期未知" not in eta_text
+
+        bool_ctx = {**ictx, "sku": "DE-SKU-BOOL", "available": True,
+                    "sales": False, "inbound_qty": True}
+        provider = _A03Provider()
+        res = _a03_run(svc, entry, _a03_g0("德国站这款会断货吗", sessions.new_id()),
+                       provider, authorized_scope="scope-de-1",
+                       inventory_context=bool_ctx)
+        assert res["ok"]
+        bool_text = _all_text(provider.calls[-1]["messages"])
+        assert "可用库存(available)：未知" in bool_text
+        assert "窗口销量(sales)：未知" in bool_text
+        assert "在途数量(inbound_qty)：未知" in bool_text
+        assert "true" not in bool_text and "false" not in bool_text
+
+        provider = _A03Provider()
+        res = _a03_run(
+            svc, entry,
+            {"message": "德国站这款商品会断货吗", "session_id": sessions.new_id(),
+             "persist": True, "inject_retrieval": False, "auto_skill": False,
+             "max_steps": 2},
+            provider, authorized_scope="scope-de-1", inventory_context=ictx)
+        assert res["ok"] and "DE-SKU-A03" in _all_text(provider.calls[-1]["messages"])
+
+        nested = {**ictx, "sku": "DE-SKU-NEST",
+                  "available": {"secret": "NESTED_VALUE"}, "sales": ["x"]}
+        provider = _A03Provider()
+        res = _a03_run(svc, entry, _a03_g0("德国站这款会断货吗", sessions.new_id()),
+                       provider, authorized_scope="scope-de-1", inventory_context=nested)
+        assert res["ok"]
+        text = _all_text(provider.calls[-1]["messages"])
+        assert "可用库存(available)：未知" in text and "窗口销量(sales)：未知" in text
+        assert "NESTED_VALUE" not in text
+
+    deny = {**ictx, "sku": "DE-SKU-DENY", "available": 77,
+            "eta": "2099-01-01", "source": "DENY_SOURCE"}
+    deny_cases = [
+        ("", deny, {}),
+        ("scope-other", deny, {}),
+        ("scope-de-1", {**deny, "marketplace": "US"}, {}),
+        ("scope-de-1", {k: v for k, v in deny.items() if k != "sku"}, {}),
+        ("scope-de-1", {**deny, "sku": True}, {}),
+        ("", deny, {"scope": "scope-de-1", "authorized_scope": "scope-de-1",
+                    "ops_context": {"scope": "scope-de-1", "marketplace": "DE"},
+                    "ops_bridge": {"token": "scope-de-1", "store": "scope-de-1"},
+                    "message": "德国站这款商品会断货吗 scope-de-1"}),
+    ]
+    for entry in ("run", "stream"):
+        for auth, ctx_item, extra in deny_cases:
+            provider = _A03Provider()
+            payload = _a03_g0("德国站这款商品会断货吗", sessions.new_id())
+            if extra:
+                payload.update({k: v for k, v in extra.items() if k != "message"})
+                payload["message"] = extra["message"]
+            res = _a03_run(svc, entry, payload, provider,
+                           authorized_scope=auth, inventory_context=ctx_item)
+            assert res["ok"]
+            text = _all_text(provider.calls[-1]["messages"])
+            assert "资料不足" in text
+            for bad in ("DE-SKU-DENY", "DENY_SOURCE", "2099-01-01", "77"):
+                assert bad not in text
+    assert not seen, seen
+
+
+def test_a03_two_step_dispatch_keeps_tool_receipt(cortex_home, monkeypatch):
+    from cortex_agent import sessions
+
+    svc = _stub_service(monkeypatch)
+    orig = svc.agent_loop.dispatch_result
+    log = []
+
+    def dispatch(name, args, ctx, *a, **k):
+        out = orig(name, args, ctx, *a, **k)
+        log.append({"name": name, "args": copy.deepcopy(args), "result": out})
+        return out
+
+    monkeypatch.setattr(svc.agent_loop, "dispatch_result", dispatch)
+    for entry in ("run", "stream"):
+        log.clear()
+        provider = _A03ToolProvider()
+        payload = _a03_g0("请审计亚马逊 listing 标题和五点描述并给出合规修改建议",
+                          sessions.new_id())
+        res = _a03_run(svc, entry, payload, provider)
+        assert res["ok"] and res["text"] == "完成"
+        assert len(log) == 1 and log[0]["name"] == "run_listing_audit"
+        args = log[0]["args"]
+        assert isinstance(args, dict)
+        assert args.get("title") == "A03 标题"
+        assert args.get("bullets") == "卖点一；卖点二"
+        result = log[0]["result"]
+        assert result.ok is True
+        assert len(provider.calls) == 2
+        first, second = provider.calls
+        assert "run_listing_audit" in first["tool_names"]
+        assert first["tool_count"] > 0 and first["tools_chars"] > 0
+        assert not any(m.get("role") == "tool" for m in first["messages"])
+        tool_msgs = [m for m in second["messages"] if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+        assert tool_msgs[0].get("tool_call_id") == "call_a03"
+        assert tool_msgs[0].get("content") == result.text
+        assert len(second["messages"]) > len(first["messages"])
+
+
+def test_a03_restricted_short_system_and_page_schema_independent(cortex_home, monkeypatch):
+    from cortex_agent import sessions
+
+    svc = _stub_service(monkeypatch)
+    seen = _a03_watch_private(svc, monkeypatch)
+    seen_instructions = []
+    orig_instruction = svc.structured.instruction
+    monkeypatch.setattr(
+        svc.structured, "instruction",
+        lambda schema: (seen_instructions.append(schema), orig_instruction(schema))[1])
+    monkeypatch.setattr(svc.structured, "coerce",
+                        lambda text, schema, provider: {"answer": text})
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+    for entry in ("run", "stream"):
+        for msg in ("你好", "库存周转率怎么定义"):
+            provider = _A03Provider()
+            payload = {
+                "message": msg, "session_id": sessions.new_id(), "persist": True,
+                "auto_skill": True, "skill": "manual", "system": "SECRET",
+                "task_id": "task-a03", "response_schema": schema,
+                "ops_bridge": {"kind": "a03-test"},
+                "ops_context": {"board": "schedules", "alias": "PAGE_SECRET"},
+            }
+            res = _a03_run(svc, entry, payload, provider)
+            assert res.get("ok") is True
+            assert res.get("structured") == {"answer": "完成"}
+            call = provider.calls[-1]
+            text = _all_text(call["messages"])
+            assert msg in text and "只读" in text and "批准" in text
+            assert "无人值守" in text and "只读取和出报告，要改的列成建议" in text
+            for bad in ("PAGE_SECRET", "SECRET", "manual",
+                        "KLIEOP 工作台 — 必须遵守", "run_patrol",
+                        "code_search", "dispatch_subagent"):
+                assert bad not in text
+    assert len(seen_instructions) == 4
+    assert not seen, seen
+
+    for entry in ("run", "stream"):
+        provider = _A03Provider()
+        payload = _a03_g0(
+            "每日广告巡检：检查 ACOS 和预算", sessions.new_id(),
+            ops_bridge={"kind": "a03-test"},
+            ops_context={"board": "schedules", "alias": "SCHED_PAGE"},
+            system="CALLER_SCHED")
+        res = _a03_run(svc, entry, payload, provider)
+        assert res["ok"]
+        text = _all_text(provider.calls[-1]["messages"])
+        assert "KLIEOP 工作台 — 必须遵守" in text
+        assert "无人值守" in text and "CALLER_SCHED" in text
