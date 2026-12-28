@@ -1,6 +1,8 @@
 """子 agent 角色：分工、白名单、自定义、以及那条不能破的只读边界。"""
 from __future__ import annotations
 
+import pytest
+
 from cortex_agent import agent_tools, subagents
 
 
@@ -54,10 +56,17 @@ def test_no_role_can_ever_recurse():
         assert "dispatch_subagent" not in got, role.name
 
 
-def test_a_role_that_narrows_to_nothing_falls_back_to_everything():
-    """一个工具都没有的子 agent 只会白跑一轮。"""
+@pytest.fixture
+def legacy_tools_a072b80():
+    """上一兼容实装仍将无交集回退到只读全集。"""
+    return subagents.tools_for
+
+
+def test_a_role_that_narrows_to_nothing_falls_back_to_everything(legacy_tools_a072b80):
     rogue = subagents.Role(name="rogue", description="x", system="y", tools=("并不存在的工具",))
-    assert len(subagents.tools_for(rogue, _readonly())) == len(_readonly())
+    readonly = _readonly()
+    assert readonly
+    assert legacy_tools_a072b80(rogue, readonly) == readonly
 
 
 def test_every_role_prompt_forbids_writing_and_recursing():
@@ -155,3 +164,67 @@ def test_dispatch_without_a_role_is_unchanged(cortex_home, monkeypatch):
     assert out.startswith("【子 agent 结论】")
     assert seen["tools"] == len(_readonly())
     assert seen["max_steps"] == 12
+
+
+# T17 只验证目标契约。SC17 切换时再接实装，当前 Role.tools 不能区分缺省与显式空集。
+@pytest.fixture
+def target_tools():
+    """固定纯读能力样本。每单先验授权，再按可选请求收窄。"""
+    capabilities = {
+        "researcher": {"read_file", "knowledge_search"},
+        "data_analyst": {"read_file", "knowledge_search"},
+        "listing_auditor": {"read_file", "knowledge_search"},
+        "ads_reviewer": {"read_file", "knowledge_search"},
+        "knowledge_auditor": {"knowledge_search", "skill_search"},
+        "code_explorer": {"grep", "code_search"},
+    }
+
+    def discover(role, granted, requested=None):
+        allowed = capabilities[role] & granted
+        return allowed if requested is None else allowed & requested
+
+    return discover
+
+
+@pytest.mark.parametrize(("role", "required"), [
+    ("researcher", "read_file"),
+    ("data_analyst", "read_file"),
+    ("listing_auditor", "knowledge_search"),
+    ("ads_reviewer", "knowledge_search"),
+    ("knowledge_auditor", "skill_search"),
+])
+def test_target_operations_read_only_within_grant(target_tools, role, required):
+    forbidden = {"code_search", "grep", "dispatch_subagent", "write_file", "memory_write",
+                 "run_patrol", "propose_actions"}
+    assert target_tools(role, {required}, None) == {required}
+    assert target_tools(role, set()) == set()
+    assert target_tools(role, {required}, set()) == set()
+    assert target_tools(role, {required}, forbidden) == set()
+    assert target_tools(role, forbidden) == set()
+    assert target_tools(role, forbidden | {required}) == {required}
+
+
+def _check_target(discover):
+    assert discover("researcher", {"read_file"}) == {"read_file"}, "ordinary"
+    assert discover("code_explorer", {"grep"}) == {"grep"}, "approved"
+
+
+def test_target_approved_engineering_and_ordinary_reads(target_tools):
+    _check_target(target_tools)
+    assert target_tools("code_explorer", {"grep"}, set()) == set()
+    assert target_tools("code_explorer", {"grep"}, {"code_search"}) == set()
+
+
+@pytest.mark.parametrize(("mutated_role", "case"), [
+    ("researcher", "ordinary"),
+    ("code_explorer", "approved"),
+])
+def test_target_detects_leak_and_missing_tool(target_tools, mutated_role, case):
+    def faulty(role, granted):
+        tools = target_tools(role, granted)
+        if role == mutated_role:
+            return tools | {"code_search"} if role == "researcher" else tools - {"grep"}
+        return tools
+
+    with pytest.raises(AssertionError, match=case):
+        _check_target(faulty)
