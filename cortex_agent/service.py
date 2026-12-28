@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Sequence
 from urllib.parse import parse_qs, urlparse
 
 from . import (
@@ -1761,7 +1761,8 @@ def code_repair(payload: dict[str, Any]) -> dict[str, Any]:
 def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
              authorized_scope: str = "",
              evidence_result: dict[str, Any] | None = None,
-             inventory_context: dict[str, Any] | None = None) -> dict[str, Any]:
+             inventory_context: dict[str, Any] | None = None,
+             host_skills: Sequence[skills.Skill] | None = None) -> dict[str, Any]:
     """Run one embedded agent turn for KLIEOP.
 
     The HTTP service defaults to read-only plan mode so write/execute tools do
@@ -1826,7 +1827,7 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
     turn_kind = _turn_kind(message)
     messages, created_at, turn_base = _chat_messages(
         message, payload, ctx, turn_kind=turn_kind, inventory_context=inventory_context,
-        evidence_result=evidence_result)
+        evidence_result=evidence_result, host_skills=host_skills)
     turn_user_index = turn_base
     persisted_user = getattr(ctx, "persisted_user_message", None)
     events: list[dict[str, Any]] = []
@@ -1915,7 +1916,8 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
                 client_gone: "threading.Event | None" = None, *,
                 authorized_scope: str = "",
                 evidence_result: dict[str, Any] | None = None,
-                inventory_context: dict[str, Any] | None = None) -> dict[str, Any]:
+                inventory_context: dict[str, Any] | None = None,
+                host_skills: Sequence[skills.Skill] | None = None) -> dict[str, Any]:
     """Run one embedded agent turn and emit SSE-style events through send(event, data).
 
     每条事件在发给这个客户端的同时，**也记进这条会话的活轮日志**（live_turn）。
@@ -1931,7 +1933,8 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
         return _chat_stream(payload, send_to_client, provider, client_gone, holder,
                             authorized_scope=authorized_scope,
                             evidence_result=evidence_result,
-                            inventory_context=inventory_context)
+                            inventory_context=inventory_context,
+                            host_skills=host_skills)
     finally:
         live = holder.get("live")
         if live is not None:
@@ -1943,7 +1946,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
                  client_gone: "threading.Event | None",
                  holder: dict[str, Any], *, authorized_scope: str = "",
                  evidence_result: dict[str, Any] | None = None,
-                 inventory_context: dict[str, Any] | None = None) -> dict[str, Any]:
+                 inventory_context: dict[str, Any] | None = None,
+                 host_skills: Sequence[skills.Skill] | None = None) -> dict[str, Any]:
     from .providers import LLMError, build_chain
 
     def send(event: str, data: dict[str, Any]) -> None:
@@ -2072,7 +2076,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         stage("context", "载入会话历史与记忆")
         messages, created_at, turn_base = _chat_messages(
             message, payload, ctx, route, turn_kind=turn_kind,
-            inventory_context=inventory_context, evidence_result=evidence_result)
+            inventory_context=inventory_context, evidence_result=evidence_result,
+            host_skills=host_skills)
     except ValueError as exc:
         data = {"ok": False, "error": str(exc)}
         send("error", data)
@@ -2101,13 +2106,15 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # 就用同一套 skills.context_for_query，并把命中结果发给前端画技能芯片。
     # 闲聊路线不选技能：一句问候配一本 1600 字的运营手册，除了把模型往
     # "按手册做审计"带没有别的作用。
-    if (payload.get("auto_skill") and not str(payload.get("skill") or "").strip()
-            and turn_kind == "normal"
+    if (turn_kind == "normal"
+            and payload.get("auto_skill") and not str(payload.get("skill") or "").strip()
             and not route.is_chat and not route.is_quick
             # 同一道领域闸：写代码的轮次不该被塞进一本运营手册
             and _wants_domain_context(task_scope._user_said(message), ctx)):
         stage("skills", "匹配技能")
-        matched = _auto_skill_context(message, messages)
+        matched = _auto_skill_context(
+            message, messages, system_text=str(payload.get("system") or ""),
+            host_skills=host_skills)
         if matched:
             send("skill_match", stream_json.skill_match_event(ctx.session_id, matched))
 
@@ -4362,7 +4369,8 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
                    route: "routing.Route | None" = None, *,
                    evidence_result: dict[str, Any] | None = None,
                    turn_kind: str | None = None,
-                   inventory_context: Any = None) -> tuple[list[dict[str, Any]], float | None, int]:
+                   inventory_context: Any = None,
+                   host_skills: Sequence[skills.Skill] | None = None) -> tuple[list[dict[str, Any]], float | None, int]:
     # chat / quick / board 路线本来就关了汇报闭环，这里只处理 work 路线
     mode = _memory_mode(payload, ctx)
     restricted = context.is_restricted(turn_kind)
@@ -4438,8 +4446,9 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
         )
         if _scheduled_turn(payload, ctx):
             system += "\n- 这一轮无人值守：只读取和出报告，要改的列成建议。"
+    caller_system = "" if restricted else str(payload.get("system") or "")
     if not restricted and payload.get("system"):
-        system += "\n\n[调用方系统上下文]\n" + str(payload.get("system") or "")
+        system += "\n\n[调用方系统上下文]\n" + caller_system
     # Explicit skill injection: caller passes `skill` (id) to load a built-in /
     # user skill's playbook into this turn's system prompt. Unlike retrieval
     # (which injects knowledge only), this makes the skill body actually present
@@ -4448,7 +4457,10 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
     if skill_id:
         sk = skills.get_skill(skill_id)
         if sk:
-            system += "\n\n[必须遵循的技能 Skill]\n" + skills.render_skill(sk)
+            effective, already_rendered = skills.prepare_system_skill(
+                sk, caller_system, host_skills)
+            if not already_rendered:
+                system += "\n\n[必须遵循的技能 Skill]\n" + skills.render_skill(effective)
         else:
             system += f"\n\n[提示] 调用方请求的技能 `{skill_id}` 未找到，请按通用流程处理。"
     created_at = None
@@ -4707,7 +4719,8 @@ def _attachments_note(payload: dict[str, Any]) -> str:
     return "".join(blocks)
 
 
-def _auto_skill_context(message: str, messages: list) -> list[dict[str, Any]]:
+def _auto_skill_context(message: str, messages: list, *, system_text: str = "",
+                        host_skills: Sequence[skills.Skill] | None = None) -> list[dict[str, Any]]:
     """按用户问题自动匹配 skill、注入本轮 user 消息，返回命中列表供 skill_match 事件用。
 
     serve 一直只做知识证据注入、不选技能（选技能只有 CLI 会做），于是同一个问题
@@ -4718,51 +4731,86 @@ def _auto_skill_context(message: str, messages: list) -> list[dict[str, Any]]:
     自然不会命中，多一道判断反而多一处会跟 CLI 走偏的地方。
     """
     try:
-        sctx, sids = skills.context_for_query(message, limit=2)
+        result = skills.context_for_query(message, limit=2)
     except Exception:  # noqa: BLE001 — 技能匹配失败绝不该让整轮对话挂掉
         return []
+    if not isinstance(result, tuple) or len(result) != 2:
+        return []
+    sctx, sids = result
     if not sctx or not sids:
         return []
-    note = ("\n\n[Cortex Skill：本轮相关可复用流程]\n" + sctx
-            + "\n\n要求：优先按 skill workflow 组织执行步骤；涉及事实依据时再结合知识库。")
-    for msg in reversed(messages):
-        if msg.get("role") != "user":
-            continue
-        content = msg.get("content")
-        if isinstance(content, str):
-            msg["content"] = content + note
-        elif isinstance(content, list):
-            # 多模态消息：追加到文本块，图片块原样不动。
-            for part in content:
-                if isinstance(part, dict) and part.get("type") == "text":
-                    part["text"] = str(part.get("text") or "") + note
-                    break
-            else:
-                content.insert(0, {"type": "text", "text": note})
-        break
-    scores: dict[str, float] = {}
-    for line in str(sctx).splitlines():
-        head = line.strip()
-        if not head.startswith("[skill:"):
-            continue
-        end = head.find("]")
-        if end < 0:
-            continue
-        sid, sep, rest = head[len("[skill:"):end].partition(" score=")
-        if not sid or not sep:
-            continue
-        try:
-            scores[sid] = float(rest.strip())
-        except ValueError:
-            continue
+    raw_entries = getattr(result, "entries", None)
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw_entries, (list, tuple)) and raw_entries:
+        for row in raw_entries:
+            if not isinstance(row, tuple) or len(row) != 3:
+                continue
+            sk, score, segment = row
+            if not isinstance(sk, skills.Skill) or not isinstance(segment, str):
+                continue
+            entries.append({"id": sk.id, "skill": sk, "score": score, "segment": segment})
+    structured = bool(entries) and len(entries) == len(raw_entries)
+    if not structured:
+        entries = []
+        for sid in sids:
+            sk = skills.get_skill(sid)
+            entries.append({"id": sid, "skill": sk, "score": 0, "segment": None})
+        kept = entries
+        filtered_text = str(sctx)
+    else:
+        kept = []
+        segments: list[str] = []
+        changed = False
+        for entry in entries:
+            sk = entry["skill"]
+            effective, already = skills.prepare_system_skill(
+                sk, system_text, host_skills)
+            if already:
+                continue
+            segment = entry["segment"]
+            if effective is not sk:
+                entry["skill"] = effective
+                segment = skills.render_context_entry(effective, entry["score"])
+                entry["segment"] = segment
+                changed = True
+            kept.append(entry)
+            segments.append(segment)
+        if not changed and len(kept) == len(entries):
+            filtered_text = str(sctx)
+        elif kept:
+            filtered_text = "\n\n".join(segments)
+            max_chars = getattr(result, "max_chars", 1800)
+            if isinstance(max_chars, int) and max_chars > 0 and len(filtered_text) > max_chars:
+                filtered_text = filtered_text[:max_chars].rstrip() + "\n…"
+        else:
+            filtered_text = ""
+    if filtered_text:
+        note = ("\n\n[Cortex Skill：本轮相关可复用流程]\n" + filtered_text
+                + "\n\n要求：优先按 skill workflow 组织执行步骤；涉及事实依据时再结合知识库。")
+        for msg in reversed(messages):
+            if msg.get("role") != "user":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                msg["content"] = content + note
+            elif isinstance(content, list):
+                # 多模态消息：追加到文本块，图片块原样不动。
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        part["text"] = str(part.get("text") or "") + note
+                        break
+                else:
+                    content.insert(0, {"type": "text", "text": note})
+            break
     out: list[dict[str, Any]] = []
-    for sid in sids:
-        sk = skills.get_skill(sid)
+    for entry in entries:
+        sid = str(entry["id"])
+        sk = entry.get("skill")
         out.append({
             "id": sid,
             "title": (sk.title if sk else sid),
             "domain": (sk.domain if sk else ""),
-            "score": scores.get(sid, 0),
+            "score": entry.get("score", 0),
         })
     return out
 
