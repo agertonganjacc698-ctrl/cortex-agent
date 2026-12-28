@@ -1,6 +1,6 @@
 # Cortex 执行队列
 
-**这里是执行顺序与状态的唯一正本。读取前门禁第一片阻断保留。CI 双套离线证据汇总首片已验并在本地接纳。A01-自验执行（E）仅 macOS 私有入口已验并在本地接纳，A01-自验收尾（F）已在 macOS 独验归档，A01 门禁已验。T17 测试已验，SC17-止写已验，A07 MCP 临时 CSV 进行中。** 先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
+**这里是执行顺序与状态的唯一正本。读取前门禁第一片阻断保留。CI 双套离线证据汇总首片已验并在本地接纳。A01-自验执行（E）仅 macOS 私有入口已验并在本地接纳，A01-自验收尾（F）已在 macOS 独验归档，A01 门禁已验。T17 测试已验，SC17-止写已验，A07 模拟领星及组合来源 进行中。** 先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
 
 ## 如何开始
 
@@ -94,8 +94,8 @@
 | A01-自验收尾（F） | E 已独验归档，合案已确认。先静证旧直达断开，双循环仅经 E。读前核同根与完整清单，保留授权、预算和去重，写后清稿，前后台终态一致。失败与未验证如实呈现，命令成功不代表验证通过 | **已验 · macOS**。基点及回退点 `5e904b4`，仅撤 F 三件，保留 E。实施 `f-impl` 的 `288bf2b`，独测 `f-qa`。首次 76 分，修正仅暂存即重跑和忽略文件漏验，复验 98 分。按 [05](docs/refactor/05_EVALS_AND_MIGRATION.md) 守卫 378、六件 73、关联 942+74 通过，平台跳过 49。双入口实测退出 0 和 1 均如实收尾。证据 `20261228T111447-resume-f/out/f2-*`、`qa-f2-*` 和 `lead-f2-*`。Linux 未签。 |
 | SC17-止写 | T17 后、A07 前。属 SC17 子片，不计入 58 项。仅限 `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py` 和 `tests/test_subagent_roles.py`。阻断子任务隐写，保留授权主线。复跑 G3、迁移共测和 G3–G6 全组。未验不开，复开须经 SC17 正式切换 | **已验 · 止写** `df1443d`，回退 `a1dbd04`。独验 100 分，守卫 378、角色 30、G3–G6 规定分组通过，平台跳过 49。五角色报告和提案均零新增，授权主线仍生成两报告及三条提案。未复开。证据 `20261228T111447-resume-f/out/s-*`。 |
 | A07-1 | 本地 CSV。仅 `cortex_agent/agent_tools.py`、`cortex_agent/patrol.py` 和 `tests/test_plan_mode.py`。只读零写，授权主线保留报告 | **已验** `e166dee`，回退 `a5d9cb6`，独验 98 分。证据 `20261228T111447-resume-f/out/q1-*`。 |
-| A07-2 | MCP 临时 CSV。仅 `cortex_agent/agent_tools.py` 和 `tests/test_plan_mode.py`。拒绝时不拉数、不落临时文件，授权走本机桩 | **进行中**，本登记为回退点 |
-| A07-3 | 模拟领星与组合来源。仅 `cortex_agent/agent_tools.py` 和 `tests/test_plan_mode.py`。未授权不取数、不记影子账，授权用本地桩 | 待办 |
+| A07-2 | MCP 临时 CSV。仅 `cortex_agent/agent_tools.py` 和 `tests/test_plan_mode.py`。拒绝时不拉数、不落临时文件，授权走本机桩 | **已验** `4728197`，回退 `c2005e2`，独验 99 分。证据 `20261228T111447-resume-f/out/q2-*`。 |
+| A07-3 | 模拟领星与组合来源。仅 `cortex_agent/agent_tools.py` 和 `tests/test_plan_mode.py`。未授权不取数、不记影子账，授权用本地桩 | **进行中**，本登记为回退点 |
 | A02-轻探活 | SC02 后。区分明确请求的就绪检查与完整能力深检。测首次和连续轻探的加载和文件增量，保留旧接口与鉴权。G1 | 待办 |
 | A02-调用方 | A02-轻探活 通过后。核实 `self_manage.py` 前检和等待真正走到新路径，旧服务兼容单列，拒绝、超时和错身份不绕过。G1 | 待办 |
 | K01 | P0 冻结下列七类契约及同题夹具。核对候选关联项、已知缺口和安全边界。阻断证据不完整的候选，不强制先完成无关深改 | 待批 |
