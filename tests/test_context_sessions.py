@@ -1,6 +1,9 @@
 """上下文压缩 + 会话持久化。"""
 from __future__ import annotations
 
+import copy
+import json
+
 
 class _FakeProvider:
     def __init__(self, summary="要点：ASIN B0X 否词3个；用户偏好保守。"):
@@ -367,3 +370,391 @@ def test_sessions_id_survives_burst_generation(cortex_home):
     ids = {sessions.new_id() for _ in range(2000)}
     assert len(ids) == 2000
     assert all(sessions.is_safe_id(i) for i in ids)
+
+
+class _CaptureProvider:
+    def __init__(self):
+        self.calls = []
+
+    def _save(self, messages):
+        self.calls.append(copy.deepcopy(messages))
+
+    def chat(self, messages, tools=None, **kw):
+        self._save(messages)
+        return {"content": "完毕 [K1]", "tool_calls": []}
+
+    def stream_chat(self, messages, tools=None, **kw):
+        self._save(messages)
+        yield {"type": "final", "content": "完毕 [K1]", "tool_calls": [], "usage": {}}
+
+
+def _stub_service(monkeypatch):
+    from cortex_agent import service as svc
+
+    monkeypatch.setattr(svc.ops_bridge, "release", lambda *_a, **_k: None)
+    monkeypatch.setattr(svc.memory_reflect, "maybe_reflect_async", lambda *_a, **_k: None)
+    return svc
+
+
+def _all_text(messages):
+    out = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            out.append(content)
+        elif isinstance(content, list):
+            out.extend(str(p.get("text") or "") for p in content
+                       if isinstance(p, dict) and p.get("type") == "text")
+    return "\n".join(out)
+
+
+def _source():
+    return [{"key": "K1", "id": "k-11", "title": "SC11来源"}]
+
+
+def test_three_turns_keep_one_injection_per_turn_and_rewind(cortex_home, monkeypatch):
+    from cortex_agent import checkpoints, sessions
+
+    svc = _stub_service(monkeypatch)
+    provider = _CaptureProvider()
+    sid = sessions.new_id()
+    msg = "请核对亚马逊广告活动 AC-1 的否词和预算建议"
+    state = {"ev": "EVID_V1", "skill": "SKILL_V1", "page": "PAGE_1"}
+    skill_calls = []
+
+    class _Skill:
+        def __init__(self, title):
+            self.id = "sc11-demo"
+            self.title = title
+            self.domain = "ops"
+            self.body = "自动技能正文"
+
+    def fake_skill(query, limit=2, max_chars=1800):
+        skill_calls.append((query, limit, max_chars))
+        return (f"[skill:sc11-demo score=0.9] {state['skill']} 标题", ["sc11-demo"])
+
+    monkeypatch.setattr(svc.skills, "context_for_query", fake_skill)
+    monkeypatch.setattr(svc.skills, "get_skill",
+                        lambda sid: _Skill(f"{state['skill']} 标题") if sid == "sc11-demo" else None)
+    monkeypatch.setattr(svc.skills, "search",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("search")))
+
+    def no_retrieval(*a, **k):
+        raise AssertionError("provided evidence must not be re-retrieved")
+
+    monkeypatch.setattr(svc.knowledge, "evidence_context", no_retrieval)
+
+    def make_payload():
+        return {"message": msg, "session_id": sid, "persist": True, "auto_skill": True,
+                "ops_bridge": {"kind": "sc11-test"},
+                "ops_context": {"board": "schedules", "marker": state["page"]},
+                "inject_retrieval": True}
+
+    assert svc._ops_unattended(make_payload()) is True
+
+    def evidence():
+        return {"text": f"{state['ev']} 证据正文", "citations": _source(),
+                "should_retrieve": True, "risk": "low", "hits": [{"id": "h1"}]}
+
+    for turn in range(1, 4):
+        events = []
+        res = svc.chat_stream(make_payload(), lambda ev, data: events.append((ev, data)),
+                              provider=provider, evidence_result=evidence())
+        assert res["ok"] and res["session_id"] == sid
+        assert "[K1]" in res["text"]
+        seen = provider.calls[-1]
+        text = _all_text(seen)
+        assert text.count("EVID_V1") == 1
+        assert text.count("SKILL_V1") == 1
+        assert text.count("PAGE_1") == 1
+        assert len([m for m in seen if m.get("role") == "user"]) == turn
+        assert all("message_format" not in m and "persisted_user_message" not in m
+                   for m in seen)
+        skill_events = [data for ev, data in events if ev == "skill_match"]
+        assert len(skill_events) == 1
+        skill_blob = json.dumps(skill_events[0], ensure_ascii=False)
+        assert "sc11-demo" in skill_blob and state["skill"] in skill_blob
+        public_blob = json.dumps(res["messages"], ensure_ascii=False)
+        assert "EVID_V1" not in public_blob and "SKILL_V1" not in public_blob
+        assert "PAGE_1" not in public_blob
+        assert [m["content"] for m in res["messages"]
+                if m.get("role") == "user"] == [msg] * turn
+    assert len(skill_calls) == 3 and all(c[1] == 2 and c[2] == 1800
+                                         for c in skill_calls)
+
+    data = sessions.load(sid)
+    assert sessions.is_separated_format(data)
+    assert [m["content"] for m in data["messages"] if m.get("role") == "user"] == [msg] * 3
+    blob = json.dumps(data["messages"], ensure_ascii=False)
+    assert "EVID_V1" not in blob and "SKILL_V1" not in blob and "PAGE_1" not in blob
+
+    state.update(ev="EVID_V2", skill="SKILL_V2", page="PAGE_2")
+    events = []
+    res = svc.chat_stream(make_payload(), lambda ev, data: events.append((ev, data)),
+                          provider=provider, evidence_result=evidence())
+    assert res["ok"] and res["session_id"] == sid
+    assert "[K1]" in res["text"]
+    text = _all_text(provider.calls[-1])
+    assert text.count("EVID_V2") == 1 and text.count("SKILL_V2") == 1
+    assert text.count("PAGE_2") == 1
+    assert "EVID_V1" not in text and "SKILL_V1" not in text and "PAGE_1" not in text
+    skill_events = [data for ev, data in events if ev == "skill_match"]
+    assert len(skill_events) == 1
+    assert "SKILL_V2" in json.dumps(skill_events[0], ensure_ascii=False)
+    assert len(skill_calls) == 4
+    public_blob = json.dumps(res["messages"], ensure_ascii=False)
+    assert "EVID_V2" not in public_blob and "SKILL_V2" not in public_blob
+    assert "PAGE_2" not in public_blob
+    assert [m["content"] for m in sessions.load(sid)["messages"]
+            if m.get("role") == "user"] == [msg] * 4
+
+    rewound = checkpoints.rewind(sid, 1, files=False)
+    assert rewound.get("prompt") == msg
+
+
+def test_chat_run_evidence_result_gate_retry_and_failures(cortex_home, monkeypatch):
+    from cortex_agent import sessions
+
+    svc = _stub_service(monkeypatch)
+    provider = _CaptureProvider()
+    msg = "请核对亚马逊广告活动 AC-1 的否词和预算建议"
+    calls = {"n": 0}
+
+    def fake_evidence(message, limit=4):
+        calls["n"] += 1
+        return {"text": "RETRIEVED_V1", "citations": _source(),
+                "should_retrieve": True, "risk": "low", "hits": [{"id": "r1"}]}
+
+    monkeypatch.setattr(svc.knowledge, "evidence_context", fake_evidence)
+    monkeypatch.setattr(svc.skills, "context_for_query",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("auto skill")))
+
+    class _Skill:
+        title = "显式技能"
+        domain = "ops"
+
+    monkeypatch.setattr(svc.skills, "get_skill",
+                        lambda sid: _Skill() if sid == "sc11-explicit" else None)
+    monkeypatch.setattr(svc.skills, "render_skill", lambda _sk: "EXPLICIT_SKILL_BODY")
+
+    sid = sessions.new_id()
+    given = {"text": "GIVEN_V1", "citations": _source(),
+             "should_retrieve": True, "risk": "medium", "hits": [{"id": "h1"}]}
+    payload = {"message": msg, "session_id": sid, "persist": True,
+               "evidence_result": {"text": "PAYLOAD_ONLY"}}
+    res = svc.chat_run(payload, provider=provider, evidence_result=given)
+    assert res["ok"] and res["session_id"] == sid
+    assert "[K1]" in res["text"]
+    assert calls["n"] == 0
+    text = _all_text(provider.calls[-1])
+    assert text.count("GIVEN_V1") == 1
+    assert "RETRIEVED_V1" not in text and "PAYLOAD_ONLY" not in text
+    assert [m["content"] for m in res["messages"]
+            if m.get("role") == "user"] == [msg]
+    assert "GIVEN_V1" not in json.dumps(res["messages"], ensure_ascii=False)
+    assert [m["content"] for m in sessions.load(sid)["messages"]
+            if m.get("role") == "user"] == [msg]
+
+    res = svc.chat_run({"message": msg, "session_id": sid, "persist": True,
+                        "skill": "sc11-explicit"}, provider=provider)
+    assert res["ok"] and "[K1]" in res["text"]
+    assert calls["n"] == 1
+    text = _all_text(provider.calls[-1])
+    assert "EXPLICIT_SKILL_BODY" in text and text.count("RETRIEVED_V1") == 1
+    assert "GIVEN_V1" not in text
+
+    res = svc.chat_run({"message": msg, "session_id": sid, "persist": True,
+                        "inject_retrieval": False}, provider=provider,
+                       evidence_result={"text": "BLOCKED_V2", "citations": []})
+    assert res["ok"] and calls["n"] == 1
+    text = _all_text(provider.calls[-1])
+    assert "BLOCKED_V2" not in text and "RETRIEVED_V1" not in text
+
+    res = svc.chat_run({"message": msg, "session_id": sessions.new_id(), "persist": True},
+                       provider=provider,
+                       evidence_result={"text": "", "citations": [], "hits": [],
+                                        "should_retrieve": True, "risk": "none"})
+    assert res["ok"] and calls["n"] == 1
+    assert "Cortex 本地知识检索" not in _all_text(provider.calls[-1])
+
+    res = svc.chat_run({"message": msg, "session_id": sessions.new_id(), "persist": True},
+                       provider=provider,
+                       evidence_result={"text": "NOT_QUERIED", "citations": _source(),
+                                        "hits": [], "should_retrieve": False, "risk": "none"})
+    assert res["ok"] and calls["n"] == 1
+    assert "NOT_QUERIED" not in _all_text(provider.calls[-1])
+
+    res = svc.chat_run({"message": msg, "session_id": sessions.new_id(), "persist": True},
+                       provider=provider,
+                       evidence_result={"error": "search_failed", "text": "STALE_TEXT",
+                                        "citations": _source(), "hits": [{"id": "stale"}],
+                                        "should_retrieve": True, "risk": "high"})
+    assert res["ok"] and calls["n"] == 1
+    text = _all_text(provider.calls[-1])
+    assert "STALE_TEXT" not in text and "Cortex 本地知识检索" not in text
+
+    def broken_evidence(*a, **k):
+        calls["n"] += 1
+        raise RuntimeError("retrieval down")
+
+    monkeypatch.setattr(svc.knowledge, "evidence_context", broken_evidence)
+    res = svc.chat_run({"message": msg, "session_id": sessions.new_id(), "persist": True},
+                       provider=provider)
+    assert res["ok"] and calls["n"] == 2
+    assert "Cortex 本地知识检索" not in _all_text(provider.calls[-1])
+
+
+def test_legacy_injected_session_is_isolated_and_archive_unchanged(cortex_home, monkeypatch):
+    from cortex_agent import sessions
+
+    svc = _stub_service(monkeypatch)
+    provider = _CaptureProvider()
+    new_message = "请核对亚马逊广告活动 AC-1 的否词和预算建议"
+    headers = (
+        "[Cortex 本地知识检索 / 亚马逊知识证据]",
+        "[Cortex Skill：本轮相关可复用流程]",
+        "[Cortex 内置亚马逊知识库：本轮相关摘录]",
+    )
+    for idx, header in enumerate(headers):
+        sid = f"legacy-injected-sc11-{idx}"
+        text_part = f"旧问题\n\n{header}\nOLD_EVIDENCE"
+        content = ([{"type": "text", "text": text_part},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+                   if idx == len(headers) - 1 else text_part)
+        raw = {"id": sid, "created": 100.0, "updated": 200.0, "model": "old",
+               "messages": [
+                   {"role": "system", "content": "旧系统"},
+                   {"role": "user", "content": content},
+                   {"role": "assistant", "content": "旧回答"}],
+               "usage": {}, "stats": {}, "steps": [], "skill_matches": [],
+               "turn_times": [], "origin": "", "cwd": ""}
+        path = sessions.path_for(sid)
+        path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        before = path.read_bytes()
+        events = []
+        res = svc.chat_stream(
+            {"message": new_message, "session_id": sid,
+             "persist": True, "inject_retrieval": True,
+             "history": [{"role": "user", "content": "HISTORY_OLD"}]},
+            lambda ev, data: events.append((ev, data)), provider=provider,
+            evidence_result={"text": "NEW_EVID", "citations": _source(),
+                             "should_retrieve": True, "risk": "none", "hits": [{"id": "h1"}]})
+        assert res["ok"] and res["session_id"] and res["session_id"] != sid
+        assert path.read_bytes() == before
+        text = _all_text(provider.calls[-1])
+        assert "OLD_EVIDENCE" not in text and "旧问题" not in text
+        assert "HISTORY_OLD" not in text and "NEW_EVID" in text
+        start = next(data for ev, data in events if ev == "start")
+        assert start["session_id"] == res["session_id"]
+        new_data = sessions.load(res["session_id"])
+        assert sessions.is_separated_format(new_data)
+        assert [m["content"] for m in new_data["messages"] if m.get("role") == "user"] == [
+            new_message]
+
+
+def test_plain_legacy_history_and_tool_pairs_survive_and_literal_marker_roundtrip(
+        cortex_home, monkeypatch):
+    from cortex_agent import sessions
+
+    svc = _stub_service(monkeypatch)
+    provider = _CaptureProvider()
+    sid = "legacy-plain-sc11"
+    old_messages = [
+        {"role": "user", "content": "旧普通问题"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_1", "type": "function",
+             "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "工具回执原样"},
+        {"role": "assistant", "content": "旧普通回答"},
+    ]
+    sessions.save(sid, old_messages)
+    res = svc.chat_run(
+        {"message": "继续问", "session_id": sid, "persist": True},
+        provider=provider,
+        evidence_result={"text": "", "citations": [], "should_retrieve": False,
+                         "risk": "none", "hits": []})
+    assert res["ok"] and res["session_id"] == sid
+    seen = provider.calls[-1]
+    assert any(m.get("role") == "user" and m.get("content") == "旧普通问题" for m in seen)
+    call_msg = next(m for m in seen if m.get("tool_calls"))
+    tool_msg = next(m for m in seen if m.get("role") == "tool")
+    assert call_msg["tool_calls"] == old_messages[1]["tool_calls"]
+    assert tool_msg["tool_call_id"] == "call_1" and tool_msg["content"] == "工具回执原样"
+    data = sessions.load(sid)
+    assert sessions.is_separated_format(data)
+    assert [m["content"] for m in data["messages"] if m.get("role") == "user"] == [
+        "旧普通问题", "继续问"]
+    assert any(m.get("role") == "tool" and m.get("content") == "工具回执原样"
+               for m in data["messages"])
+    assert sessions.current_turn_index(sid) == 1
+    listing = {row["id"]: row for row in sessions.listing()}
+    assert listing[sid]["turns"] == 2 and listing[sid]["preview"].startswith("旧普通")
+
+    literal_sid = sessions.new_id()
+    literal = "原话保留：\n\n[工程上下文] 现在是 LITERAL_MARK"
+    res = svc.chat_run({"message": literal, "session_id": literal_sid, "persist": True},
+                       provider=provider,
+                       evidence_result={"text": "EVID_LITERAL_ONE", "citations": _source(),
+                                        "should_retrieve": True, "risk": "none", "hits": [{"id": "l1"}]})
+    assert res["ok"] and res["session_id"] == literal_sid
+    assert [m["content"] for m in res["messages"]
+            if m.get("role") == "user"] == [literal]
+    res = svc.chat_run({"message": "第二轮", "session_id": literal_sid, "persist": True},
+                       provider=provider,
+                       evidence_result={"text": "EVID_LITERAL_TWO", "citations": _source(),
+                                        "should_retrieve": True, "risk": "none", "hits": [{"id": "l2"}]})
+    assert res["ok"] and res["session_id"] == literal_sid
+    assert [m["content"] for m in res["messages"]
+            if m.get("role") == "user"] == [literal, "第二轮"]
+    text = _all_text(provider.calls[-1])
+    assert text.count("LITERAL_MARK") == 1
+    assert "EVID_LITERAL_ONE" not in text and "EVID_LITERAL_TWO" in text
+    data = sessions.load(literal_sid)
+    assert [m["content"] for m in data["messages"] if m.get("role") == "user"] == [
+        literal, "第二轮"]
+    detail = svc._public_session_detail(data)
+    assert any("LITERAL_MARK" in m["content"] for m in detail["messages"])
+    rewound = svc.chat_rewind({"session_id": literal_sid, "turn": 0,
+                               "expect": literal, "files": False})
+    assert rewound.get("ok") and rewound.get("prompt") == literal
+
+
+def test_attachments_and_multimodal_persist_without_reprocessing_images(
+        cortex_home, monkeypatch):
+    from cortex_agent import sessions, vision
+
+    svc = _stub_service(monkeypatch)
+    provider = _CaptureProvider()
+    calls = {"n": 0}
+
+    def fake_route(content, uris, _cfg, _note):
+        calls["n"] += 1
+        return content, list(uris), {"tier": "T1"}
+
+    monkeypatch.setattr(vision, "route_images", fake_route)
+    sid = sessions.new_id()
+    payload = {
+        "message": "看图说话",
+        "session_id": sid,
+        "persist": True,
+        "images": ["data:image/png;base64,AAAA"],
+        "attachments": [{"kind": "document", "name": "brief.txt",
+                         "ref": "cortex-ref://doc-1", "text": "文档正文 REF_TEXT"}],
+    }
+    res = svc.chat_run(payload, provider=provider,
+                       evidence_result={"text": "", "citations": [],
+                                        "should_retrieve": False, "risk": "none", "hits": []})
+    assert res["ok"] and calls["n"] == 1
+    data = sessions.load(sid)
+    user = next(m for m in data["messages"] if m.get("role") == "user")
+    assert isinstance(user["content"], list)
+    text = _all_text([user])
+    assert "看图说话" in text and "REF_TEXT" in text and "cortex-ref://doc-1" in text
+    assert any(p.get("type") == "image_url" for p in user["content"])
+    res = svc.chat_run({"message": "继续", "session_id": sid, "persist": True},
+                       provider=provider,
+                       evidence_result={"text": "", "citations": [],
+                                        "should_retrieve": False, "risk": "none", "hits": []})
+    assert res["ok"] and calls["n"] == 1
+    prior_user = next(m for m in provider.calls[-1] if m.get("role") == "user")
+    assert isinstance(prior_user["content"], list) and "REF_TEXT" in _all_text([prior_user])

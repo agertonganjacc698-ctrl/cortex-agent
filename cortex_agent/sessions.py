@@ -93,6 +93,44 @@ _STEPS_MAX = 2000
 _TURN_TIMES_MAX = 2000
 _SKILL_MATCH_MAX = 200
 
+# 新格式：messages 里只存用户原话（含当轮附件/多模态），每轮的证据/技能/页面注入
+# 不进存档。旧文件没有这个标记，判定是否需要隔离时不能把它当成新原话。
+SEPARATED_USER_FORMAT = "original-v1"
+
+
+def is_separated_format(data: Any) -> bool:
+    return isinstance(data, dict) and str(data.get("message_format") or "") == SEPARATED_USER_FORMAT
+
+
+_LEGACY_INJECTION_MARKERS = (
+    "[Cortex 本地知识检索 / 亚马逊知识证据]",
+    "[Cortex 内置亚马逊知识库：本轮相关摘录]",
+    "[Cortex Skill：本轮相关可复用流程]",
+    "[工程上下文]",
+    "[用户附图 —— 视觉模型代读的内容]",
+    "[用户附件 —— 文档正文]",
+)
+
+
+def has_legacy_injected_messages(data: Any) -> bool:
+    """旧会话里是否有无法和新原话区分的注入内容。"""
+    if not isinstance(data, dict) or is_separated_format(data):
+        return False
+    messages = data.get("messages")
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        texts = ([str(p.get("text") or "") for p in content
+                  if isinstance(p, dict) and p.get("type") == "text"]
+                 if isinstance(content, list) else [str(content or "")])
+        if any(f"\n\n{marker}" in text for text in texts
+               for marker in _LEGACY_INJECTION_MARKERS):
+            return True
+    return False
+
 
 class SessionExists(FileExistsError):
     """An exclusive import lost a race or found an existing transcript."""
@@ -120,10 +158,11 @@ def _publish_new(path: Path, payload: str) -> None:
 
 def save(sid: str, messages: list[dict], *, model: str = "", usage: Optional[dict] = None,
          created: Optional[float] = None, origin: Optional[str] = None,
-         cwd: Optional[str] = None, if_absent: bool = False) -> None:
+         cwd: Optional[str] = None, if_absent: bool = False,
+         message_format: Optional[str] = None) -> None:
     with _lock_for(sid):
         _save(sid, messages, model=model, usage=usage, created=created,
-              origin=origin, cwd=cwd, if_absent=if_absent)
+              origin=origin, cwd=cwd, if_absent=if_absent, message_format=message_format)
 
 
 def _save(sid: str, messages: list[dict], *, model: str = "", usage: Optional[dict] = None,
@@ -132,7 +171,7 @@ def _save(sid: str, messages: list[dict], *, model: str = "", usage: Optional[di
           stats: Optional[dict] = None,
           turn_times: Optional[list[dict]] = None,
           origin: Optional[str] = None, cwd: Optional[str] = None,
-          if_absent: bool = False) -> None:
+          if_absent: bool = False, message_format: Optional[str] = None) -> None:
     p = path_for(sid)
     # steps/skill_matches/stats/turn_times/origin/cwd 没传时**沿用盘上那份**，不能当成"清空"：
     # `save()` 是整份覆盖语义（CLI 每轮就这么写），它不知道也不关心这些，但不该顺手把它们抹掉。
@@ -142,7 +181,7 @@ def _save(sid: str, messages: list[dict], *, model: str = "", usage: Optional[di
     # 关心的字段。漏掉的话就是：serve 写下的 origin 被 CLI 的下一轮抹掉、反之亦然，
     # 于是左栏的「终端」标记时有时无 —— 这种"偶尔不对"最难查。
     if (steps is None or skill_matches is None or stats is None or turn_times is None
-            or origin is None or cwd is None):
+            or origin is None or cwd is None or message_format is None):
         prev = {} if if_absent else load(sid) or {}
         if steps is None:
             steps = list(prev.get("steps") or [])
@@ -156,6 +195,8 @@ def _save(sid: str, messages: list[dict], *, model: str = "", usage: Optional[di
             origin = str(prev.get("origin") or "")
         if cwd is None:
             cwd = str(prev.get("cwd") or "")
+        if message_format is None:
+            message_format = str(prev.get("message_format") or "")
     data = {"id": sid, "created": created or time.time(), "updated": time.time(),
             "model": model, "messages": messages, "usage": usage or {},
             # 整条会话的累计账（轮数/步数/挂钟时间/模型时间/token）。**存累计而不是
@@ -180,6 +221,8 @@ def _save(sid: str, messages: list[dict], *, model: str = "", usage: Optional[di
             # 自动建工作区等于静默把访问面开出去。
             "origin": str(origin or ""),
             "cwd": str(cwd or "")}
+    if message_format:
+        data["message_format"] = str(message_format)
     if if_absent:
         _publish_new(p, json.dumps(data, ensure_ascii=False))
         return
@@ -242,7 +285,8 @@ def current_turn_index(sid: str) -> int:
     """磁盘上最后一条真实用户消息是第几轮（0 起）。没有则 -1。"""
     with _lock_for(sid):
         data = load(sid) or {}
-        return _visible_user_count(list(data.get("messages") or [])) - 1
+        msgs = list(data.get("messages") or [])
+        return _visible_user_count(msgs) - 1
 
 
 def note_turn_time(sid: str, turn: int, *, started_at: Optional[float] = None,
@@ -287,7 +331,8 @@ def append_turn(sid: str, system: str, new_messages: list[dict], *, model: str =
                 usage: Optional[dict] = None, created: Optional[float] = None,
                 steps: Optional[list[dict]] = None,
                 skill_matches: Optional[list[dict]] = None,
-                turn_stat: Optional[dict] = None) -> None:
+                turn_stat: Optional[dict] = None,
+                message_format: Optional[str] = None) -> None:
     """把**这一轮新增的**消息并进磁盘上那份，而不是拿内存里的整份覆盖。
 
     为什么不能整份覆盖：一轮的流程是"开始时读全部历史 → 跑 → 结束时写回全部"。
@@ -314,7 +359,8 @@ def append_turn(sid: str, system: str, new_messages: list[dict], *, model: str =
               steps=list(cur.get("steps") or []) + list(steps or []),
               skill_matches=list(cur.get("skill_matches") or []) + list(skill_matches or []),
               stats=(_merge_stats(cur.get("stats") or {}, turn_stat)
-                     if turn_stat else dict(cur.get("stats") or {})))
+                     if turn_stat else dict(cur.get("stats") or {})),
+              message_format=message_format)
 
 
 def truncate(sid: str, n_messages: int, turn: int, dropped_calls: Optional[set] = None) -> None:
@@ -381,8 +427,12 @@ def listing(limit: int = 20) -> list[dict[str, Any]]:
             first_user = next((m.get("content", "") for m in msgs
                                if m.get("role") == "user"
                                and not transcript.is_injected_user_message(m.get("content"))), "")
+            turns = transcript.visible_turns(msgs)
+            if isinstance(first_user, list):
+                first_user = " ".join(str(p.get("text") or "") for p in first_user
+                                      if isinstance(p, dict) and p.get("type") == "text")
             out.append({"id": d.get("id", f.stem), "updated": d.get("updated"),
-                        "turns": transcript.visible_turns(msgs),
+                        "turns": turns,
                         "preview": (first_user or "")[:50],
                         # 来源与起始目录：ops 左栏据此把终端会话标成「终端」。
                         # 老会话文件里没有这两个键，取空串 —— 消费方按"空=未知"处理。

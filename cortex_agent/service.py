@@ -176,26 +176,48 @@ def chat_rewind(payload: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {"ok": False, "error": "bad_turn", "detail": "turn 不对"}
     from . import transcript
+    data = sessions.load(sid) or {}
+    separated = sessions.is_separated_format(data)
+    raw_prompt = None
     expect = str(payload.get("expect") or "").strip()
     if expect:
         # 界面数的轮号可能对不上（追加指令各算一轮、但界面上不单独成格），按原话找最近的那一轮
-        users = [m for m in (sessions.load(sid) or {}).get("messages") or []
-                 if m.get("role") == "user" and not transcript.is_injected_user_message(m.get("content"))]
-        hits = [i for i, m in enumerate(users)
-                if task_scope._user_said(transcript._text_of(m.get("content"))).strip() == expect
-                or transcript._text_of(m.get("content")).strip().startswith(expect + "\n\n[")]
+        if separated:
+            users = [m for m in data.get("messages") or []
+                     if isinstance(m, dict) and m.get("role") == "user"
+                     and not _is_gate_turn_message(m)]
+            hits = [i for i, m in enumerate(users)
+                    if transcript._text_of(m.get("content")).strip() == expect]
+        else:
+            users = [m for m in data.get("messages") or []
+                     if m.get("role") == "user"
+                     and not transcript.is_injected_user_message(m.get("content"))]
+            hits = [i for i, m in enumerate(users)
+                    if task_scope._user_said(transcript._text_of(m.get("content"))).strip() == expect
+                    or transcript._text_of(m.get("content")).strip().startswith(expect + "\n\n[")]
         if not hits:
             return {"ok": False, "error": "bad_turn", "detail": "找不到这句话，请刷新页面再试。"}
         turn = min(hits, key=lambda i: abs(i - turn))
+    if separated:
+        users = [m for m in data.get("messages") or []
+                 if isinstance(m, dict) and m.get("role") == "user"
+                 and not _is_gate_turn_message(m)]
+        if 0 <= turn < len(users):
+            raw_prompt = transcript._text_of(users[turn].get("content"))
     live = live_turn.get(sid)
     if live is not None and live.running:
         return {"ok": False, "error": "busy", "detail": "这条会话正在跑，先停下再回退。"}
     if payload.get("dry_run"):
         p = checkpoints.plan(sid, turn)
         p.pop("_first", None)
+        if separated and raw_prompt is not None:
+            p["prompt"] = raw_prompt
         return {"ok": True, "dry_run": True, "turn": turn, **p}
-    return checkpoints.rewind(sid, turn, files=payload.get("files", True) is not False,
-                              force=payload.get("force") is True)
+    res = checkpoints.rewind(sid, turn, files=payload.get("files", True) is not False,
+                             force=payload.get("force") is True)
+    if separated and raw_prompt is not None and isinstance(res, dict) and res.get("ok", True):
+        res["prompt"] = raw_prompt
+    return res
 
 
 def _model_failure(model_cfg: dict[str, Any], exc: Exception) -> dict[str, Any]:
@@ -1737,7 +1759,8 @@ def code_repair(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
-             authorized_scope: str = "") -> dict[str, Any]:
+             authorized_scope: str = "",
+             evidence_result: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run one embedded agent turn for KLIEOP.
 
     The HTTP service defaults to read-only plan mode so write/execute tools do
@@ -1788,6 +1811,7 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
     # 绝不从 payload / HTTP / workspace / asin / 桥 token 推导授权。
     ctx.authorized_scope = _clean_authorized_scope(authorized_scope)
     ctx.no_memory = bool(payload.get("no_memory"))
+    _isolate_legacy_session(payload, ctx)
 
     tool_route = routing.classify(
         message,
@@ -1798,7 +1822,10 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
     turn_tools = _restrict_tools(ctx, _tools_for(
         payload, tool_route, ctx.session_id, str(getattr(ctx, "turn_model", "") or "")))
 
-    messages, created_at, turn_base = _chat_messages(message, payload, ctx)
+    messages, created_at, turn_base = _chat_messages(
+        message, payload, ctx, evidence_result=evidence_result)
+    turn_user_index = turn_base
+    persisted_user = getattr(ctx, "persisted_user_message", None)
     events: list[dict[str, Any]] = []
 
     def narrate(text: str) -> None:
@@ -1827,7 +1854,9 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
                 try:
                     sessions.append_turn(
                         ctx.session_id, str(messages[0].get("content") or "") if messages else "",
-                        messages[turn_base:], model=model_cfg.get("model", ""), usage={}, created=created_at)
+                        _replace_turn_user(persisted_user, messages[turn_base:]),
+                        model=model_cfg.get("model", ""), usage={}, created=created_at,
+                        message_format=sessions.SEPARATED_USER_FORMAT)
                 except Exception:  # noqa: BLE001 —— 落盘失败不能盖掉真正的报错
                     pass
         return {"ok": False, "error": "model_error", "detail": str(exc), "events": events,
@@ -1841,7 +1870,7 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
         "session_id": ctx.session_id,
         "text": text,
         "events": events,
-        "messages": _public_messages(messages),
+        "messages": _public_turn_messages(messages, turn_user_index, persisted_user),
         # 本轮真正用的模型（可能被 payload.model 覆盖过），不是全局那个 ——
         # 前端拿它刷新模型芯片，报全局的会让"切了却显示没切"。
         "model": _model_snapshot(model_cfg),
@@ -1868,10 +1897,11 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
             sessions.append_turn(
                 ctx.session_id,
                 str(messages[0].get("content") or "") if messages else "",
-                messages[turn_base:],
+                _replace_turn_user(persisted_user, messages[turn_base:]),
                 model=model_cfg.get("model", ""),
                 usage={},
                 created=created_at,
+                message_format=sessions.SEPARATED_USER_FORMAT,
             )
         # 情景记忆跟着落盘走：调用方说了这一轮不留档，就不该偷偷记进记忆库。
         _record_turn_memory(payload, ctx, message, text)
@@ -1880,7 +1910,8 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
 
 def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | None = None,
                 client_gone: "threading.Event | None" = None, *,
-                authorized_scope: str = "") -> dict[str, Any]:
+                authorized_scope: str = "",
+                evidence_result: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run one embedded agent turn and emit SSE-style events through send(event, data).
 
     每条事件在发给这个客户端的同时，**也记进这条会话的活轮日志**（live_turn）。
@@ -1894,7 +1925,8 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
     holder: dict[str, Any] = {}
     try:
         return _chat_stream(payload, send_to_client, provider, client_gone, holder,
-                            authorized_scope=authorized_scope)
+                            authorized_scope=authorized_scope,
+                            evidence_result=evidence_result)
     finally:
         live = holder.get("live")
         if live is not None:
@@ -1904,7 +1936,8 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
 
 def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | None,
                  client_gone: "threading.Event | None",
-                 holder: dict[str, Any], *, authorized_scope: str = "") -> dict[str, Any]:
+                 holder: dict[str, Any], *, authorized_scope: str = "",
+                 evidence_result: dict[str, Any] | None = None) -> dict[str, Any]:
     from .providers import LLMError, build_chain
 
     def send(event: str, data: dict[str, Any]) -> None:
@@ -1970,6 +2003,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         ctx.asin = str(payload.get("asin") or "")
     ctx.authorized_scope = _clean_authorized_scope(authorized_scope)
     ctx.no_memory = bool(payload.get("no_memory"))
+    _isolate_legacy_session(payload, ctx)
     if remote_approval or auto_approval:
         # 放行档也接上审批通道：普通写操作照样不弹（accept_edits 先判），但发邮件、
         # 改广告这类**对外动作**由 ops 要求逐条确认，没有通道就只能拒绝。
@@ -2029,11 +2063,14 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     stage("intake", "读取这一轮的输入")
     try:
         stage("context", "载入会话历史与记忆")
-        messages, created_at, turn_base = _chat_messages(message, payload, ctx, route)
+        messages, created_at, turn_base = _chat_messages(
+            message, payload, ctx, route, evidence_result=evidence_result)
     except ValueError as exc:
         data = {"ok": False, "error": str(exc)}
         send("error", data)
         return data
+    turn_user_index = turn_base
+    persisted_user = getattr(ctx, "persisted_user_message", None)
     # 会话 id 到手就开活轮日志 —— 从 start 这条事件起，所有事件都同时记一份，
     # 别的连接（切回来的页面、刷新后的页面、另一台机器）据此把进度接上。
     if payload.get("persist", True) and not _session_persist_blocked(payload, ctx):
@@ -2074,14 +2111,17 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # 现在先写用户这句话，再把本轮起点推到它后面 —— 收尾时只追加模型的回答和
     # 工具消息，不会重复。写盘失败绝不能打断这一轮：最坏退回改动前的行为。
     main_turn_idx = -1        # 这一轮是这条会话的第几轮（时间账挂在它上面）
+    user_persisted = False
     if payload.get("persist", True) and not _session_persist_blocked(payload, ctx):
         try:
             sessions.append_turn(
                 ctx.session_id,
                 str(messages[0].get("content") or "") if messages else "",
-                messages[turn_base:],
-                model=model_cfg.get("model", ""), created=created_at)
+                [persisted_user] if persisted_user else messages[turn_base:turn_base + 1],
+                model=model_cfg.get("model", ""), created=created_at,
+                message_format=sessions.SEPARATED_USER_FORMAT)
             turn_base = len(messages)
+            user_persisted = True
             # 用户那句话已经落盘了 —— 顺手把"这一轮几点开始的"也落下。收尾时再补
             # 结束时刻和时长。中途断电/进程被杀时盘上至少留着起点，而不是一片空白。
             main_turn_idx = sessions.current_turn_index(ctx.session_id)
@@ -2187,6 +2227,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
             return                      # 跨店/业务线索轮次不落共享会话，也不回写无范围记忆
         steps = list(turn_steps.values())
         new_messages = list(messages[turn_base:])
+        if not user_persisted:
+            new_messages = _replace_turn_user(persisted_user, new_messages)
         # **已经流到用户眼前的字就是事实，必须留住。**
         # 模型在流到一半时报错（额度用尽、连接断），agent_loop 还没来得及把这段
         # 正文 append 进 messages —— 但用户屏幕上明明白白有一整篇。此前那一篇
@@ -2217,7 +2259,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
                 str(messages[0].get("content") or "") if messages else "",
                 new_messages,
                 model=model_cfg.get("model", ""), usage={}, created=created_at,
-                steps=steps, skill_matches=skill_rows, turn_stat=turn_stat)
+                steps=steps, skill_matches=skill_rows, turn_stat=turn_stat,
+                message_format=sessions.SEPARATED_USER_FORMAT)
         except Exception:  # noqa: BLE001 —— 落盘失败不该再把这一轮也搭进去
             pass
         # 情景记忆 + 够门槛就后台反思。取 new_messages 里最后一条 assistant 正文：
@@ -2328,7 +2371,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         "session_id": ctx.session_id,
         "text": out.get("text", ""),
         "usage": out.get("usage") or {},
-        "messages": _public_messages(messages),
+        "messages": _public_turn_messages(messages, turn_user_index, persisted_user),
         "read_only": bool(plan_mode),
         # 这一轮有多少个写操作是被"只读"档挡下的。界面据此说清楚"这不是出错，是档位"
         # —— 否则用户只会看到模型转述的"被拦截"，然后去待审批页空等（只读档不产生
@@ -4107,6 +4150,47 @@ def _session_persist_blocked(payload: dict[str, Any], ctx: ToolContext) -> bool:
     return _memory_mode(payload, ctx) != "personal" and not _scheduled_turn(payload, ctx)
 
 
+def _isolate_legacy_session(payload: dict[str, Any], ctx: ToolContext) -> None:
+    """旧格式会话里可能混着注入块，区分不了原话时只读旧档，换新会话继续。"""
+    if _session_persist_blocked(payload, ctx):
+        return
+    sid = str(getattr(ctx, "session_id", "") or "")
+    if not sid:
+        return
+    data = sessions.load(sid)
+    if data and sessions.has_legacy_injected_messages(data):
+        ctx.session_id = sessions.new_id()
+        ctx.legacy_session_isolated = True
+
+
+def _replace_turn_user(persisted_user: Any, new_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out = list(new_messages)
+    if not isinstance(persisted_user, dict):
+        return out
+    stored = {"role": "user", "content": persisted_user.get("content")}
+    if out and isinstance(out[0], dict) and out[0].get("role") == "user":
+        out[0] = stored
+    elif not out or str(out[0].get("role") or "") != "user":
+        out.insert(0, stored)
+    return out
+
+
+def _append_user_text(content: Any, extra: str) -> Any:
+    if isinstance(content, list):
+        parts = [dict(part) if isinstance(part, dict) else part for part in content]
+        if not extra:
+            return parts
+        for part in parts:
+            if isinstance(part, dict) and part.get("type") == "text":
+                part["text"] = str(part.get("text") or "") + extra
+                return parts
+        parts.insert(0, {"type": "text", "text": extra})
+        return parts
+    if not extra:
+        return content
+    return str(content or "") + extra
+
+
 # ── 记忆的三个开关 ────────────────────────────────────────────────────────────
 #
 # serve 这条路不只服务人机对话：定时巡检、任务台续跑、ad_audit 走的都是同一个
@@ -4249,7 +4333,8 @@ def _record_turn_memory(payload: dict[str, Any], ctx: ToolContext,
 
 
 def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
-                   route: "routing.Route | None" = None) -> tuple[list[dict[str, Any]], float | None, int]:
+                   route: "routing.Route | None" = None, *,
+                   evidence_result: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], float | None, int]:
     # chat / quick / board 路线本来就关了汇报闭环，这里只处理 work 路线
     mode = _memory_mode(payload, ctx)
     lvl = guard_level.apply(ctx, str(getattr(ctx, "turn_model", "") or ""))
@@ -4345,7 +4430,7 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
             messages.insert(0, {"role": "system", "content": system})
     else:
         messages = [{"role": "system", "content": system}]
-        history = ([] if hide_session
+        history = ([] if hide_session or getattr(ctx, "legacy_session_isolated", False)
                    else (payload.get("history") if isinstance(payload.get("history"), list) else []))
         for row in history[-20:]:
             if not isinstance(row, dict):
@@ -4354,11 +4439,6 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
             if role not in ("user", "assistant"):
                 continue
             messages.append({"role": role, "content": str(row.get("content") or "")})
-    user_content = message
-    if route is not None and route.is_board:
-        user_content += routing.board_hint(route)
-    if route is not None and route.is_quick:
-        user_content += routing.quick_hint(route)
     # 用户真正打的那句话（切掉历史注入块）—— 检索判据只能看人说的话。
     said = task_scope._user_said(message)
     trivial = memory.is_trivial_prompt(said)
@@ -4371,24 +4451,61 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
     # 这道闸 CLI 一直有（chat_ui._looks_like_code_task），**serve 一直没有** —— 而
     # 工作台走的正是 serve。于是同一句"帮我看下这个图片点不开的问题"，在终端里被挡掉，
     # 在工作台里照注一堆亚马逊证据。两条路的行为必须一致。
+    evidence_block = ""
     if payload.get("inject_retrieval", True) and not trivial \
             and not (route is not None and route.is_chat) and _wants_domain_context(said, ctx):
-        evidence = knowledge.evidence_context(message, limit=4)
-        ctx.knowledge_citations = list(evidence.get("citations") or [])
-        ctx.knowledge_retrieval_expected = bool(evidence.get("should_retrieve"))
+        if evidence_result is not None:
+            evidence = evidence_result if isinstance(evidence_result, dict) else {
+                "error": "invalid evidence_result"}
+        else:
+            try:
+                evidence = knowledge.evidence_context(message, limit=4)
+            except (OSError, ValueError, RuntimeError) as exc:
+                evidence = {"error": str(exc) or exc.__class__.__name__}
+            if not isinstance(evidence, dict):
+                evidence = {"error": "invalid evidence_context"}
+        raw_error = str(evidence.get("error") or "").strip()
+        raw_text = "" if raw_error else str(evidence.get("text") or "")
+        raw_citations = ([] if raw_error
+                         else (list(evidence.get("citations") or [])
+                               if isinstance(evidence.get("citations"), (list, tuple)) else []))
+        raw_hits = evidence.get("hits")
+        hit_count = (len(raw_hits) if isinstance(raw_hits, (list, tuple))
+                     else (raw_hits if isinstance(raw_hits, (int, float))
+                           and not isinstance(raw_hits, bool) else 0))
+        if raw_error:
+            evidence_status = "failed"
+        elif evidence.get("should_retrieve") is False:
+            evidence_status = "not_queried"
+        elif raw_text.strip() or raw_citations or hit_count > 0:
+            evidence_status = "hit"
+        else:
+            evidence_status = "empty"
+        if evidence_status == "hit":
+            ctx.knowledge_citations = raw_citations
+            ctx.knowledge_retrieval_expected = bool(evidence.get("should_retrieve"))
+            if raw_text.strip():
+                evidence_block = (
+                    "\n\n[Cortex 本地知识检索 / 亚马逊知识证据]\n" + raw_text
+                    + "\n要求：采用摘录时在对应事实句末引用 [K#]；区分官方事实、账户观测、分析推断和运营假设。"
+                    + "广告指标必须保留报表、时间、币种、归因窗口/模型和销售范围；归因销售不等于增量销售，账户现象不等于官方算法。"
+                )
+        else:
+            ctx.knowledge_citations = []
+            ctx.knowledge_retrieval_expected = False
         ctx.knowledge_risk = str(evidence.get("risk") or "none")
         ctx.knowledge_query = message
-        if evidence.get("text"):
-            user_content += (
-                "\n\n[Cortex 本地知识检索 / 亚马逊知识证据]\n" + str(evidence["text"])
-                + "\n要求：采用摘录时在对应事实句末引用 [K#]；区分官方事实、账户观测、分析推断和运营假设。"
-                + "广告指标必须保留报表、时间、币种、归因窗口/模型和销售范围；归因销售不等于增量销售，账户现象不等于官方算法。"
-            )
+        ctx.knowledge_retrieval_status = evidence_status
+        ctx.knowledge_retrieval_error = raw_error if evidence_status == "failed" else ""
+        ctx.knowledge_hits = raw_hits
     else:
         ctx.knowledge_citations = []
         ctx.knowledge_retrieval_expected = False
         ctx.knowledge_risk = "none"
         ctx.knowledge_query = message
+        ctx.knowledge_retrieval_status = "not_queried"
+        ctx.knowledge_retrieval_error = ""
+        ctx.knowledge_hits = None
     # ── 每轮自动召回：把 model-driven 改成 runtime-driven ──────────────────
     #
     # P0 让模型**知道**记忆里有什么（索引层进 system），这一步让它**不必想起来去查**。
@@ -4397,6 +4514,7 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
     # 三道门：① 记忆读开关（自动化轮次/临时会话在这里就被挡掉）；
     # ② trivial —— "好的"查不出东西，还会把上个话题的残留带进来；
     # ③ 去重 —— 召回块跟着 user 消息一起落盘，不去重会在长会话里堆成山。
+    memory_block = ""
     if (_memory_read_on(payload, ctx) and not trivial
             and config.get_setting("memory_auto_recall", True)):
         try:
@@ -4406,19 +4524,29 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
                 scope=(_authorized_scope_of(ctx) if mode == "scoped" else ""),
                 limit=int(config.get_setting("memory_auto_recall_limit", 4) or 4))
             if body:
-                user_content += memory.recall_block(body)
+                memory_block = memory.recall_block(body)
                 ctx.memory_recall = {"count": len(names), "names": names}
         except Exception:  # noqa: BLE001 —— 召回失败就当没召回，绝不能拖垮这一轮
             pass
-    user_content += _attachments_note(payload)
+    attachments_note = _attachments_note(payload)
+    persisted_plain = message + attachments_note
+    # 图片处理只跑一次：模型输入和持久化原话共用这次结果，只在模型那份上加本轮注入。
+    persisted_content = _with_payload_images(persisted_plain, payload, ctx)
+    extra = ""
+    if route is not None and route.is_board:
+        extra += routing.board_hint(route)
+    if route is not None and route.is_quick:
+        extra += routing.quick_hint(route)
+    extra += evidence_block + memory_block
     if isinstance(payload.get("response_schema"), dict):
-        user_content += structured.instruction(payload["response_schema"])
+        extra += structured.instruction(payload["response_schema"])
     if payload.get("persist", True):
-        user_content += agent_loop.turn_context_note(ctx.ops_context if ctx.ops_bridge else None)
+        extra += agent_loop.turn_context_note(ctx.ops_context if ctx.ops_bridge else None)
+    ctx.persisted_user_message = {"role": "user", "content": persisted_content}
     # 本轮起点：这之前都是历史，这之后（含这条 user 和后续工具/回答）才是本轮新增。
     # 落盘时只写这一段，见 sessions.append_turn —— 整份覆盖会吃掉并发的另一轮。
     base = len(messages)
-    messages.append({"role": "user", "content": _with_payload_images(user_content, payload, ctx)})
+    messages.append({"role": "user", "content": _append_user_text(persisted_content, extra)})
     return messages, created_at, base
 
 
@@ -4545,11 +4673,21 @@ def _auto_skill_context(message: str, messages: list) -> list[dict[str, Any]]:
             else:
                 content.insert(0, {"type": "text", "text": note})
         break
-    scores = {}
-    try:
-        scores = {sk.id: score for sk, score in skills.search(message, limit=len(sids))}
-    except Exception:  # noqa: BLE001
-        pass
+    scores: dict[str, float] = {}
+    for line in str(sctx).splitlines():
+        head = line.strip()
+        if not head.startswith("[skill:"):
+            continue
+        end = head.find("]")
+        if end < 0:
+            continue
+        sid, sep, rest = head[len("[skill:"):end].partition(" score=")
+        if not sid or not sep:
+            continue
+        try:
+            scores[sid] = float(rest.strip())
+        except ValueError:
+            continue
     out: list[dict[str, Any]] = []
     for sid in sids:
         sk = skills.get_skill(sid)
@@ -4599,12 +4737,45 @@ def _with_payload_images(user_content: str, payload: dict[str, Any], ctx: Any = 
     return parts
 
 
-def _public_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
+def _is_gate_turn_message(msg: dict[str, Any]) -> bool:
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if isinstance(content, list):
+        return False
+    if not transcript.is_injected_user_message(content):
+        return False
+    cleaned = transcript.strip_injected([dict(msg)])
+    return not (cleaned and str(cleaned[0].get("content") or "").strip())
+
+
+def _visible_separated_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    indexed = [{**msg, "_source_index": i} for i, msg in enumerate(messages)]
+    return [messages[m["_source_index"]] for m in transcript.strip_injected(indexed)]
+
+
+def _public_turn_messages(messages: list[dict[str, Any]], user_index: int,
+                          persisted_user: Any) -> list[dict[str, str]]:
+    rows = list(messages)
+    if (isinstance(persisted_user, dict) and 0 <= user_index < len(rows)
+            and isinstance(rows[user_index], dict) and rows[user_index].get("role") == "user"):
+        stored = dict(persisted_user)
+        content = persisted_user.get("content")
+        if isinstance(content, list):
+            stored["content"] = [dict(p) if isinstance(p, dict) else p for p in content]
+        rows[user_index] = stored
+    return _public_messages(rows, separated=True)
+
+
+def _public_messages(messages: list[dict[str, Any]], *,
+                     separated: bool = False) -> list[dict[str, str]]:
     """给人看的那份记录。live 回包和历史详情共用这一个投影 —— 摘门禁注入只改这里，
     任务台/悬浮球/存量会话文件同时干净（见 transcript.strip_injected）。
     先摘再截末 30 条：否则名额会被门禁提示和废稿吃掉。"""
+    kept = (_visible_separated_history(messages) if separated
+            else transcript.strip_injected(messages))
     rows = []
-    for msg in transcript.strip_injected(messages):
+    for msg in kept:
         role = msg.get("role")
         if role not in ("user", "assistant", "tool"):
             continue
@@ -4666,7 +4837,10 @@ def _detail_message(msg: dict[str, Any]) -> dict[str, Any]:
 
 def _public_session_detail(data: dict[str, Any], *, turns: int = _DETAIL_TURNS_DEFAULT,
                            before: int | None = None) -> dict[str, Any]:
-    kept = transcript.strip_injected(data.get("messages") or [])
+    raw_messages = data.get("messages") or []
+    kept = (_visible_separated_history(raw_messages)
+            if sessions.is_separated_format(data)
+            else transcript.strip_injected(raw_messages))
     slices = transcript.turn_slices(kept)
     total = len(slices)
     end_turn = total if before is None else max(0, min(int(before), total))
