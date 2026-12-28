@@ -1,6 +1,6 @@
 # Cortex 执行队列
 
-**这里是执行顺序与状态的唯一正本。读取前门禁第一片阻断保留。CI 双套离线证据汇总首片已验并在本地接纳。A01-自验执行（E）仅 macOS 私有入口已验并在本地接纳，A01-自验收尾（F）已在 macOS 独验归档，A01 门禁已验。T17 测试已验，SC17-止写已验，A07 本地 CSV 进行中。** 先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
+**这里是执行顺序与状态的唯一正本。读取前门禁第一片阻断保留。CI 双套离线证据汇总首片已验并在本地接纳。A01-自验执行（E）仅 macOS 私有入口已验并在本地接纳，A01-自验收尾（F）已在 macOS 独验归档，A01 门禁已验。T17 测试已验，SC17-止写已验，A07 MCP 临时 CSV 进行中。** 先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
 
 ## 如何开始
 
@@ -93,8 +93,8 @@
 | A01-自验执行（E） | M01 后，仅验私有执行能力，不接入旧路径。设计基点 `398c02b`，限定合案独审 93 分。每片由一人独占 [08](docs/refactor/08_STAGE_A_TASK_CARDS.md) 所列文件，按 [05](docs/refactor/05_EVALS_AND_MIGRATION.md) 留证 | **已验 · 仅 macOS 私有入口**。原 E0（`f9d9279`）冻结时缺真实 Linux 正例，原现场保留，旧保护触发不得重放。本次按用户授权以 `2cfa4d59b7d3c33229ff95754d36504b64802bac` 为验收基点与回退点，仅撤本片三件。<br>**修复与独测**　此前探针等待期间撤权或到期未及时复核，探测失败可能预扣预算且无法退还。R2 将探测移到预扣前，探测后复核权限与期限。真实探针等待期间撤权、到期均为零载荷调用、零预扣。探测失败仅模拟，真实内核拒绝未证。守卫通过，evals 378 项、E 五件 199 项、按文档重建的 32 件 528 项，三批退出码均为 0。去重 1105 过、0 败，Linux 专用 49 项跳过，macOS 必检零跳过。实现静审 94 分，独测证据 99 分。<br>**本地集成**　`gates-intake-lead` 快进至 `e95e7230dd662170fecf7f55f58398454975c342`。合后核对父提交、三件范围、树及 SHA-256 一致，`git diff --check` 通过，工作区干净。沿用同一实现的独测。未接生产循环，未验 Linux、全项或 Ruff，F 未启动，A01 仍阻断。<br>**报告 SHA-256**　工程 `0cf49a329eaf43d86dae0ad0f8d561ea6b9523f5d7aea860542585c629f462c7`，独测 `2ea6c4e7f34bb79602e5cd4069b6e0e6c4c22870ec3c05243d9110afd54fe532`。 |
 | A01-自验收尾（F） | E 已独验归档，合案已确认。先静证旧直达断开，双循环仅经 E。读前核同根与完整清单，保留授权、预算和去重，写后清稿，前后台终态一致。失败与未验证如实呈现，命令成功不代表验证通过 | **已验 · macOS**。基点及回退点 `5e904b4`，仅撤 F 三件，保留 E。实施 `f-impl` 的 `288bf2b`，独测 `f-qa`。首次 76 分，修正仅暂存即重跑和忽略文件漏验，复验 98 分。按 [05](docs/refactor/05_EVALS_AND_MIGRATION.md) 守卫 378、六件 73、关联 942+74 通过，平台跳过 49。双入口实测退出 0 和 1 均如实收尾。证据 `20261228T111447-resume-f/out/f2-*`、`qa-f2-*` 和 `lead-f2-*`。Linux 未签。 |
 | SC17-止写 | T17 后、A07 前。属 SC17 子片，不计入 58 项。仅限 `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py` 和 `tests/test_subagent_roles.py`。阻断子任务隐写，保留授权主线。复跑 G3、迁移共测和 G3–G6 全组。未验不开，复开须经 SC17 正式切换 | **已验 · 止写** `df1443d`，回退 `a1dbd04`。独验 100 分，守卫 378、角色 30、G3–G6 规定分组通过，平台跳过 49。五角色报告和提案均零新增，授权主线仍生成两报告及三条提案。未复开。证据 `20261228T111447-resume-f/out/s-*`。 |
-| A07-1 | 本地 CSV。仅 `cortex_agent/agent_tools.py`、`cortex_agent/patrol.py` 和 `tests/test_plan_mode.py`。只读零写，授权主线保留报告 | **进行中**，本登记为回退点 |
-| A07-2 | MCP 临时 CSV。仅 `cortex_agent/agent_tools.py` 和 `tests/test_plan_mode.py`。拒绝时不拉数、不落临时文件，授权走本机桩 | 待办 |
+| A07-1 | 本地 CSV。仅 `cortex_agent/agent_tools.py`、`cortex_agent/patrol.py` 和 `tests/test_plan_mode.py`。只读零写，授权主线保留报告 | **已验** `e166dee`，回退 `a5d9cb6`，独验 98 分。证据 `20261228T111447-resume-f/out/q1-*`。 |
+| A07-2 | MCP 临时 CSV。仅 `cortex_agent/agent_tools.py` 和 `tests/test_plan_mode.py`。拒绝时不拉数、不落临时文件，授权走本机桩 | **进行中**，本登记为回退点 |
 | A07-3 | 模拟领星与组合来源。仅 `cortex_agent/agent_tools.py` 和 `tests/test_plan_mode.py`。未授权不取数、不记影子账，授权用本地桩 | 待办 |
 | A02-轻探活 | SC02 后。区分明确请求的就绪检查与完整能力深检。测首次和连续轻探的加载和文件增量，保留旧接口与鉴权。G1 | 待办 |
 | A02-调用方 | A02-轻探活 通过后。核实 `self_manage.py` 前检和等待真正走到新路径，旧服务兼容单列，拒绝、超时和错身份不绕过。G1 | 待办 |
