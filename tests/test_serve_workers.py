@@ -7,7 +7,45 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
+import time
+
+
+class _BlockingChild:
+    """本地桩：模拟无 stop 参数、一直阻塞的 relay 子进程。"""
+
+    instances = []
+
+    def __init__(self, argv, **kwargs):
+        self.argv = argv
+        self.returncode = None
+        self._done = threading.Event()
+        self.terminated = False
+        self.killed = False
+        _BlockingChild.instances.append(self)
+
+    def poll(self):
+        return self.returncode if self._done.is_set() else None
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = 0
+        self._done.set()
+
+    def wait(self, timeout=None):
+        if not self._done.wait(timeout):
+            raise subprocess.TimeoutExpired(self.argv, timeout)
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+        self._done.set()
+
+
+def _named_threads(name):
+    return [t for t in threading.enumerate() if t.name == name and t.is_alive()]
 
 
 def _reload(monkeypatch):
@@ -254,3 +292,181 @@ def test_leftovers_from_a_dead_process_are_ignored(cortex_home, monkeypatch):
     }), encoding="utf-8")
     monkeypatch.setattr(sw, "_pid_alive", lambda pid: False)
     assert sw.status().get("relay") is None
+
+
+def test_repeated_start_all_does_not_duplicate_or_clear_live_workers(cortex_home, monkeypatch):
+    from cortex_agent import feishu_client, feishu_relay
+
+    sw = _reload(monkeypatch)
+    _BlockingChild.instances = []
+    monkeypatch.setattr(sw, "_external_timer_running", lambda: False)
+    monkeypatch.setattr(sw, "_external_relay_running", lambda: False)
+    monkeypatch.setattr(feishu_client, "is_configured", lambda: True)
+    monkeypatch.setattr(feishu_relay, "sdk_available", lambda: True)
+    monkeypatch.setattr(sw.subprocess, "Popen", _BlockingChild)
+
+    stop = threading.Event()
+    try:
+        first = sw.start_all(stop)
+        assert first["scheduler"]["started"] is True and first["relay"]["started"] is True
+        assert sw.status()["scheduler"]["running"] is True
+        assert sw.status()["relay"]["running"] is True
+
+        second = sw.start_all(stop)
+        assert second["scheduler"]["started"] is False and second["scheduler"]["running"] is True
+        assert second["relay"]["started"] is False and second["relay"]["running"] is True
+        assert len(_named_threads("cortex-scheduler")) == 1
+        assert len(_named_threads("cortex-feishu-relay")) == 1
+        assert len(_named_threads("cortex-worker-heartbeat")) == 1
+        assert len(_BlockingChild.instances) == 1
+        assert sw.status()["scheduler"]["running"] is True
+        assert sw.status()["relay"]["running"] is True
+    finally:
+        stop.set()
+        sw.wait_stopped()
+    assert sw.status()["scheduler"]["running"] is False
+    assert sw.status()["relay"]["running"] is False
+    assert not _named_threads("cortex-scheduler")
+    assert not _named_threads("cortex-feishu-relay")
+    assert not _named_threads("cortex-worker-heartbeat")
+
+
+def test_concurrent_start_all_does_not_duplicate_workers(cortex_home, monkeypatch):
+    sw = _reload(monkeypatch)
+    monkeypatch.setattr(sw, "_external_timer_running", lambda: False)
+    monkeypatch.setattr(sw, "_external_relay_running", lambda: True)
+
+    stop = threading.Event()
+    barrier = threading.Barrier(4)
+    outs = []
+
+    def call():
+        barrier.wait()
+        outs.append(sw.start_all(stop))
+
+    callers = [threading.Thread(target=call) for _ in range(4)]
+    try:
+        for th in callers:
+            th.start()
+        for th in callers:
+            th.join(3)
+        assert len(outs) == 4
+        assert sum(1 for o in outs if o["scheduler"]["started"] is True) == 1
+        assert all(o["scheduler"]["running"] is True for o in outs)
+        assert len(_named_threads("cortex-scheduler")) == 1
+        assert len(_named_threads("cortex-worker-heartbeat")) == 1
+        assert sw.status()["scheduler"]["running"] is True
+    finally:
+        stop.set()
+        sw.wait_stopped()
+
+
+def test_pre_cancelled_start_does_not_start_workers(cortex_home, monkeypatch):
+    sw = _reload(monkeypatch)
+    monkeypatch.setattr(sw, "_external_timer_running", lambda: False)
+    monkeypatch.setattr(sw, "_external_relay_running", lambda: False)
+
+    def fail_popen(*args, **kwargs):
+        raise AssertionError("预取消不应拉起 relay 子进程")
+
+    monkeypatch.setattr(sw.subprocess, "Popen", fail_popen)
+    stop = threading.Event()
+    stop.set()
+    before = set(threading.enumerate())
+    out = sw.start_all(stop)
+    assert out["scheduler"]["started"] is False
+    assert out["relay"]["started"] is False
+    assert set(threading.enumerate()) == before
+
+
+def test_stop_terminates_blocking_relay_and_allows_restart(cortex_home, monkeypatch):
+    from cortex_agent import feishu_client, feishu_relay
+
+    sw = _reload(monkeypatch)
+    _BlockingChild.instances = []
+    monkeypatch.setattr(sw, "_external_timer_running", lambda: True)
+    monkeypatch.setattr(sw, "_external_relay_running", lambda: False)
+    monkeypatch.setattr(feishu_client, "is_configured", lambda: True)
+    monkeypatch.setattr(feishu_relay, "sdk_available", lambda: True)
+    monkeypatch.setattr(sw.subprocess, "Popen", _BlockingChild)
+
+    stop = threading.Event()
+    out = sw.start_all(stop)
+    assert out["relay"]["started"] is True
+    child = _BlockingChild.instances[-1]
+    assert child.poll() is None
+    assert _named_threads("cortex-feishu-relay")
+    assert _named_threads("cortex-worker-heartbeat")
+
+    stop.set()
+    sw.wait_stopped()
+    assert child.terminated is True
+    assert not _named_threads("cortex-feishu-relay")
+    assert not _named_threads("cortex-worker-heartbeat")
+    assert sw.status()["relay"]["running"] is False
+    time.sleep(0.15)
+    assert len(_BlockingChild.instances) == 1, "stop 后不应重连或重启 relay"
+
+    stop2 = threading.Event()
+    try:
+        again = sw.start_all(stop2)
+        assert again["relay"]["started"] is True
+        assert len(_BlockingChild.instances) == 2
+        assert len(_named_threads("cortex-feishu-relay")) == 1
+    finally:
+        stop2.set()
+        sw.wait_stopped()
+    assert _BlockingChild.instances[-1].terminated is True
+
+
+def test_blocked_tick_is_kept_tracked_and_blocks_restart_until_exit(cortex_home, monkeypatch):
+    from cortex_agent import schedule
+
+    sw = _reload(monkeypatch)
+    monkeypatch.setattr(sw, "TICK_SECONDS", 0.01)
+    monkeypatch.setattr(sw, "_external_timer_running", lambda: False)
+    monkeypatch.setattr(sw, "_external_relay_running", lambda: True)
+    monkeypatch.setattr(sw, "_claim", lambda: True)
+    monkeypatch.setattr(sw, "_renew", lambda: None)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_run_due():
+        entered.set()
+        release.wait(5)
+        return []
+
+    monkeypatch.setattr(schedule, "run_due", blocking_run_due)
+    stop = threading.Event()
+    try:
+        out = sw.start_all(stop)
+        assert out["scheduler"]["started"] is True
+        assert entered.wait(2)
+        sw.wait_stopped(0.02)
+        assert stop.is_set() is False, "等待不应替别的 stop 发取消"
+        stop.set()
+        sw.wait_stopped(0.02)
+        assert sw._active["scheduler"].is_alive()
+
+        new_stop = threading.Event()
+        again = sw.start_all(new_stop)
+        assert again["scheduler"]["started"] is False
+        assert again["scheduler"]["running"] is True
+        assert len(_named_threads("cortex-scheduler")) == 1
+        assert sw.status()["scheduler"]["running"] is True
+        assert new_stop.is_set() is False
+    finally:
+        stop.set()
+        release.set()
+        sw.wait_stopped(2)
+    assert not _named_threads("cortex-scheduler")
+    assert sw.status()["scheduler"]["running"] is False
+
+    restart = threading.Event()
+    try:
+        out = sw.start_all(restart)
+        assert out["scheduler"]["started"] is True
+        assert len(_named_threads("cortex-scheduler")) == 1
+    finally:
+        restart.set()
+        sw.wait_stopped(2)

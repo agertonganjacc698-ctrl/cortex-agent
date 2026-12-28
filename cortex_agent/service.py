@@ -2901,6 +2901,7 @@ def run(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, api_token: str = "",
         print("\ncortex API stopped.")
     finally:
         worker_stop.set()
+        serve_workers.wait_stopped()
         server.server_close()
 
 
