@@ -5,9 +5,9 @@ import json
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
-PathLike = str | Path
+PathLike = Union[str, Path]
 
 DAY = 86400
 DEFAULT_COOLDOWN_SECONDS = 30 * DAY
