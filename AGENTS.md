@@ -9,7 +9,7 @@
 - 写入默认预演，±20% 硬闸先于写开关。结果未知或已写未结算，保留原单和幂等键，仅授权回查。历史失败不证明未发出，禁止重放。
 - 安装、删除、付费、外发、创建自动化、改团队提示词和远端操作分别须明确批准。本地提交后停下汇报。
 - 改代码、验收或发布时按需读 [cortex-change](.agents/skills/cortex-change/SKILL.md)。交接只写目标、改动、验证结果、剩余问题。
-- [docs/decisions/](./docs/decisions/) —— 8 份 ADR，为什么这么选
+- [架构决策索引](docs/decisions/README.md)
 
 ## 规则与强制器
 
@@ -18,3 +18,12 @@
 | 本地与 CI 全量测试 | `python -m pytest -q` 按 [testpaths](pyproject.toml) 收集，[根目录钩子](conftest.py) 在筛选前检查两套用例均非空，见[收集回归](tests/test_pytest_collection.py) |
 | 测试与评测副作用 | [pytest 隔离与回收](conftest.py)、[产品评测临时报告](tests/test_evals.py)、[构建缺依赖时不写入](tests/test_build_standalone.py) |
 | Python 行内豁免 | [`python scripts/check_suppressions.py`](scripts/check_suppressions.py) 对照 Git 基线查增量、同行原因、期限和批准人字段。审批真实性由人核对。见[回归](tests/test_suppressions.py) |
+| 新分层体量与导入方向 | [分层门禁](scripts/check_constitution.py) 查模块、行数和静态导入 |
+| CLI、版本与索引 | [仓库契约](tests/test_repository_contracts.py) 查入口、版本来源、ADR 和知识索引、来源字段非空 |
+| 工具与外部数据 | [循环回归](cortex_agent/evals/test_loop.py) 查参数错误和评论隔离，[分派回归](tests/test_tool_dispatch_result.py) 查模型可见文本 |
+| 审批幅度与回执 | [幅度边界](cortex_agent/evals/test_policy.py)、[写开关顺序](cortex_agent/evals/test_approval.py)、[MCP 丢回执与审计失败](tests/test_mcp_write.py) |
+| 隔离与预算 | [子任务角色工具集](tests/test_subagent_roles.py)、[模型每日费用和单次超时](cortex_agent/evals/test_llm.py) |
+| 更新计划与样例报告 | [源码和包更新命令](tests/test_updater.py)、[候选词归属](tests/test_eval_regression.py)、[报告与摘要读回](tests/test_rule_engine.py) |
+| 发布版本 | [发布工作流](.github/workflows/release.yml) 在发布前校验标签与包版本一致、变更记录非空 |
+
+人员分工、范围与审批、来源真实性和阶段放行由主管核对。表内测试只覆盖所列行为。

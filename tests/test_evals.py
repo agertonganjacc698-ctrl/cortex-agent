@@ -13,6 +13,14 @@ def test_product_evals_pass(monkeypatch, tmp_path):
     result = evals.run()
     assert not list(tmp_path.iterdir())
     assert result["ok"], evals.render(result)
+    for name in (
+        "rule_engine.asin",
+        "rule_engine.negative_candidate_count",
+        "rule_engine.scale_up_count",
+        "rule_engine.reduce_bid_count",
+    ):
+        outcomes = [c["ok"] for c in result["checks"] if c["name"] == name]
+        assert len(outcomes) == 1 and outcomes[0] is True, f"{name} 必须恰好通过一次，实际为 {outcomes}"
     assert any(c["name"] == "skill.recall" for c in result["checks"])
     assert any(c["name"] == "skill.no_false_inject" for c in result["checks"])
     assert any(c["name"] == "knowledge.registration_official_recall" for c in result["checks"])
