@@ -71,3 +71,40 @@ def test_rerun_last_failure_in_one_suite(project):
     test.write_text("def test_legacy(): assert True\n", encoding="utf-8")
     retry = run_pytest(project, "--lf")
     assert retry.returncode == 0 and "1 passed" in retry.stdout, retry.stdout
+
+
+@pytest.mark.parametrize(("args", "exitcode"), [
+    (["--collect-only"], 0),
+    (["-k", "not_found"], pytest.ExitCode.NO_TESTS_COLLECTED),
+    (["cortex_agent/evals"], 0),
+    (["cortex_agent/evals", "tests"], 0),
+    (["-o", "testpaths=tests"], pytest.ExitCode.USAGE_ERROR),
+])
+def test_collection_home_lifetime(project, args, exitcode):
+    # 读取每套在导入时看到的真实目录，pytest.main 返回后检查调用者和目录。
+    root = Path(__file__).resolve().parents[1]
+    shutil.copyfile(root / "tests/conftest.py", project / "tests/conftest.py")
+    for test in project.rglob("test_*.py"):
+        with test.open("a", encoding="utf-8") as stream:
+            stream.write(
+                "import os, pathlib\n"
+                "home = pathlib.Path(os.environ['CORTEX_HOME'])\n"
+                "assert home.is_dir()\n"
+                "pathlib.Path(__file__).with_suffix('.seen').write_text(str(home), encoding='utf-8')\n"
+            )
+    caller = project / "caller"
+    caller.mkdir()
+    script = (
+        "import os, pytest, sys\n"
+        "caller = os.environ['CORTEX_HOME']\n"
+        "result = pytest.main(sys.argv[1:])\n"
+        "assert os.environ['CORTEX_HOME'] == caller\n"
+        "sys.exit(result)"
+    )
+    env = dict(os.environ, CORTEX_HOME=str(caller), PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    env.pop("PYTEST_ADDOPTS", None)
+    result = subprocess.run([sys.executable, "-c", script, *args], cwd=project, env=env, timeout=60)
+    assert result.returncode == exitcode
+    seen = {Path(p.read_text(encoding="utf-8")) for p in project.rglob("*.seen")}
+    assert len(seen) == 1 and caller.is_dir()
+    assert not seen.pop().exists()

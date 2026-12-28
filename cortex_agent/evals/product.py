@@ -16,8 +16,8 @@ from .. import (
 def run() -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
-    out = rule_engine.run(str(rule_engine.SAMPLE_CSV), site="US", output_dir=tempfile.mkdtemp())
-    summary = out["summary"]
+    with tempfile.TemporaryDirectory() as report_dir:
+        summary = rule_engine.run(str(rule_engine.SAMPLE_CSV), site="US", output_dir=report_dir)["summary"]
     golden = {
         "asin": "B0PUBLIC01",
         "negative_candidate_count": 1,

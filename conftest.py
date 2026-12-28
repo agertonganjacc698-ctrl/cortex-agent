@@ -1,7 +1,38 @@
-"""检查仓库根目录的默认收集，显式指定路径时允许单独复测。"""
+"""两套回归共享的会话隔离与默认收集检查。"""
 from __future__ import annotations
 
+import os
+import tempfile
+
 import pytest
+
+
+def _test_home(register_cleanup):
+    home = tempfile.TemporaryDirectory(prefix="cortex-")
+
+    def cleanup():
+        try:
+            home.cleanup()
+        except PermissionError:
+            # Python 3.9 没有 ignore_cleanup_errors，Windows 上 SQLite 句柄可能尚未关闭。
+            if os.name != "nt":
+                raise
+
+    register_cleanup(cleanup)
+    return home.name
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # 导入测试模块前隔离。仅收集、筛空和失败退出都不会启动会话 fixture。
+    home = _test_home(config.add_cleanup)
+    patch = pytest.MonkeyPatch()
+    config.add_cleanup(patch.undo)
+    patch.setenv("CORTEX_HOME", home)
+
+
+@pytest.fixture
+def _case_home(request):
+    return _test_home(request.addfinalizer)
 
 
 @pytest.hookimpl(tryfirst=True)

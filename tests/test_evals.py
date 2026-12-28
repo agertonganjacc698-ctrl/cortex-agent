@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
 
-def test_product_evals_pass():
+import pytest
+
+
+def test_product_evals_pass(monkeypatch, tmp_path):
     from cortex_agent import evals
 
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     result = evals.run()
+    assert not list(tmp_path.iterdir())
     assert result["ok"], evals.render(result)
     assert any(c["name"] == "skill.recall" for c in result["checks"])
     assert any(c["name"] == "skill.no_false_inject" for c in result["checks"])
@@ -19,3 +26,18 @@ def test_eval_cli(capsys):
     out = capsys.readouterr().out
     assert "cortex Eval" in out
     assert "result: PASS" in out
+
+
+def test_partial_eval_report_is_cleaned(monkeypatch, tmp_path):
+    from cortex_agent import evals, rule_engine
+
+    def fail(*args, output_dir, **kwargs):
+        path = Path(output_dir) / "partial.csv"
+        path.write_text("partial", encoding="utf-8")
+        raise rule_engine.RuleEngineError("partial report")
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(rule_engine, "run", fail)
+    with pytest.raises(rule_engine.RuleEngineError, match="partial report"):
+        evals.run()
+    assert not list(tmp_path.iterdir())

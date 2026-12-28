@@ -12,24 +12,9 @@ from __future__ import annotations
 
 import importlib
 import os
-import shutil
 import sys
-import tempfile
 
 import pytest
-
-# 整个测试会话的兜底 CORTEX_HOME：**在任何 cortex_agent 模块被 import 之前**就指到临时目录。
-# 没有它，不用 `cortex_home` fixture 的用例（或排在第一个 fixture 用例之前的用例）
-# 会直接写真实的 ~/.cortex；有了它，它们最多写到这个会话目录，跑完一并删掉。
-_SESSION_HOME = tempfile.mkdtemp(prefix="cortex_test_session_")
-os.environ["CORTEX_HOME"] = _SESSION_HOME
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _session_home():
-    yield _SESSION_HOME
-    shutil.rmtree(_SESSION_HOME, ignore_errors=True)
-
 
 # 在模块级绑定了 config.CORTEX_DIR 的模块：换目录后必须重载，否则跨用例泄漏，
 # 甚至写到真实 ~/.cortex（用 grep "= config.CORTEX_DIR /" 可复查）
@@ -61,18 +46,15 @@ def _rebind_home(monkeypatch, path: str):
 
 
 @pytest.fixture()
-def cortex_home(monkeypatch):
+def cortex_home(monkeypatch, _case_home):
     """每个用例一个干净的临时 ~/.cortex。返回该目录 Path。"""
-    d = tempfile.mkdtemp(prefix="cortex_test_")
-    config = _rebind_home(monkeypatch, d)
-    policy_file = config.CORTEX_DIR / "policy.json"
-    if policy_file.exists():
-        policy_file.unlink()
-    yield config.CORTEX_DIR
-    # 用完必须删：每个用例一个目录，不删就每跑一次测试往 /tmp 漏一个。
-    # 2026-09-14 生产机上 /tmp 里堆了 23 万个 cortex_test_*（1.3G、30 万 inode）就是这么来的。
-    # 删之前先把模块指回会话目录：否则后面不用这个 fixture 的用例还会往这个已删的目录写，
-    # 目录被重新建出来、照样漏（第一版只加了 rmtree，全量跑完仍剩 11 个）。
-    # ignore_errors：Windows 上还没关的 sqlite 句柄会让个别文件删不掉，别因此把用例判红。
-    _rebind_home(monkeypatch, _SESSION_HOME)
-    shutil.rmtree(d, ignore_errors=True)
+    session_home = os.environ["CORTEX_HOME"]
+    try:
+        config = _rebind_home(monkeypatch, _case_home)
+        policy_file = config.CORTEX_DIR / "policy.json"
+        if policy_file.exists():
+            policy_file.unlink()
+        yield config.CORTEX_DIR
+    finally:
+        # 先恢复模块快照，再由 _case_home 清理目录，避免后续用例重建已删目录。
+        _rebind_home(monkeypatch, session_home)
