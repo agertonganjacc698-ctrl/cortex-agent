@@ -1,13 +1,13 @@
 # Cortex 文档索引
 
-先读[根规约](../AGENTS.md) → [交接快照](../STATE.md) → [执行队列](../TASK.md)，再按问题查下表。任务顺序、当前状态与分支触发条件只看队列。设计和历史记录不能授权实施。
+按[根规约](../AGENTS.md)查[执行队列](../TASK.md)当前项。按需查[交接快照](../STATE.md)和下表，设计与历史记录不授权实施。
 
 ## 要查什么
 
 | 问题 | 入口与用途 |
 |---|---|
-| 谁能开工、怎样收片 | [治理规则](GOVERNANCE.md)管准入与独立验收。[00 执行单](refactor/00_AGENTS_CONSTITUTION.md)提供评估与交接模板 |
-| 某项能力为何保留，最多能改哪里 | [01 能力取舍](refactor/01_CUT_AND_KEEP_MATRIX.md)查消费者、工具与按行为拆分建议。[08 验收合同](refactor/08_STAGE_A_TASK_CARDS.md)查 ID、文件上限、正反例与失败处理 |
+| 谁能开工、怎样收片 | [治理规则](GOVERNANCE.md)管准入与独立验收。[00 执行单](refactor/00_AGENTS_CONSTITUTION.md)提供交接模板 |
+| 某项能力为何保留，最多能改哪里 | [01 能力取舍](refactor/01_CUT_AND_KEEP_MATRIX.md)查消费者、工具与按行为拆分建议。[08 验收合同](refactor/08_STAGE_A_TASK_CARDS.md)查 ID、文件范围、正反例与失败处理 |
 | 当前入口和目标架构有什么区别 | [02 运行时](refactor/02_TARGET_ARCHITECTURE.md)区分已有入口、六项逻辑职责与可移植行为。以固定版本的实际调用和回包核对事实 |
 | 哪些结果能签发 | [05 验收](refactor/05_EVALS_AND_MIGRATION.md)查 D01、G0–G8、基础评测和放行条件。收集、执行和实测收益分开记录 |
 | 要不要引入新组件 | [09 可行性与复用](refactor/09_FEASIBILITY_AND_REUSE.md)查历史复演、上游快照与否决条件。版本和许可须在采纳前复核 |
