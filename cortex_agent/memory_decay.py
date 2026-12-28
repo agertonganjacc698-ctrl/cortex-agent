@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import closing
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import config
+from ._sqlite import connect_initialized
 
 # 半衰期（天）：多久没被召回，"最近使用"这一项的分就掉一半。
 # 45 天≈一个半月，对应运营场景里一个完整的旺季/淡季切换周期——
@@ -37,7 +39,10 @@ def db_path():
 
 def _conn() -> sqlite3.Connection:
     config.ensure_dirs()
-    conn = sqlite3.connect(str(db_path()))
+    return connect_initialized(str(db_path()), _init_db)
+
+
+def _init_db(conn: sqlite3.Connection) -> None:
     conn.row_factory = sqlite3.Row
     from . import memory_lock
     memory_lock.tune(conn)
@@ -53,7 +58,6 @@ def _conn() -> sqlite3.Connection:
         conn.execute("ALTER TABLE mem_usage ADD COLUMN misses INTEGER NOT NULL DEFAULT 0")
     except sqlite3.OperationalError:
         pass       # 已经有了
-    return conn
 
 
 def _key(category: str, name: str) -> str:
@@ -70,15 +74,14 @@ def record_hits(entries: List[Any]) -> None:
         return
     now = time.time()
     try:
-        conn = _conn()
-        for e in entries:
-            k = _key(getattr(e, "category", ""), getattr(e, "name", ""))
-            conn.execute(
-                "INSERT INTO mem_usage (key, hits, last_hit, first_seen) VALUES (?,1,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET hits = hits + 1, last_hit = excluded.last_hit",
-                (k, now, now))
-        conn.commit()
-        conn.close()
+        with closing(_conn()) as conn:
+            for e in entries:
+                k = _key(getattr(e, "category", ""), getattr(e, "name", ""))
+                conn.execute(
+                    "INSERT INTO mem_usage (key, hits, last_hit, first_seen) VALUES (?,1,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET hits = hits + 1, last_hit = excluded.last_hit",
+                    (k, now, now))
+            conn.commit()
     except Exception:   # noqa: BLE001 —— 统计失败绝不能影响检索本身
         pass
 
@@ -123,13 +126,12 @@ def record_irrelevant(category: str, name: str) -> Dict[str, Any]:
 def set_pinned(category: str, name: str, pinned: bool = True) -> None:
     """钉住：永不降级。给那些"很少被检索到、但一旦用到就至关重要"的记忆用，
     比如红线规则——它们平时不会被问起，可正因如此才更不能忘。"""
-    conn = _conn()
-    conn.execute(
-        "INSERT INTO mem_usage (key, hits, last_hit, first_seen, pinned) VALUES (?,0,NULL,?,?) "
-        "ON CONFLICT(key) DO UPDATE SET pinned = excluded.pinned",
-        (_key(category, name), time.time(), 1 if pinned else 0))
-    conn.commit()
-    conn.close()
+    with closing(_conn()) as conn:
+        conn.execute(
+            "INSERT INTO mem_usage (key, hits, last_hit, first_seen, pinned) VALUES (?,0,NULL,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET pinned = excluded.pinned",
+            (_key(category, name), time.time(), 1 if pinned else 0))
+        conn.commit()
 
 
 def _recency(last_hit: Optional[float], now: float) -> float:

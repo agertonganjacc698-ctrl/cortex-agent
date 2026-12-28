@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import closing
 from typing import Any
 
 from . import config
+from ._sqlite import connect_initialized
 
 _DB = config.CORTEX_DIR / "shadow.db"
 _DEDUP_DAYS = 7
@@ -21,52 +23,53 @@ _DEDUP_DAYS = 7
 
 def _conn() -> sqlite3.Connection:
     config.ensure_dirs()
-    c = sqlite3.connect(str(_DB))
+    return connect_initialized(str(_DB), _init_db)
+
+
+def _init_db(c: sqlite3.Connection) -> None:
     c.row_factory = sqlite3.Row
     c.execute("""CREATE TABLE IF NOT EXISTS recs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         sid TEXT, lever TEXT, target TEXT, campaign_id TEXT,
         clicks REAL, spend REAL, orders REAL, acos REAL, rule TEXT, ts REAL)""")
-    return c
 
 
 def record(sid: Any, candidates: list[dict]) -> int:
     """把一次巡检的候选记进台账。同 sid+lever+target 在 _DEDUP_DAYS 内不重复记。返回新增条数。"""
     sid = str(sid)
-    conn = _conn()
-    now = time.time()
-    cutoff = now - _DEDUP_DAYS * 86400
-    added = 0
-    for c in candidates:
-        lever = c.get("lever")
-        if lever in (None, "错误"):
-            continue
-        target = str(c.get("target_name") or "")
-        if not target:
-            continue
-        dup = conn.execute("SELECT 1 FROM recs WHERE sid=? AND lever=? AND target=? AND ts>? LIMIT 1",
-                           (sid, lever, target, cutoff)).fetchone()
-        if dup:
-            continue
-        m = c.get("metrics") or {}
-        acos = m.get("acos")
-        conn.execute("INSERT INTO recs (sid,lever,target,campaign_id,clicks,spend,orders,acos,rule,ts) "
-                     "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                     (sid, lever, target, str(c.get("campaign_id") or ""),
-                      float(m.get("clicks") or 0), float(m.get("spend") or 0), float(m.get("orders") or 0),
-                      float(acos) if isinstance(acos, (int, float)) else None, c.get("rule", ""), now))
-        added += 1
-    conn.commit(); conn.close()
+    with closing(_conn()) as conn:
+        now = time.time()
+        cutoff = now - _DEDUP_DAYS * 86400
+        added = 0
+        for c in candidates:
+            lever = c.get("lever")
+            if lever in (None, "错误"):
+                continue
+            target = str(c.get("target_name") or "")
+            if not target:
+                continue
+            dup = conn.execute("SELECT 1 FROM recs WHERE sid=? AND lever=? AND target=? AND ts>? LIMIT 1",
+                               (sid, lever, target, cutoff)).fetchone()
+            if dup:
+                continue
+            m = c.get("metrics") or {}
+            acos = m.get("acos")
+            conn.execute("INSERT INTO recs (sid,lever,target,campaign_id,clicks,spend,orders,acos,rule,ts) "
+                         "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         (sid, lever, target, str(c.get("campaign_id") or ""),
+                          float(m.get("clicks") or 0), float(m.get("spend") or 0), float(m.get("orders") or 0),
+                          float(acos) if isinstance(acos, (int, float)) else None, c.get("rule", ""), now))
+            added += 1
+        conn.commit()
     return added
 
 
 def list_recs(sid: str = "", limit: int = 50) -> list[dict]:
-    conn = _conn()
-    if sid:
-        rows = conn.execute("SELECT * FROM recs WHERE sid=? ORDER BY ts DESC LIMIT ?", (str(sid), limit)).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM recs ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
-    conn.close()
+    with closing(_conn()) as conn:
+        if sid:
+            rows = conn.execute("SELECT * FROM recs WHERE sid=? ORDER BY ts DESC LIMIT ?", (str(sid), limit)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM recs ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
 
 

@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
 
 from . import config
+from ._sqlite import connect_initialized
 
 _DB = config.CORTEX_DIR / "intraday.db"
 
@@ -32,7 +33,10 @@ CUMULATIVE_FIELDS = ("impressions", "clicks", "spend", "orders", "sales")
 
 def _conn() -> sqlite3.Connection:
     config.ensure_dirs()
-    c = sqlite3.connect(str(_DB))
+    return connect_initialized(str(_DB), _init_db)
+
+
+def _init_db(c: sqlite3.Connection) -> None:
     c.row_factory = sqlite3.Row
     c.execute("""CREATE TABLE IF NOT EXISTS samples (
         sid TEXT NOT NULL, entity TEXT NOT NULL, entity_id TEXT NOT NULL,
@@ -41,7 +45,6 @@ def _conn() -> sqlite3.Connection:
         orders REAL DEFAULT 0, sales REAL DEFAULT 0)""")
     c.execute("""CREATE INDEX IF NOT EXISTS idx_samples_lookup
         ON samples (sid, entity, entity_id, day, ts)""")
-    return c
 
 
 @dataclass

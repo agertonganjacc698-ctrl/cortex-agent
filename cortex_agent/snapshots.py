@@ -20,13 +20,17 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
 from . import config
+from ._sqlite import connect_initialized
 
 _DB = config.CORTEX_DIR / "snapshots.db"
 
 
 def _conn() -> sqlite3.Connection:
     config.ensure_dirs()
-    c = sqlite3.connect(str(_DB))
+    return connect_initialized(str(_DB), _init_db)
+
+
+def _init_db(c: sqlite3.Connection) -> None:
     c.row_factory = sqlite3.Row
     c.execute("""CREATE TABLE IF NOT EXISTS snapshots (
         sid TEXT NOT NULL,
@@ -39,7 +43,6 @@ def _conn() -> sqlite3.Connection:
         sid TEXT NOT NULL, kind TEXT NOT NULL, ts REAL NOT NULL,
         row_count INTEGER NOT NULL,
         PRIMARY KEY (sid, kind))""")
-    return c
 
 
 @dataclass(frozen=True)

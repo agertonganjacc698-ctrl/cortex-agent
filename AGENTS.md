@@ -20,6 +20,7 @@
 | Python 行内豁免 | [`python scripts/check_suppressions.py`](scripts/check_suppressions.py) 对照 Git 基线拦截新增整文件和区间豁免，核对同行原因、期限和批准人字段。审批真实性由人核对。见[回归](tests/test_suppressions.py) |
 | Python 版本兼容 | [CI 版本矩阵](.github/workflows/ci.yml) 收集并运行[存储测试](cortex_agent/evals/test_store.py)等回归 |
 | 新分层体量与导入方向 | [分层门禁](scripts/check_constitution.py) 查模块、行数和静态导入 |
+| SQLite 连接与写锁 | [连接生命周期回归](tests/test_sqlite_lifecycle.py) 覆盖建表失败、读写异常、整批回滚与后续写入 |
 | CLI、版本与索引 | [仓库契约](tests/test_repository_contracts.py) 查入口、版本来源、ADR 和知识索引、来源字段非空 |
 | 工具与外部数据 | [循环回归](cortex_agent/evals/test_loop.py) 查参数错误和评论隔离，[分派回归](tests/test_tool_dispatch_result.py) 查模型可见文本 |
 | 审批幅度与回执 | [幅度边界](cortex_agent/evals/test_policy.py)、[写开关顺序](cortex_agent/evals/test_approval.py)、[MCP 丢回执与审计失败](tests/test_mcp_write.py) |

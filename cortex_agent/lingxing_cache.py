@@ -10,9 +10,11 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import closing
 from typing import Any
 
 from . import config
+from ._sqlite import connect_initialized
 from . import lingxing_datasets as _ds
 
 _DB = config.CORTEX_DIR / "lingxing_cache.db"
@@ -28,9 +30,11 @@ _DEFAULT_TTL = 1800
 
 def _conn() -> sqlite3.Connection:
     config.ensure_dirs()
-    c = sqlite3.connect(str(_DB))
+    return connect_initialized(str(_DB), _init_db)
+
+
+def _init_db(c: sqlite3.Connection) -> None:
     c.execute("CREATE TABLE IF NOT EXISTS cache (k TEXT PRIMARY KEY, ts REAL, payload TEXT)")
-    return c
 
 
 def _key(name: str, params: dict) -> str:
@@ -44,19 +48,18 @@ def fetch_dataset(name: str, params: dict, *, force: bool = False) -> list[dict[
     k = _key(name, params)
     if not force:
         try:
-            conn = _conn()
-            row = conn.execute("SELECT ts, payload FROM cache WHERE k=?", (k,)).fetchone()
-            conn.close()
+            with closing(_conn()) as conn:
+                row = conn.execute("SELECT ts, payload FROM cache WHERE k=?", (k,)).fetchone()
             if row and (time.time() - row[0]) < ttl:
                 return json.loads(row[1])
         except Exception:
             pass
     rows = _ds.fetch_dataset(name, params)
     try:
-        conn = _conn()
-        conn.execute("INSERT OR REPLACE INTO cache (k, ts, payload) VALUES (?,?,?)",
-                     (k, time.time(), json.dumps(rows, ensure_ascii=False)))
-        conn.commit(); conn.close()
+        with closing(_conn()) as conn:
+            conn.execute("INSERT OR REPLACE INTO cache (k, ts, payload) VALUES (?,?,?)",
+                         (k, time.time(), json.dumps(rows, ensure_ascii=False)))
+            conn.commit()
     except Exception:
         pass
     return rows
@@ -65,9 +68,9 @@ def fetch_dataset(name: str, params: dict, *, force: bool = False) -> list[dict[
 def clear() -> int:
     """清空缓存，返回清掉的条数。"""
     try:
-        conn = _conn()
-        n = conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
-        conn.execute("DELETE FROM cache"); conn.commit(); conn.close()
+        with closing(_conn()) as conn:
+            n = conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
+            conn.execute("DELETE FROM cache"); conn.commit()
         return n
     except Exception:
         return 0

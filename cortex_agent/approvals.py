@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from . import config
+from ._sqlite import connect_initialized
 
 _DB = config.CORTEX_DIR / "approvals.db"
 
@@ -52,7 +53,10 @@ class ApprovalError(Exception):
 
 def _conn() -> sqlite3.Connection:
     config.ensure_dirs()
-    c = sqlite3.connect(str(_DB), isolation_level=None)
+    return connect_initialized(str(_DB), _init_db, isolation_level=None)
+
+
+def _init_db(c: sqlite3.Connection) -> None:
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("""CREATE TABLE IF NOT EXISTS approvals (
@@ -66,7 +70,6 @@ def _conn() -> sqlite3.Connection:
         resolved_by TEXT, resolved_at REAL,
         audit_id TEXT, detail TEXT)""")
     c.execute("CREATE INDEX IF NOT EXISTS idx_appr_state ON approvals (state, expires_at)")
-    return c
 
 
 @dataclass

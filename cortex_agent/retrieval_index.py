@@ -23,10 +23,12 @@ import re
 import sqlite3
 import time
 import hashlib
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from . import config, knowledge, memory, retrieval_embeddings
+from ._sqlite import connect_initialized
 
 
 BACKEND = "local_hash_embedding_v1"
@@ -39,7 +41,10 @@ def db_path() -> Path:
 def _conn() -> sqlite3.Connection:
     path = db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path))
+    return connect_initialized(str(path), _init_db)
+
+
+def _init_db(conn: sqlite3.Connection) -> None:
     conn.row_factory = sqlite3.Row
     conn.execute("""CREATE TABLE IF NOT EXISTS chunks (
         id TEXT PRIMARY KEY,
@@ -70,7 +75,6 @@ def _conn() -> sqlite3.Connection:
         key TEXT PRIMARY KEY,
         value TEXT
     )""")
-    return conn
 
 
 def status() -> dict[str, Any]:
@@ -87,19 +91,18 @@ def status() -> dict[str, Any]:
     vector_backend = BACKEND
     vector_kind = emb_status["vector_kind"]
     if exists:
-        conn = _conn()
-        chunks = int(conn.execute("SELECT COUNT(*) c FROM chunks").fetchone()["c"])
-        cards = int(conn.execute("SELECT COUNT(DISTINCT source_id) c FROM chunks WHERE source='knowledge'").fetchone()["c"])
-        memory_chunks = int(conn.execute("SELECT COUNT(*) c FROM chunks WHERE source='memory'").fetchone()["c"])
-        row = conn.execute("SELECT value FROM meta WHERE key='updated_at'").fetchone()
-        updated_at = row["value"] if row else ""
-        row = conn.execute("SELECT value FROM meta WHERE key='vector_backend'").fetchone()
-        vector_backend = row["value"] if row else vector_backend
-        row = conn.execute("SELECT value FROM meta WHERE key='vector_kind'").fetchone()
-        vector_kind = row["value"] if row else vector_kind
-        row = conn.execute("SELECT value FROM meta WHERE key='source_fingerprint'").fetchone()
-        indexed_fingerprint = row["value"] if row else ""
-        conn.close()
+        with closing(_conn()) as conn:
+            chunks = int(conn.execute("SELECT COUNT(*) c FROM chunks").fetchone()["c"])
+            cards = int(conn.execute("SELECT COUNT(DISTINCT source_id) c FROM chunks WHERE source='knowledge'").fetchone()["c"])
+            memory_chunks = int(conn.execute("SELECT COUNT(*) c FROM chunks WHERE source='memory'").fetchone()["c"])
+            row = conn.execute("SELECT value FROM meta WHERE key='updated_at'").fetchone()
+            updated_at = row["value"] if row else ""
+            row = conn.execute("SELECT value FROM meta WHERE key='vector_backend'").fetchone()
+            vector_backend = row["value"] if row else vector_backend
+            row = conn.execute("SELECT value FROM meta WHERE key='vector_kind'").fetchone()
+            vector_kind = row["value"] if row else vector_kind
+            row = conn.execute("SELECT value FROM meta WHERE key='source_fingerprint'").fetchone()
+            indexed_fingerprint = row["value"] if row else ""
     else:
         memory_chunks = 0
     current_fingerprint = source_fingerprint(emb_status=emb_status)["fingerprint"]
@@ -243,58 +246,57 @@ def sync_incremental(progress: Any = None) -> dict[str, Any]:
     全部重新编码一遍。稀疏向量下这只是浪费；一旦要上稠密向量，那就是每次改动都
     卡住六分钟——**这正是稠密向量一直上不了的真正原因**，不是模型不行。
     """
-    conn = _conn()
-    stored = {
-        row["id"]: (row["vector_sig"] or "")
-        for row in conn.execute("SELECT id, vector_sig FROM chunks")
-    }
-    desired = _desired_chunks()
-    desired_ids = {chunk_id for chunk_id, _row, _text in desired}
+    with closing(_conn()) as conn:
+        stored = {
+            row["id"]: (row["vector_sig"] or "")
+            for row in conn.execute("SELECT id, vector_sig FROM chunks")
+        }
+        desired = _desired_chunks()
+        desired_ids = {chunk_id for chunk_id, _row, _text in desired}
 
-    removed = [cid for cid in stored if cid not in desired_ids]
-    for cid in removed:
-        conn.execute("DELETE FROM chunks WHERE id = ?", (cid,))
+        removed = [cid for cid in stored if cid not in desired_ids]
+        for cid in removed:
+            conn.execute("DELETE FROM chunks WHERE id = ?", (cid,))
 
-    encoded = 0
-    reused = 0
-    total = len(desired)
-    for index, (chunk_id, row, vector_text) in enumerate(desired, 1):
-        signature = _vector_signature(vector_text)
-        if stored.get(chunk_id) == signature:
-            reused += 1
-            continue
-        vector = _encode_chunk(vector_text)
-        conn.execute(
-            "INSERT OR REPLACE INTO chunks (id, source, source_id, title, chunk_index, text,"
-            " scope, source_type, confidence, freshness, source_quality, source_url, tags,"
-            " body_hash, updated_at, vector_json, vector_kind, vector_backend, vector_sig)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            row + (
-                json.dumps(vector, ensure_ascii=False),
-                str(vector.get("kind") or "sparse"),
-                str(vector.get("backend") or BACKEND),
-                signature,
-            ),
-        )
-        encoded += 1
-        if progress:
-            progress(index, total)
+        encoded = 0
+        reused = 0
+        total = len(desired)
+        for index, (chunk_id, row, vector_text) in enumerate(desired, 1):
+            signature = _vector_signature(vector_text)
+            if stored.get(chunk_id) == signature:
+                reused += 1
+                continue
+            vector = _encode_chunk(vector_text)
+            conn.execute(
+                "INSERT OR REPLACE INTO chunks (id, source, source_id, title, chunk_index, text,"
+                " scope, source_type, confidence, freshness, source_quality, source_url, tags,"
+                " body_hash, updated_at, vector_json, vector_kind, vector_backend, vector_sig)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                row + (
+                    json.dumps(vector, ensure_ascii=False),
+                    str(vector.get("kind") or "sparse"),
+                    str(vector.get("backend") or BACKEND),
+                    signature,
+                ),
+            )
+            encoded += 1
+            if progress:
+                progress(index, total)
 
-    fp = source_fingerprint()
-    vector_kind = "dense" if dense_enabled() else "sparse"
-    updated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    _set_meta(conn, "backend", BACKEND)
-    _set_meta(conn, "vector_backend", BACKEND)
-    _set_meta(conn, "vector_kind", vector_kind)
-    _set_meta(conn, "updated_at", updated_at)
-    _set_meta(conn, "source_fingerprint", fp["fingerprint"])
-    conn.commit()
-    chunks = int(conn.execute("SELECT COUNT(*) c FROM chunks").fetchone()["c"])
-    cards = int(conn.execute(
-        "SELECT COUNT(DISTINCT source_id) c FROM chunks WHERE source='knowledge'").fetchone()["c"])
-    memory_chunks = int(conn.execute(
-        "SELECT COUNT(*) c FROM chunks WHERE source='memory'").fetchone()["c"])
-    conn.close()
+        fp = source_fingerprint()
+        vector_kind = "dense" if dense_enabled() else "sparse"
+        updated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        _set_meta(conn, "backend", BACKEND)
+        _set_meta(conn, "vector_backend", BACKEND)
+        _set_meta(conn, "vector_kind", vector_kind)
+        _set_meta(conn, "updated_at", updated_at)
+        _set_meta(conn, "source_fingerprint", fp["fingerprint"])
+        conn.commit()
+        chunks = int(conn.execute("SELECT COUNT(*) c FROM chunks").fetchone()["c"])
+        cards = int(conn.execute(
+            "SELECT COUNT(DISTINCT source_id) c FROM chunks WHERE source='knowledge'").fetchone()["c"])
+        memory_chunks = int(conn.execute(
+            "SELECT COUNT(*) c FROM chunks WHERE source='memory'").fetchone()["c"])
     # 返回契约要和原来的 rebuild() 一致：rebuild 现在委托给这里，调用方读的还是那几个键。
     return {
         "ok": True, "changed": bool(encoded or removed),
@@ -342,10 +344,9 @@ def rebuild() -> dict[str, Any]:
     它就和表结构对不上了（`table chunks has 19 columns but 16 values were supplied`）。
     一份插入逻辑维护在一处，别再复制第二份。
     """
-    conn = _conn()
-    conn.execute("DELETE FROM chunks WHERE source IN ('knowledge', 'memory')")
-    conn.commit()
-    conn.close()
+    with closing(_conn()) as conn:
+        conn.execute("DELETE FROM chunks WHERE source IN ('knowledge', 'memory')")
+        conn.commit()
     result = sync_incremental()
     result["changed"] = True
     return result
@@ -368,10 +369,9 @@ def search(query: str, limit: int = 8, sources: list[str] | tuple[str, ...] | No
     if not sparse_query and dense_query is None:
         return []
     wanted = _normal_sources(sources)
-    conn = _conn()
-    placeholders = ",".join("?" * len(wanted))
-    rows = conn.execute(f"SELECT * FROM chunks WHERE source IN ({placeholders})", wanted).fetchall()
-    conn.close()
+    with closing(_conn()) as conn:
+        placeholders = ",".join("?" * len(wanted))
+        rows = conn.execute(f"SELECT * FROM chunks WHERE source IN ({placeholders})", wanted).fetchall()
     hits = []
     terms = _query_terms(q)
     for row in rows:
