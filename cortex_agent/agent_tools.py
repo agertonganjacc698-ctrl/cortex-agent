@@ -380,7 +380,22 @@ TOOL_SCHEMAS = [
 ] + tools_general.GENERAL_TOOL_SCHEMAS
 
 
+def _patrol_denial(ctx: ToolContext) -> str:
+    # 巡检会落盘并记忆。只有明确可写且工具获准时才可进入任一来源。
+    allowed = getattr(ctx, "allowed_tools", ())
+    if allowed is not None and (
+        not isinstance(allowed, (set, frozenset, list, tuple)) or "run_patrol" not in allowed
+    ):
+        return "这里不能用 run_patrol。请交由获准的主线处理。"
+    if getattr(ctx, "plan_mode", None) is not False or getattr(ctx, "ops_readonly", None) is not False:
+        return "计划模式或只读任务不能用 run_patrol。请交由获准的主线处理。"
+    return ""
+
+
 def _t_run_patrol(args: dict, ctx: ToolContext) -> str:
+    denial = _patrol_denial(ctx)
+    if denial:
+        return denial
     asin = args.get("asin")
     profile = profiles.resolve(asin=asin or ctx.asin)
     site = args.get("site") or profile.get("site") or "US"
@@ -1035,6 +1050,10 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
         if pre is not None:
             return pre
         host_private = host_scope
+    if name == "run_patrol":
+        denial = _patrol_denial(ctx)
+        if denial:
+            return ToolResult(False, denial)
     allowed = getattr(ctx, "allowed_tools", None)
     if allowed is not None and name not in allowed:
         if host_private is not None:
@@ -1042,8 +1061,8 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
                 host_private, "allowed_tools_missing", "guard", mutate=False)
         # 工具表没挂不等于调不到：派发是按名字找的，所以子 agent 的边界必须在这里拦
         return ToolResult(False, f"这里不能用 {name}。可用：{'、'.join(sorted(allowed))}")
-    # 旧白名单也不能让只读子任务生成巡检报告或把提案写入队列。
-    if getattr(ctx, "ops_readonly", False) and name in {"run_patrol", "propose_actions"}:
+    # 旧白名单也不能让只读子任务把提案写入队列。
+    if getattr(ctx, "ops_readonly", False) and name == "propose_actions":
         return ToolResult(False, f"只读任务不能用 {name}。请交由获准的主线处理。")
     if name.startswith("mcp__"):
         # 一等 MCP 工具只是换了个名字，权限、规则、审批全部走同一条路
