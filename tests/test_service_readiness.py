@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import http.client
+import importlib.util
 import inspect
+import sys
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import re
 import threading
 from types import SimpleNamespace
@@ -429,3 +433,808 @@ def test_cli_owns_only_its_listener_and_stops_worker_event(monkeypatch):
     service.run()
     assert actions == [True, "closed", False, "closed"]
     assert all(event.is_set() for event in worker_events)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+GATE_SCRIPT = REPO_ROOT / "scripts" / "check_constitution.py"
+REAL_ENGINEERING_MODULES = (
+    "code_agent.py",
+    "coder_agent.py",
+    "code_review.py",
+    "git_workflow.py",
+    "patcher.py",
+    "workspace.py",
+)
+FROZEN_NAME_KEYWORDS = (
+    "onnx_embedding",
+    "wordpiece",
+    "memory_vectors",
+    "memory_decay",
+    "mcp_pool",
+    "mcp_server",
+    "cortex_test_",
+)
+FROZEN_SKIP_DIRS = {
+    ".git", ".venv", "venv", "__pycache__", "tmp", ".astra", "build", "dist", ".pytest_cache",
+}
+FROZEN_CORE_FILES = {
+    "cortex_agent/core/loop.py",
+    "cortex_agent/core/policy.py",
+    "cortex_agent/core/approval.py",
+    "cortex_agent/core/store.py",
+    "cortex_agent/core/llm.py",
+}
+FROZEN_NAME_EXEMPTIONS = {
+    "tests/",
+    "scripts/build_onnx_embedding.py",
+    "cortex_agent/onnx_embedding.py",
+    "cortex_agent/wordpiece.py",
+    "cortex_agent/memory_vectors.py",
+    "cortex_agent/memory_decay.py",
+    "cortex_agent/mcp_pool.py",
+    "cortex_agent/mcp_server.py",
+}
+LEGACY_LAYOUT_SHA256 = "9e85c4b9e704ed067ce543c84f69fca37c027d4b6d520ea128c25a507404ab1f"
+FROZEN_GUARD_SHA256 = "4fb1d6dd35721cc0d16089e47fb4ea6a23d825fcf423c159cb0804300ee22361"
+
+
+def _load_constitution_gate():
+    spec = importlib.util.spec_from_file_location("check_constitution", GATE_SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _write(root: Path, rel: str, text: str = "") -> Path:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _run_gate(mod, root: Path, monkeypatch, capsys, *extra: str):
+    calls = []
+
+    def fake_run_pytest(_root):
+        calls.append(_root)
+        return True, "stub pytest ok"
+
+    monkeypatch.setattr(mod, "run_pytest", fake_run_pytest)
+    monkeypatch.setattr(sys, "argv", ["check_constitution.py", "--root", str(root), *extra])
+    capsys.readouterr()
+    code = mod.main()
+    captured = capsys.readouterr()
+    return code, captured.out + captured.err, list(calls)
+
+
+def _clean_root(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    _write(root, "cortex_agent/workspace.py", "x = 1\n")
+    _write(root, "cortex_agent/core/loop.py", "x = 1\n")
+    return root
+
+
+def _lines(count: int) -> str:
+    return "x = 1\n" * count
+
+
+def _error_line(out: str, index: int = 1) -> str:
+    prefix = f"{index}. "
+    lines = [line.strip() for line in out.splitlines() if line.strip().startswith(prefix)]
+    assert len(lines) == 1, out
+    return lines[0]
+
+
+@pytest.mark.parametrize("filename", REAL_ENGINEERING_MODULES)
+def test_real_engineering_modules_are_legal_names_but_name_guard_catches_probe(
+    tmp_path, monkeypatch, capsys, filename
+):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    target = root / "cortex_agent" / filename
+    target.parent.mkdir(parents=True)
+    source = REPO_ROOT / "cortex_agent" / filename
+    target.write_bytes(source.read_bytes())
+    assert target.read_bytes() == source.read_bytes()
+
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+    with monkeypatch.context() as m:
+        m.setattr(mod, "FORBIDDEN_NAME_KEYWORDS", mod.FORBIDDEN_NAME_KEYWORDS + (filename,))
+        code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+        assert (code, len(calls)) == (1, 0)
+        hits = [line for line in out.splitlines() if "[禁区文件/目录]" in line]
+        assert len(hits) == 1
+        assert f"`cortex_agent/{filename}`" in hits[0]
+        assert f"`{filename}`" in hits[0]
+
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+
+def test_legacy_layout_membership_does_not_exempt_forbidden_name(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    target = root / "cortex_agent" / "action_queue.py"
+    target.parent.mkdir(parents=True)
+    target.write_bytes((REPO_ROOT / "cortex_agent" / "action_queue.py").read_bytes())
+
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+    with monkeypatch.context() as m:
+        m.setattr(mod, "FORBIDDEN_NAME_KEYWORDS", mod.FORBIDDEN_NAME_KEYWORDS + ("action_queue.py",))
+        code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+        assert (code, len(calls)) == (1, 0)
+        hits = [line for line in out.splitlines() if "[禁区文件/目录]" in line]
+        assert len(hits) == 1
+        assert "`cortex_agent/action_queue.py`" in hits[0]
+        assert "`action_queue.py`" in hits[0]
+
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+
+def test_root_generated_dirs_and_nested_bytecode_are_ignored(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, "build/wordpiece.py", "x = 1\n")
+    _write(root, "cortex_agent/amazon/__pycache__/wordpiece.cpython-312.pyc", "")
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "rel, expected, text",
+    [
+        ("cortex_agent/amazon/build/wordpiece.py", "[禁区文件/目录]", "x = 1\n"),
+        ("cortex_agent/dist/wordpiece.py", "[禁区文件/目录]", "x = 1\n"),
+        ("cortex_agent/tmp/neutral.py", "[旧文件布局]", "x = 1\n"),
+        ("cortex_agent/.astra/neutral.py", "[旧文件布局]", "x = 1\n"),
+        ("cortex_agent/tests/neutral.py", "[旧文件布局]", "x = 1\n"),
+        ("cortex_agent/amazon/__pycache__/neutral.py", "[依赖违规]", "from cortex_agent import core\n"),
+    ],
+)
+def test_package_internal_generated_like_dirs_are_not_blanket_skipped(
+    tmp_path, monkeypatch, capsys, rel, expected, text
+):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, rel, text)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    assert expected in out
+    assert rel in out
+    if expected == "[依赖违规]":
+        hit = next(line for line in out.splitlines() if "[依赖违规]" in line)
+        assert f"{rel}:1" in hit
+        assert "cortex_agent.core" in hit
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "tests/wordpiece.py",
+        "scripts/build_onnx_embedding.py",
+        "cortex_agent/wordpiece.py",
+    ],
+)
+def test_name_exemptions_allow_exact_root_tests_script_and_top_level_files(
+    tmp_path, monkeypatch, capsys, rel
+):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, rel, "x = 1\n")
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "rel, keyword",
+    [
+        ("tests2/wordpiece.py", "wordpiece"),
+        ("scripts/build_onnx_embedding.py.bak", "onnx_embedding"),
+        ("cortex_agent/wordpiece.py.bak", "wordpiece"),
+        ("cortex_agent/wordpiece/other.py", "wordpiece"),
+        ("cortex_agent/wordpiece.py/other.py", "wordpiece"),
+    ],
+)
+def test_name_exemptions_reject_near_suffixes_tests2_and_same_named_dirs(
+    tmp_path, monkeypatch, capsys, rel, keyword
+):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, rel, "x = 1\n")
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    assert "[禁区文件/目录]" in out
+    assert keyword in out
+
+
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "cortex_agent/config/wordpiece.json",
+        "cortex_agent/evals/wordpiece.py",
+    ],
+)
+def test_config_and_evals_are_still_name_scanned(tmp_path, monkeypatch, capsys, rel):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, rel, "x = 1\n" if rel.endswith(".py") else "{}")
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    hits = [line for line in out.splitlines() if "[禁区文件/目录]" in line]
+    assert len(hits) == 1
+    assert f"`{rel}`" in hits[0]
+
+
+def test_config_cannot_hide_new_business_python_file(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, "cortex_agent/config/neutral.py", "x = 1\n")
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    first = _error_line(out)
+    assert "[旧文件布局]" in first
+    assert "LEGACY_LAYOUT_UPPER_BOUND" in first
+    assert "cortex_agent/config/neutral.py" in first
+
+
+def test_layout_added_module_reports_baseline_diff_and_recovers(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, "cortex_agent/workspace.py", "x = 1\n")
+
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+    added = _write(root, "cortex_agent/neutral.py", "x = 1\n")
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    first = _error_line(out)
+    assert "[旧文件布局]" in first
+    assert "LEGACY_LAYOUT_UPPER_BOUND" in first
+    assert "cortex_agent/neutral.py" in first
+
+    added.unlink()
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+
+def test_layout_replacement_reports_added_and_removed_paths(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    old = _write(root, "cortex_agent/workspace.py", "x = 1\n")
+
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+    old.unlink()
+    added = _write(root, "cortex_agent/neutral.py", "x = 1\n")
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    first = _error_line(out)
+    assert "[旧文件布局]" in first
+    assert "cortex_agent/neutral.py" in first
+    assert "cortex_agent/workspace.py" in first
+
+    added.unlink()
+    _write(root, "cortex_agent/workspace.py", "x = 1\n")
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "mutate, expected",
+    [
+        (
+            lambda m: setattr(m, "LEGACY_STAGE_A_EXCLUDE", tuple(m.LEGACY_STAGE_A_EXCLUDE) + ("scripts/neutral.py",)),
+            ["LEGACY_STAGE_A_EXCLUDE", "scripts/neutral.py", "旧值 8", "新值 9"],
+        ),
+        (
+            lambda m: setattr(m, "SCAN_SKIP_DIRS", set(m.SCAN_SKIP_DIRS) | {"vendor"}),
+            ["SCAN_SKIP_DIRS", "vendor", "旧值 9", "新值 10"],
+        ),
+        (
+            lambda m: setattr(m, "CORE_WHITELIST", set(m.CORE_WHITELIST) | {"cortex_agent/core/extra.py"}),
+            ["CORE_WHITELIST", "cortex_agent/core/extra.py", "旧值 5", "新值 6"],
+        ),
+        (
+            lambda m: setattr(m, "LINE_LIMIT_EXEMPTIONS", {"cortex_agent/amazon/rules_ads.py": 401}),
+            ["LINE_LIMIT_EXEMPTIONS", "cortex_agent/amazon/rules_ads.py", "旧值 400", "新值 401"],
+        ),
+        (
+            lambda m: setattr(
+                m,
+                "LINE_LIMIT_EXEMPTIONS",
+                {**m.LINE_LIMIT_EXEMPTIONS, "cortex_agent/amazon/calc_profit.py": 500},
+            ),
+            ["LINE_LIMIT_EXEMPTIONS", "cortex_agent/amazon/calc_profit.py", "旧值 无", "新值 500"],
+        ),
+    ],
+)
+def test_expanding_active_guard_table_fails_before_pytest(
+    tmp_path, monkeypatch, capsys, mutate, expected
+):
+    mod = _load_constitution_gate()
+    root = _clean_root(tmp_path)
+    originals = {
+        name: getattr(mod, name)
+        for name in ("LEGACY_STAGE_A_EXCLUDE", "SCAN_SKIP_DIRS", "CORE_WHITELIST", "LINE_LIMIT_EXEMPTIONS")
+    }
+
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+    mutate(mod)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    first = _error_line(out)
+    assert "[豁免扩张]" in first
+    for token in expected:
+        assert token in first
+
+    for name, value in originals.items():
+        setattr(mod, name, value)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+
+def test_safe_narrowing_guard_tables_is_not_expansion(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = _clean_root(tmp_path)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+    mod.SCAN_SKIP_DIRS = set(mod.SCAN_SKIP_DIRS) - {"tmp"}
+    mod.CORE_WHITELIST = set(mod.CORE_WHITELIST) - {"cortex_agent/core/policy.py"}
+    mod.LEGACY_STAGE_A_EXCLUDE = tuple(
+        item for item in mod.LEGACY_STAGE_A_EXCLUDE if item != "scripts/build_onnx_embedding.py"
+    )
+    mod.LINE_LIMIT_EXEMPTIONS = {"cortex_agent/amazon/rules_ads.py": 399}
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+    assert "[豁免扩张]" not in out
+    assert "[守卫完整性]" not in out
+
+
+@pytest.mark.parametrize("which", ["layout", "small"])
+def test_tampering_frozen_upper_bound_reports_digest_mismatch(
+    tmp_path, monkeypatch, capsys, which
+):
+    mod = _load_constitution_gate()
+    root = _clean_root(tmp_path)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+    if which == "layout":
+        original_layout = mod.LEGACY_LAYOUT_UPPER_BOUND["cortex_agent"]
+        mod.LEGACY_LAYOUT_UPPER_BOUND["cortex_agent"] = original_layout[:-1]
+    else:
+        original_frozen = mod.FROZEN_CORE_WHITELIST
+        mod.FROZEN_CORE_WHITELIST = set(mod.FROZEN_CORE_WHITELIST) | {"cortex_agent/core/extra.py"}
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    first = _error_line(out)
+    assert "[守卫完整性]" in first
+    assert "摘要不符" in first
+    assert ("LEGACY_LAYOUT_UPPER_BOUND" if which == "layout" else "FROZEN_GUARD_SHA256") in first
+
+    if which == "layout":
+        mod.LEGACY_LAYOUT_UPPER_BOUND["cortex_agent"] = original_layout
+    else:
+        mod.FROZEN_CORE_WHITELIST = original_frozen
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+
+def test_frozen_gate_tables_match_verified_baseline_limits():
+    mod = _load_constitution_gate()
+    assert mod.FORBIDDEN_NAME_KEYWORDS == FROZEN_NAME_KEYWORDS
+    assert set(mod.SCAN_SKIP_DIRS) == FROZEN_SKIP_DIRS
+    assert set(mod.FROZEN_SCAN_SKIP_DIRS) == FROZEN_SKIP_DIRS
+    assert mod.CORE_WHITELIST == FROZEN_CORE_FILES
+    assert mod.FROZEN_CORE_WHITELIST == FROZEN_CORE_FILES
+    assert mod.LINE_LIMIT_EXEMPTIONS == {"cortex_agent/amazon/rules_ads.py": 400}
+    assert mod.FROZEN_LINE_LIMIT_EXEMPTIONS == {"cortex_agent/amazon/rules_ads.py": 400}
+    assert set(mod.LEGACY_STAGE_A_EXCLUDE) == FROZEN_NAME_EXEMPTIONS
+    assert set(mod.FROZEN_LEGACY_STAGE_A_EXCLUDE) == FROZEN_NAME_EXEMPTIONS
+    assert mod.LEGACY_LAYOUT_SHA256 == LEGACY_LAYOUT_SHA256
+    assert mod.FROZEN_GUARD_SHA256 == FROZEN_GUARD_SHA256
+    counts = {parent: len(names) for parent, names in mod.LEGACY_LAYOUT_UPPER_BOUND.items()}
+    assert counts == {
+        "cortex_agent": 162,
+        "cortex_agent/datasources": 4,
+        "cortex_agent/feishu_relay": 8,
+        "cortex_agent/providers": 11,
+        "cortex_agent/rule_engine_scripts": 3,
+    }
+    paths = sorted(
+        f"{parent}/{name}"
+        for parent, names in mod.LEGACY_LAYOUT_UPPER_BOUND.items()
+        for name in names
+    )
+    assert len(paths) == 188
+    digest = hashlib.sha256(("".join(p + "\n" for p in paths)).encode("utf-8")).hexdigest()
+    assert digest == LEGACY_LAYOUT_SHA256
+
+
+@pytest.mark.parametrize(
+    "rel, count, limit",
+    [
+        ("cortex_agent/amazon/calc_profit.py", 300, 300),
+        ("cortex_agent/amazon/calc_profit.py", 301, 300),
+        ("cortex_agent/core/loop.py", 200, 200),
+        ("cortex_agent/core/loop.py", 201, 200),
+        ("cortex_agent/amazon/rules_ads.py", 400, 400),
+        ("cortex_agent/amazon/rules_ads.py", 401, 400),
+    ],
+)
+def test_file_line_limit_boundaries_for_normal_loop_and_exemption(
+    tmp_path, monkeypatch, capsys, rel, count, limit
+):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, rel, _lines(count))
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    if count <= limit:
+        assert (code, len(calls)) == (0, 1)
+    else:
+        assert (code, len(calls)) == (1, 0)
+        first = _error_line(out)
+        assert "[行数超标]" in first
+        assert f"`{rel}` 共 {count} 行，超过上限 {limit} 行" in first
+
+
+def test_core_total_line_limit_boundary_898_plus_two_plus_one(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    cases = ((898, 175, 0), (900, 177, 0), (901, 178, 1))
+    for total, approval_lines, expected_code in cases:
+        root = tmp_path / f"repo_{total}"
+        sizes = {
+            "loop.py": 200,
+            "approval.py": approval_lines,
+            "store.py": 174,
+            "policy.py": 174,
+            "llm.py": 175,
+        }
+        assert sum(sizes.values()) == total
+        for name, count in sizes.items():
+            _write(root, f"cortex_agent/core/{name}", _lines(count))
+        code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+        if expected_code == 0:
+            assert (code, len(calls)) == (0, 1)
+        else:
+            assert (code, len(calls)) == (1, 0)
+            first = _error_line(out)
+            assert "[core 总行数超标]" in first
+            assert "901" in first and "900" in first
+
+
+def test_sixth_core_file_hits_whitelist_and_count_together(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    for name in ("loop.py", "policy.py", "approval.py", "store.py", "llm.py", "extra.py"):
+        _write(root, f"cortex_agent/core/{name}", "x = 1\n")
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    assert "[core 白名单违规]" in out
+    assert "[core 数量超标]" in out
+    assert "cortex_agent/core/extra.py" in out
+
+
+def test_nested_loop_under_core_is_not_whitelisted_or_special_capped(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, "cortex_agent/core/nested/loop.py", _lines(201))
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    first = _error_line(out)
+    assert "[core 白名单违规]" in first
+    assert "cortex_agent/core/nested/loop.py" in first
+    assert "[行数超标]" not in out
+
+
+def test_total_business_module_limit_ignores_config_and_evals(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    for name in ("loop.py", "policy.py", "approval.py", "store.py", "llm.py"):
+        _write(root, f"cortex_agent/core/{name}", "x = 1\n")
+    for index in range(5):
+        _write(root, f"cortex_agent/amazon/m{index}.py", "x = 1\n")
+    for index in range(9):
+        _write(root, f"cortex_agent/adapters/a{index}.py", "x = 1\n")
+    _write(root, "cortex_agent/main.py", "x = 1\n")
+    _write(root, "cortex_agent/config/policy.json", "{}\n")
+    _write(root, "cortex_agent/evals/test_sample.py", "x = 1\n")
+
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+    _write(root, "cortex_agent/adapters/extra.py", "x = 1\n")
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    first = _error_line(out)
+    assert "[文件总数超标]" in first
+    assert "21" in first and "20" in first
+
+
+def test_init_files_skip_size_and_placeholder_but_still_check_dependencies_syntax(
+    tmp_path, monkeypatch, capsys
+):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, "cortex_agent/amazon/__init__.py", "def placeholder():\n    pass\n" + _lines(400))
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+
+    root_dep = tmp_path / "repo_dep"
+    _write(root_dep, "cortex_agent/amazon/__init__.py", "from cortex_agent import core\n")
+    code, out, calls = _run_gate(mod, root_dep, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    hit = next(line for line in out.splitlines() if "[依赖违规]" in line)
+    assert "cortex_agent/amazon/__init__.py:1" in hit
+    assert "cortex_agent.core" in hit
+
+    root_syntax = tmp_path / "repo_syntax"
+    _write(root_syntax, "cortex_agent/core/__init__.py", "def broken(:\n")
+    code, out, calls = _run_gate(mod, root_syntax, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    hit = next(line for line in out.splitlines() if "[语法错误]" in line)
+    assert "cortex_agent/core/__init__.py" in hit
+
+
+@pytest.mark.parametrize(
+    "rel, body, fail, target",
+    [
+        ("cortex_agent/amazon/sample.py", "from . import core as c\n", False, ""),
+        ("cortex_agent/amazon/sample.py", "from .core import x\n", False, ""),
+        ("cortex_agent/amazon/sample.py", "from .. import core as c\n", True, "cortex_agent.core"),
+        ("cortex_agent/amazon/sample.py", "from ..core import x\n", True, "cortex_agent.core"),
+        ("cortex_agent/amazon/sample.py", "from cortex_agent import core as c\n", True, "cortex_agent.core"),
+        ("cortex_agent/amazon/sample.py", "import core\n", True, "core"),
+        ("cortex_agent/amazon/sample.py", "import cortex_agent.core as c\n", True, "cortex_agent.core"),
+        ("cortex_agent/amazon/sample.py", "from cortex_agent import adapters\n", True, "cortex_agent.adapters"),
+        ("cortex_agent/amazon/sub/sample.py", "from . import core\n", False, ""),
+        ("cortex_agent/amazon/sub/sample.py", "from .. import core\n", False, ""),
+        ("cortex_agent/amazon/sub/sample.py", "from ..core import x\n", False, ""),
+        ("cortex_agent/amazon/sub/sample.py", "from ... import core\n", True, "cortex_agent.core"),
+        ("cortex_agent/amazon/sub/sample.py", "from ...core import x\n", True, "cortex_agent.core"),
+        ("cortex_agent/amazon/__init__.py", "from . import core\n", False, ""),
+        ("cortex_agent/amazon/__init__.py", "from .. import core\n", True, "cortex_agent.core"),
+        ("cortex_agent/amazon/sub/__init__.py", "from .. import core\n", False, ""),
+        ("cortex_agent/amazon/sub/__init__.py", "from ... import core\n", True, "cortex_agent.core"),
+        ("cortex_agent/core/llm.py", "from cortex_agent import amazon as a\n", True, "cortex_agent.amazon"),
+        ("cortex_agent/core/llm.py", "from .. import amazon\n", True, "cortex_agent.amazon"),
+        ("cortex_agent/core/llm.py", "from . import loop\n", False, ""),
+        ("cortex_agent/core/llm.py", "import adapters\n", False, ""),
+        ("cortex_agent/adapters/sample.py", "from cortex_agent import core, amazon\n", False, ""),
+    ],
+)
+def test_relative_absolute_bare_and_alias_imports_resolve_by_package_depth(
+    tmp_path, monkeypatch, capsys, rel, body, fail, target
+):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, rel, body)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    if not fail:
+        assert (code, len(calls)) == (0, 1)
+        assert "[依赖违规]" not in out
+    else:
+        assert (code, len(calls)) == (1, 0)
+        hit = next(line for line in out.splitlines() if "[依赖违规]" in line)
+        assert f"{rel}:1" in hit
+        assert f"`{target}`" in hit
+
+
+@pytest.mark.parametrize(
+    "rel, body, line, target",
+    [
+        (
+            "cortex_agent/amazon/sample.py",
+            'import importlib as il\nil.import_module("cortex_agent.core")\n',
+            2,
+            "cortex_agent.core",
+        ),
+        (
+            "cortex_agent/amazon/sample.py",
+            'from importlib import import_module as load\nload("cortex_agent.adapters")\n',
+            2,
+            "cortex_agent.adapters",
+        ),
+        ("cortex_agent/amazon/sample.py", '__import__("cortex_agent.core")\n', 1, "cortex_agent.core"),
+        (
+            "cortex_agent/amazon/sample.py",
+            'import importlib\nimportlib.import_module("cortex_agent.core")\n',
+            2,
+            "cortex_agent.core",
+        ),
+        ("cortex_agent/core/llm.py", '__import__("cortex_agent.amazon")\n', 1, "cortex_agent.amazon"),
+    ],
+)
+def test_dynamic_import_literal_calls_are_rejected(
+    tmp_path, monkeypatch, capsys, rel, body, line, target
+):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, rel, body)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    hits = [line_text for line_text in out.splitlines() if "[动态导入违规]" in line_text]
+    assert len(hits) == 1
+    assert f"{rel}:{line}" in hits[0]
+    assert f"`{target}`" in hits[0]
+
+
+@pytest.mark.parametrize("target", ["cortex_agent.core", "cortex_agent.adapters"])
+def test_getattr_importlib_import_module_literal_is_rejected(
+    tmp_path, monkeypatch, capsys, target
+):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    rel = "cortex_agent/amazon/sample.py"
+    body = f'import importlib\ngetattr(importlib, "import_module")("{target}")\n'
+    _write(root, rel, body)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    hits = [line_text for line_text in out.splitlines() if "[动态导入违规]" in line_text]
+    assert len(hits) == 1
+    assert f"{rel}:2" in hits[0]
+    assert f"`{target}`" in hits[0]
+
+
+def test_getattr_importlib_import_module_same_layer_is_allowed(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    rel = "cortex_agent/amazon/sample.py"
+    body = 'import importlib\ngetattr(importlib, "import_module")("cortex_agent.amazon")\n'
+    _write(root, rel, body)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+    assert "[动态导入违规]" not in out
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        (
+            'import importlib\n'
+            'def getattr(obj, name):\n'
+            '    return obj\n'
+            'getattr(importlib, "import_module")("cortex_agent.core")\n'
+        ),
+        (
+            'import importlib\n'
+            'def shadow(getattr):\n'
+            '    getattr(importlib, "import_module")("cortex_agent.core")\n'
+        ),
+    ],
+)
+def test_getattr_importlib_import_module_shadowed_getattr_is_allowed(
+    tmp_path, monkeypatch, capsys, body
+):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    rel = "cortex_agent/amazon/sample.py"
+    _write(root, rel, body)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+    assert "[动态导入违规]" not in out
+
+
+@pytest.mark.parametrize(
+    "rel, body",
+    [
+        (
+            "cortex_agent/amazon/sample.py",
+            'from importlib import import_module as load\ndef load(name):\n    return name\nload("cortex_agent.core")\n',
+        ),
+        (
+            "cortex_agent/amazon/sample.py",
+            'from importlib import import_module as load\ndef shadow(load):\n    load("cortex_agent.core")\n',
+        ),
+        (
+            "cortex_agent/amazon/sample.py",
+            'import importlib as il\ndef shadow(il):\n    il.import_module("cortex_agent.core")\n',
+        ),
+        (
+            "cortex_agent/amazon/sample.py",
+            'def shadow(__import__):\n    __import__("cortex_agent.core")\n',
+        ),
+        (
+            "cortex_agent/amazon/sample.py",
+            'from importlib import import_module as load\nimport math as load\nload("cortex_agent.core")\n',
+        ),
+        (
+            "cortex_agent/amazon/sample.py",
+            '__import__ = lambda name: name\n__import__("cortex_agent.core")\n',
+        ),
+        (
+            "cortex_agent/amazon/sample.py",
+            'import importlib as il\nil = object()\nil.import_module("cortex_agent.core")\n',
+        ),
+    ],
+)
+def test_dynamic_import_shadowed_names_are_allowed(tmp_path, monkeypatch, capsys, rel, body):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    _write(root, rel, body)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+    assert "[动态导入违规]" not in out
+
+
+def test_dynamic_import_local_shadow_does_not_hide_later_real_call(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    rel = "cortex_agent/amazon/sample.py"
+    body = (
+        'from importlib import import_module as load\n'
+        "\n"
+        "def shadow(load):\n"
+        '    load("cortex_agent.core")\n'
+        "\n"
+        'load("cortex_agent.core")\n'
+    )
+    _write(root, rel, body)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    hits = [line for line in out.splitlines() if "[动态导入违规]" in line]
+    assert len(hits) == 1
+    assert f"{rel}:6" in hits[0]
+    assert f"{rel}:4" not in hits[0]
+
+
+def test_dynamic_import_inner_assignment_does_not_pollute_outer(tmp_path, monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    rel = "cortex_agent/amazon/sample.py"
+    body = (
+        'from importlib import import_module as load\n'
+        "\n"
+        "def inner():\n"
+        "    load = lambda name: name\n"
+        '    load("cortex_agent.core")\n'
+        "\n"
+        'load("cortex_agent.core")\n'
+    )
+    _write(root, rel, body)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (1, 0)
+    hits = [line for line in out.splitlines() if "[动态导入违规]" in line]
+    assert len(hits) == 1
+    assert f"{rel}:7" in hits[0]
+    assert f"{rel}:5" not in hits[0]
+
+
+@pytest.mark.parametrize(
+    "body, line",
+    [
+        ('from importlib import import_module as load\nTARGET = "cortex_agent.core"\nload(TARGET)\n', 3),
+        ('import importlib as il\nil.import_module(name)\n', 2),
+        ('import_module("cortex_agent.core")\n', 1),
+    ],
+)
+def test_dynamic_import_variable_or_unknown_binding_is_pending_not_rejected(
+    tmp_path, monkeypatch, capsys, body, line
+):
+    mod = _load_constitution_gate()
+    root = tmp_path / "repo"
+    rel = "cortex_agent/amazon/sample.py"
+    _write(root, rel, body)
+    code, out, calls = _run_gate(mod, root, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+    assert "[动态导入违规]" not in out
+    hit = next(line_text for line_text in out.splitlines() if "[待核]" in line_text)
+    assert f"{rel}:{line}" in hit
+
+
+def test_current_repository_passes_constitution_gate(monkeypatch, capsys):
+    mod = _load_constitution_gate()
+    code, out, calls = _run_gate(mod, REPO_ROOT, monkeypatch, capsys)
+    assert (code, len(calls)) == (0, 1)
+    assert "ALL GREEN" in out
