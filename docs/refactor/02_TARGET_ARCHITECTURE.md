@@ -112,29 +112,7 @@ KLIEOP 是业务主体和 Harness Host，管理业务角色、授权、数据、
 
 ### 2. 广告写提案 `core/policy.py`
 
-`ActionProposal` 与嵌套的 `Evidence` 禁止额外字段。`action_type` 只能选 `add_negative_exact`、`adjust_bid`、`adjust_budget` 或 `scale_up`。数值须有限，金额和计数非负。示例是调低竞价的提案，不构成授权。
-
-```json
-{
-  "proposal_id": "PROP-20261222-001",
-  "sid": "shop_us_01",
-  "asin": "B09X7K2M1P",
-  "campaign_id": "CAMP-8821",
-  "action_type": "adjust_bid",
-  "target": "portable air conditioner",
-  "current_value": 1.20,
-  "proposed_value": 1.00,
-  "change_pct": -16.67,
-  "evidence": {
-    "window": "30d",
-    "clicks": 24,
-    "spend": 38.40,
-    "orders": 0,
-    "currency": "USD"
-  },
-  "reason": "过去 30 天有点击无订单，建议小幅降低竞价并复核后续转化。"
-}
-```
+提案字段和动作类型见 [core/policy.py](../../cortex_agent/core/policy.py) 的 `ActionProposal` 和 `Evidence`。提案不构成写入授权。
 
 `change_pct` 按百分数填写。`PolicyConfig.max_change_pct` 按比例配置，默认 0.20 对应 20%。当前 `check_proposal` 按冷却、否词保护、申报幅度依次检查。接入真实写入前还须从线上值复算幅度并拒绝不一致、基数不可用或超出 ±20% 的调价调预算，配置只可进一步收紧。库存、数据时效和批次限制须在执行链另验，不能仅凭结构校验放行。
 

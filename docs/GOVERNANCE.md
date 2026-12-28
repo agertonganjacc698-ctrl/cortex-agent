@@ -1,6 +1,6 @@
 # Cortex 任务准入与交付
 
-按[六条规则](../AGENTS.md)执行。只查 [TASK.md](../TASK.md) 当前项和 [08](refactor/08_STAGE_A_TASK_CARDS.md) 对应合同。普通问答和简单单步事务无需建卡。
+按[根规约](../AGENTS.md)执行。只查 [TASK.md](../TASK.md) 当前项和 [08](refactor/08_STAGE_A_TASK_CARDS.md) 对应合同。普通问答和简单单步事务无需建卡。
 
 ## 范围与状态
 
@@ -16,7 +16,7 @@
 
 ## 复核与交付
 
-- 简单任务自检。普通任务由另一人复验。复杂任务由主管协调需求与技术并行核对，解决冲突后交唯一实施人，另人独验。子代理只执行所派任务，不递归派工。并行工作用隔离副本，避免多人写同一文件。资金、权限和安全改动须独立专项复验。
+- 复杂任务由主管协调需求和技术复核，冲突解决后交唯一实施人。子代理只执行所派任务，不递归派工。并行工作用隔离副本，避免多人写同一文件。资金、权限和安全改动须独立专项复验。
 - 验证范围见 [05](refactor/05_EVALS_AND_MIGRATION.md)。缺陷先复现再复测，保留正常、拒绝、边界和回退证据。已有行为正确可零改动交付。性能对比先定判据和噪声范围，记录次数、波动与瓶颈证据。空收集、必检跳过、缺证或越权均不通过。
 - 团队验收按正确性 35、完整度 25、证据 20、权限 10、清晰度 10 评分。至少 90 分且必检全过。退回时写明证据、责任人、修正和复测命令。每轮独立复验，返工上限和裁决按[根规约](../AGENTS.md)执行。
 - 任务卡按版本保存脱敏证据，临时产物放在被忽略的 `tmp/`。有变更按授权独立本地提交，零改动不造空提交。归档时更新队列并引用[交接记录](refactor/00_AGENTS_CONSTITUTION.md)，登记和归档不另开任务。
@@ -42,9 +42,8 @@
 
 ## 包与新分层红线
 
-保留 `cortex-agent` 包、`cortex = cortex_agent.cli:main`、`cortex_agent.__version__` 单一版本源、`cortex serve`、`cortex chat -p ... --output-format stream-json`、宿主内置启动、HTTP/SSE、工具桥及历史读取契约。当前 `main.py` 仅跑 CSV 到本地提案，不得用它替换完整入口。
+保留 `cortex-agent` 包、`cortex serve`、`cortex chat -p ... --output-format stream-json`、宿主内置启动、HTTP/SSE、工具桥及历史读取契约。当前 `main.py` 仅跑 CSV 到本地提案，不得用它替换完整入口。
 
-- 在 `cortex_agent/` 内就地重构。新业务代码限 `core/`、`amazon/`、`adapters/` 和 `main.py`，合计 ≤20 个 Python 模块。配置和评测分别放 `config/`、`evals/`。
-- 上述新业务模块单文件 ≤300 行，`core/loop.py` ≤200 行，`amazon/rules_ads.py` 特例 ≤400 行。`core/` 仅限 loop、policy、approval、store、llm 共 ≤5 个模块、≤900 行。`__init__.py` 不占体量额度，仍查依赖。
-- `amazon/` 禁止导入 `core/` 或 `adapters/`，`core/` 禁止导入 `amazon/`。新增持久化限 `AGENTS.md` 与 `core/store.py` 管理的单个 SQLite。旧文件和数据库保留兼容读取，先验迁移与还原。
+- 在 `cortex_agent/` 内就地重构。新业务代码限 `core/`、`amazon/`、`adapters/` 和 `main.py`。配置和评测分别放 `config/`、`evals/`。
+- 新增持久化限 `AGENTS.md` 与 `core/store.py` 管理的单个 SQLite。旧文件和数据库保留兼容读取，先验迁移与还原。
 - 旧服务、CLI 与其他兼容实现按消费证据维护。文件名禁区与新分层体量限制不得作为清除现存依赖的依据。冲突未解保留契约，先提请评审，禁止绕过检查。

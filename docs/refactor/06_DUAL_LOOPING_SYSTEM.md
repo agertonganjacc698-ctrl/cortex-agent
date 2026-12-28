@@ -16,65 +16,20 @@
 
 ## 二、SQLite 追踪表结构（统一收拢进 `core/store.py`）
 
-以下节选两张现有表，实际建表以 `cortex_agent/core/store.py` 为准。账本状态和[执行审批状态](02_TARGET_ARCHITECTURE.md)分开核对，待复核记录本身不证明已写入。
+表结构和索引见 [core/store.py](../../cortex_agent/core/store.py)。账本状态和[执行审批状态](02_TARGET_ARCHITECTURE.md)分开核对，待复核记录本身不证明已写入。结果未知或已写未结算时禁止重放。
 
-```sql
--- 1. 外环动作与延迟验收总账本（同时覆盖 shadow 影子模式与 live 真实执行）
-CREATE TABLE IF NOT EXISTS loop_ledger (
-    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    action_id           TEXT NOT NULL UNIQUE,       -- 关联审批单号/审计回滚 ID
-    idempotency_key     TEXT UNIQUE,
-    sid                 TEXT NOT NULL,              -- 店铺 ID
-    asin                TEXT NOT NULL,
-    campaign_id         TEXT NOT NULL,              -- 严格隔离广告活动，杜绝串行
-    mode                TEXT NOT NULL,              -- 'shadow' | 'live'
-    action_type         TEXT NOT NULL,              -- 保留原始动作，评估前核对映射
-    target              TEXT NOT NULL,              -- 搜索词或投放对象
-    currency            TEXT NOT NULL DEFAULT 'USD',
-    before_snapshot     TEXT NOT NULL,              -- JSON: 动作前 7d/30d 指标与原竞价/预算
-    expected_outcome    TEXT NOT NULL,              -- JSON: 预期目标（如 target_acos, max_order_drop_pct）
-    executed_at         INTEGER NOT NULL,           -- Unix 时间戳
-    check_due_at        INTEGER NOT NULL,           -- 到期验收时间戳（默认 executed_at + 7*86400）
-    status              TEXT NOT NULL DEFAULT 'PENDING_CHECK',
-                                                    -- 'PENDING_CHECK' | 'WIN' | 'LOSS' | 'NEUTRAL' | 'ROLLED_BACK'
-    actual_result       TEXT,                       -- JSON: 到期拉回的真实 7d 指标
-    net_saved_amount    REAL DEFAULT 0.0,           -- 影子/真实净省花费（按原币种）
-    missed_orders       INTEGER DEFAULT 0,          -- 误否导致的错失出单数（强制记录，严禁隐藏）
-    eval_exported       INTEGER DEFAULT 0           -- 0=未导出, 1=已按授权导出
-);
-
-CREATE INDEX IF NOT EXISTS idx_ledger_due ON loop_ledger(status, check_due_at);
-CREATE INDEX IF NOT EXISTS idx_ledger_key ON loop_ledger(sid, campaign_id, target, action_type);
-
--- 2. 负反馈冷却拦截表（人工否决或经授权记录的外环 LOSS）
-CREATE TABLE IF NOT EXISTS rejection_guard (
-    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
-    sid                 TEXT NOT NULL,
-    campaign_id         TEXT NOT NULL,
-    target              TEXT NOT NULL,
-    action_type         TEXT NOT NULL,
-    source              TEXT NOT NULL,              -- 'human_reject' | 'outer_loop_loss'
-    reason              TEXT NOT NULL,
-    cooldown_until      INTEGER NOT NULL,           -- 冷却截止时间戳（默认 30 天内禁止再提同类动作）
-    created_at          INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_reject_lookup ON rejection_guard(sid, campaign_id, target, action_type, cooldown_until);
-```
+- `loop_ledger` 按店铺、广告活动隔离影子和真实动作，以动作 ID 关联审批与回滚审计，保留幂等键和原始动作。记录动作前 7 天或 30 天指标、原竞价或预算和预期目标，到期对照实际指标。净省按原币种记录，误否订单必须如实登记，导出须获授权。
+- `rejection_guard` 记录人工否决或经授权登记的外环 LOSS。保留来源和原因，冷却期内禁止对同店铺、同活动、同目标再提同类动作。
 
 ---
 
 ## 三、确定性验收判定公式（纯代码算账，不让 AI 粉饰太平）
 
-到期依据 `executed_at` 之后 7 天的授权报表核算。下表为 `amazon/shadow.py` 的评估分类。提案 `add_negative_exact` 对应 `negative_exact`，`adjust_bid` 仅实际下调才归 `reduce_bid`。缺少映射或有效数据时单列，不强行判胜负。
+到期依据 `executed_at` 之后 7 天的授权报表核算。提案 `add_negative_exact` 对应 `negative_exact`，`adjust_bid` 仅实际下调才归 `reduce_bid`。缺少映射或有效数据时单列，不强行判胜负。
 
 按 `amazon/shadow.py` 先剔除 `valid=False` 的记录，单列无效数。否词后出单却零花费或缺 ACOS 均无效。有效样本先判 LOSS 再判 WIN，剩余归 NEUTRAL。降竞价后即使 ACOS 改善、订单持平，只要曝光跌 60% 就判 LOSS。
 
-| 动作类型 | `WIN`（有效） | `LOSS`（误判 / 翻车，触发止损与反哺） | `NEUTRAL` |
-| :--- | :--- | :--- | :--- |
-| **`negative_exact`**（影子模式） | `after_spend > 0` 且 `after_orders == 0` → 计入 `net_saved_amount` | `after_orders > 0` 且 `after_acos <= target_acos * 1.2` → 计入 `missed_orders`（**误否**） | 花费和订单均为 0（无流量），或均为正且 `after_acos > target_acos * 1.2` |
-| **`reduce_bid`**（真实执行） | ACOS 下降且 7d 订单跌幅 `< 20%` | 7d 订单暴跌 `>= 40%` 或曝光骤降 `>= 60%`（**打崩流量**） | 指标波动在正常区间内 |
-| **`scale_up`**（真实执行） | 7d 订单增长且 `after_acos <= target_acos * 1.15` | `after_acos >= target_acos * 1.5` 或花费增幅 `>= 50%` 且无增量单（**烧钱失控**） | 变化不显著 |
+影子否词核算净省和误否。真实动作中，降竞价要复核流量损失，`scale_up` 要复核追加花费是否带来增量订单。各动作判定公式见 [amazon/shadow.py](../../cortex_agent/amazon/shadow.py) 的 `evaluate_action`。
 
 ---
 

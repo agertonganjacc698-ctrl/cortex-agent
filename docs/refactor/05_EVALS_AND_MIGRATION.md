@@ -23,7 +23,7 @@ cortex_cases() (
 
 在原工作树只读记录 `git rev-parse HEAD`、`git status --short`、`git diff --stat` 和 `git diff --cached --stat`。区分提交基线和另获授权的含差异副本，记录未跟踪文件范围、环境、解释器、pytest 版本、依赖、平台和收集配置。不得把本地修订带入干净基线。各副本独立初始化以上 Bash 环境，并为每组输出分配独立目录。D01 不改产品。版本和差异不可分辨时停止相应比较。
 
-在获准的隔离副本中用同一 Bash 会话按块执行，每次新建独立输出目录。每块立即核对退出码，非零就停止，不复用旧结果。默认范围以 `pyproject.toml` 的 `tests/` 为准，规约脚本的测试环节只覆盖 `cortex_agent/evals/`。下列函数保存收集退出码并提取带参数的完整节点 ID，每组提取行数必须等于 pytest 报告的收集数（如 `2828 tests collected in 2.34s`）。命令失败、空收集、意外目录或未知摘要格式均停止比较。
+在获准的隔离副本中用同一 Bash 会话按块执行，每次新建独立输出目录。每块立即核对退出码，非零就停止，不复用旧结果。下列函数保存收集退出码并提取带参数的完整节点 ID，每组提取行数必须等于 pytest 报告的收集数（如 `2828 tests collected in 2.34s`）。命令失败、空收集、意外目录或未知摘要格式均停止比较。
 
 ```bash
 OUT="$(mktemp -d "$PYTEST_DEBUG_TEMPROOT/collection.XXXXXXXX")" || exit 1
@@ -74,7 +74,7 @@ diff -u "$OUT/layered.ids" "$OUT/extra.ids"
 cortex_cases tests/test_service_readiness.py
 ```
 
-现有脚本跑新分层结构与 `cortex_agent/evals/`，旧文件扫描仍有过渡豁免。默认模式、`--new-only` 或 `--skip-tests` 都不能独立签发终验结果。
+旧文件扫描仍有过渡豁免。默认模式、`--new-only` 或 `--skip-tests` 都不能独立签发终验结果。
 
 ### G0 同题验证运行时干预
 

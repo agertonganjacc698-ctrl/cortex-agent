@@ -286,12 +286,17 @@ def test_default_profile_and_output_resolve_from_any_cwd(tmp_path, monkeypatch, 
 # ---- Skill 卡 --------------------------------------------------------------
 
 def test_negative_keyword_skill_card_matches_the_template():
-    text = SKILL_CARD.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    assert len(lines) <= 30
-    assert lines[0] == "---" and "---" in lines[1:]
-    front = text.split("---")[1]
-    for key in ("id:", "title:", "triggers:", "required_tools:"):
-        assert key in front
-    for section in ("## Workflow", "## Hard Stops", "## Output"):
-        assert section in text
+    directory = SKILL_CARD.parent
+    assert not directory.is_symlink(), "请恢复仓内 config/skills 目录"
+    cards = sorted(directory.glob("*.md"))
+    assert SKILL_CARD in cards, f"请恢复内置卡 {SKILL_CARD.name}"
+    for card in cards:
+        assert not card.is_symlink() and card.is_file(), f"{card.name} 请使用仓内普通文件"
+        lines = card.read_text(encoding="utf-8").splitlines()
+        assert len(lines) <= 30, f"{card.name} 请精简到 30 行以内"
+        assert lines and lines[0] == "---" and "---" in lines[1:], f"{card.name} 请用两行 --- 包围卡头"
+        end = lines.index("---", 1)
+        for key in ("id:", "title:", "triggers:", "required_tools:"):
+            assert any(line.startswith(key) for line in lines[1:end]), f"{card.name} 请在卡头补齐 {key}"
+        for section in ("## Workflow", "## Hard Stops", "## Output"):
+            assert section in lines[end + 1:], f"{card.name} 请在正文补齐 {section}"
