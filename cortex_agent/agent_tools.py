@@ -1042,6 +1042,9 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
                 host_private, "allowed_tools_missing", "guard", mutate=False)
         # 工具表没挂不等于调不到：派发是按名字找的，所以子 agent 的边界必须在这里拦
         return ToolResult(False, f"这里不能用 {name}。可用：{'、'.join(sorted(allowed))}")
+    # 旧白名单也不能让只读子任务生成巡检报告或把提案写入队列。
+    if getattr(ctx, "ops_readonly", False) and name in {"run_patrol", "propose_actions"}:
+        return ToolResult(False, f"只读任务不能用 {name}。请交由获准的主线处理。")
     if name.startswith("mcp__"):
         # 一等 MCP 工具只是换了个名字，权限、规则、审批全部走同一条路
         server, tool = tool_deferral.split_mcp(name)
@@ -1146,7 +1149,7 @@ READONLY_TOOLS = (PARALLEL_SAFE - {"dispatch_subagent"}) | {
     "skill_view",
     # memory_search/read 只读；memory_write 不进——子 agent 的探索结论该由主线判断要不要沉淀
     "memory_search", "memory_read",
-    "run_patrol", "run_account_diagnosis", "propose_actions",
+    "run_account_diagnosis",
     "run_listing_audit", "run_review_audit", "run_offer_audit",
     "run_competitor_audit", "run_image_audit", "run_image_ocr",
     "task_read", "task_resume",

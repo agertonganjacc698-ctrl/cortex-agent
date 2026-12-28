@@ -88,7 +88,7 @@ BUILTIN_ROLES: dict[str, Role] = {
                 "明确区分「归因销售」和「增量销售」、「账户观测」和「平台规则」。"
                 "数据不足以支撑结论时，直接说数据不够以及还缺什么。"
                 "**你不能执行代码**，需要计算就把关键数字列出来带回主线。" + _COMMON_TAIL),
-        tools=("run_patrol", "run_account_diagnosis", "propose_actions", "read_file",
+        tools=("run_account_diagnosis", "read_file",
                "list_dir", "knowledge_search", "memory_search", "memory_read"),
         max_steps=16,
     ),
@@ -108,7 +108,7 @@ BUILTIN_ROLES: dict[str, Role] = {
         system=("你是只读广告复核子 agent。任务不是提动作，是**挑毛病**：样本量够不够支撑这个判断、"
                 "否词会不会误伤品牌词或核心词、调价步长和预算变动有没有越过阈值、这笔钱花错了多久能发现、"
                 "能不能回滚。每条都给出你的依据。" + _COMMON_TAIL),
-        tools=("run_patrol", "propose_actions", "run_account_diagnosis",
+        tools=("run_account_diagnosis",
                "knowledge_search", "memory_search", "memory_read", "read_file"),
         max_steps=16,
     ),

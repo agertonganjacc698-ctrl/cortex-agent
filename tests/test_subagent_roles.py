@@ -228,3 +228,63 @@ def test_target_detects_leak_and_missing_tool(target_tools, mutated_role, case):
 
     with pytest.raises(AssertionError, match=case):
         _check_target(faulty)
+
+
+_IMPLICIT_WRITES = {"run_patrol", "propose_actions"}
+
+
+@pytest.mark.parametrize("name", sorted(_IMPLICIT_WRITES))
+def test_readonly_rejects_stale_grant_before_hooks_and_handler(cortex_home, monkeypatch, name):
+    from unittest.mock import Mock
+
+    hooks = Mock()
+    hooks.enabled.return_value = True
+    hooks.fire_decision.return_value = (True, "")
+    monkeypatch.setattr(agent_tools, "hooks", hooks)
+    handler = Mock(return_value="已执行")
+    monkeypatch.setitem(agent_tools._DISPATCH, name, handler)
+    ctx = agent_tools.ToolContext(ops_readonly=True, allowed_tools={name})
+
+    result = agent_tools.dispatch_result(name, {}, ctx)
+    assert not result.ok and name in result.text
+    hooks.fire_decision.assert_not_called()
+    hooks.fire.assert_not_called()
+    handler.assert_not_called()
+
+    main = agent_tools.ToolContext(allowed_tools={name})
+    with pytest.raises(ValueError, match="不是只读工具"):
+        agent_tools.script_tool._serve(main, {"kind": "tool", "name": name})
+    handler.assert_not_called()
+    assert agent_tools.dispatch_result(name, {}, main).ok
+    handler.assert_called_once_with({}, main)
+
+
+@pytest.mark.parametrize("role", [
+    "researcher", "data_analyst", "listing_auditor", "ads_reviewer", "knowledge_auditor",
+])
+def test_readonly_dispatch_and_resume_exclude_implicit_writes(cortex_home, monkeypatch, role):
+    from cortex_agent import agent_loop, bg_agents
+
+    turns = []
+
+    def fake_run_turn(provider, ctx, messages, *, tools, **kwargs):
+        names = {tool["function"]["name"] for tool in tools}
+        assert ctx.ops_readonly and ctx.allowed_tools == names
+        assert "knowledge_search" in names
+        assert names.isdisjoint(_IMPLICIT_WRITES | {"dispatch_subagent", "memory_write"})
+        for name in _IMPLICIT_WRITES:
+            assert not agent_tools.dispatch_result(name, {}, ctx).ok
+        turns.append(ctx)
+        return "已核对"
+
+    monkeypatch.setattr(agent_loop, "run_turn", fake_run_turn)
+    assert _IMPLICIT_WRITES.isdisjoint(subagents.BUILTIN_ROLES[role].tools)
+    main = agent_tools.ToolContext(provider=object())
+    out = agent_tools.t_dispatch_subagent({"task": "查证", "role": role}, main)
+    assert out.endswith("已核对"), out
+    job_id = out.split("（")[1].split("，")[0]
+    job = bg_agents.get(job_id, main.session_id)
+    job.ctx.allowed_tools |= _IMPLICIT_WRITES
+    out = agent_tools.t_dispatch_subagent({"task": "再查", "continue_id": job_id}, main)
+    assert out.endswith("已核对"), out
+    assert len(turns) == 2 and turns[0] is turns[1]
