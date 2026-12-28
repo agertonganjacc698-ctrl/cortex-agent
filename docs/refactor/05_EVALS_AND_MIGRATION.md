@@ -48,15 +48,13 @@ collect_nodes forward tests cortex_agent/evals &&
 collect_nodes reverse cortex_agent/evals tests
 ```
 
-上述整组成功后比较节点。保留重复次数。默认与 legacy、两序与独立并集的差集均应为空。默认与 forward 的差异应恰为 layered。跨版本另列新增、消失与改名节点，逐项解释，不能只比总数。
+上述整组成功后比较节点。保留重复次数。默认与两种显式顺序都应等于两套独立收集的并集。跨版本另列新增、消失与改名节点，逐项解释，不能只比总数。
 
 ```bash
 LC_ALL=C sort "$OUT/legacy.ids" "$OUT/layered.ids" >"$OUT/union.ids" &&
-diff -u "$OUT/default.ids" "$OUT/legacy.ids" &&
+diff -u "$OUT/union.ids" "$OUT/default.ids" &&
 diff -u "$OUT/union.ids" "$OUT/forward.ids" &&
-diff -u "$OUT/union.ids" "$OUT/reverse.ids" &&
-LC_ALL=C comm -13 "$OUT/default.ids" "$OUT/forward.ids" >"$OUT/extra.ids" &&
-diff -u "$OUT/layered.ids" "$OUT/extra.ids"
+diff -u "$OUT/union.ids" "$OUT/reverse.ids"
 ```
 
 收集不代表执行。D01 记录已有执行证据与缺口，实际双序运行按 G8 或已批准的全量验证范围进行。记录每条命令退出码、通过、失败、跳过与节点差集，差异未解释不合并结论。只保存脱敏摘要。
@@ -67,7 +65,7 @@ diff -u "$OUT/layered.ids" "$OUT/extra.ids"
 
 **选型时**按[复用评估](09_FEASIBILITY_AND_REUSE.md)核对同题基线、成熟候选、版本与许可。优先复用或配置，未获批准不安装、不接入新依赖。
 
-**按影响复测。** 纯文档只查范围、一致性、链接和涉及的路径、命令。代码改动跑下列门禁和相关回归，任务卡另含 [08](08_STAGE_A_TASK_CARDS.md) 指定测试与专项。全局改动和终验在授权环境跑 `python3 -m pytest tests cortex_agent/evals`。逐条记录退出码，必检失败或无法执行不得签发。
+**按影响复测。** 纯文档只查范围、一致性、链接和涉及的路径、命令。代码改动跑下列门禁和相关回归，任务卡另含 [08](08_STAGE_A_TASK_CARDS.md) 指定测试与专项。全局改动和终验在授权环境跑与 CI 相同的 `python -m pytest -q`，G8 另验双序。逐条记录退出码，必检失败或无法执行不得签发。
 
 ```bash
 (cd "$C" && "$CPY" -B scripts/check_constitution.py && git diff --check)

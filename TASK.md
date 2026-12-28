@@ -1,6 +1,10 @@
 # Cortex 执行队列
 
-**这里是执行顺序与状态的唯一正本。当前无进行中项（SC01 与 M01 已独立复测验收，下一待办项为 A01，未获授权前不自动启动）。** 先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
+**这里是执行顺序与状态的唯一正本。当前仅进行 /correct 仓库维护，Stage A 顺序与状态不变。** 先读[根规约](AGENTS.md)与[治理规则](docs/GOVERNANCE.md)。按 ID 查[验收合同和文件上限](docs/refactor/08_STAGE_A_TASK_CARDS.md)及[复测方法](docs/refactor/05_EVALS_AND_MIGRATION.md)。文档列出能力不等于授权启用。
+
+## /correct 仓库维护
+
+基点 `49322c6`。主管登记与归档，工程师在隔离副本按类串行修复，独立复验。先修默认测试漏收，限 pytest 配置、收集校验与相关回归、05 和根规约。A01 未启动。
 
 ## 如何开始
 

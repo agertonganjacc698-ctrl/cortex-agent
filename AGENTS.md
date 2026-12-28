@@ -10,3 +10,9 @@
 - 安装、删除、付费、外发、创建自动化、改团队提示词和远端操作分别须明确批准。本地提交后停下汇报。
 - 改代码、验收或发布时按需读 [cortex-change](.agents/skills/cortex-change/SKILL.md)。交接只写目标、改动、验证结果、剩余问题。
 - [docs/decisions/](./docs/decisions/) —— 8 份 ADR，为什么这么选
+
+## 规则与强制器
+
+| 规则 | 强制器 |
+|---|---|
+| 本地与 CI 全量测试 | `python -m pytest -q` 按 [testpaths](pyproject.toml) 收集，[根目录钩子](conftest.py) 在筛选前检查两套用例均非空，见[收集回归](tests/test_pytest_collection.py) |
