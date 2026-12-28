@@ -22,6 +22,60 @@ _FTS_OK: Optional[bool] = None
 _TOK_OK: Optional[bool] = None
 
 
+def _row_scope(row: Any) -> str:
+    if isinstance(row, dict):
+        if "scope" not in row:
+            return ""
+        return str(row.get("scope") or "")
+    return str(getattr(row, "scope", "") or "")
+
+
+def _entry_scope(entry: Any) -> str:
+    if isinstance(entry, dict):
+        return str(entry.get("scope") or "")
+    return str(getattr(entry, "scope", "") or "")
+
+
+def _filter_exact_scope(rows: list[dict[str, Any]], scope: str) -> list[dict[str, Any]]:
+    want = str(scope or "")
+    out: list[dict[str, Any]] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if _row_scope(row) == want:
+            out.append(row)
+    return out
+
+
+def _strict_index_digest(scope: str, limit: int = 3500) -> str:
+    """分类记忆索引：只收与 scope 完全相同的条目（空 scope 仅本机个人），并遵守长度上限。"""
+    want = str(scope or "")
+    budget = max(0, int(limit or 0))
+    lines: list[str] = []
+    used = 0
+    try:
+        entries = memory_store.list_entries(scope=want) or []
+    except Exception:  # noqa: BLE001
+        entries = []
+    for entry in entries:
+        if _entry_scope(entry) != want:
+            continue
+        try:
+            line = str(entry.index_line() or "").strip()
+        except Exception:  # noqa: BLE001
+            continue
+        if not line:
+            continue
+        need = len(line) + (1 if lines else 0)
+        if used + need > budget:
+            break
+        lines.append(line)
+        used += need
+        if used >= budget:
+            break
+    return "\n".join(lines)
+
+
 def _detect_fts(conn: sqlite3.Connection) -> bool:
     global _FTS_OK
     if _FTS_OK is None:
@@ -438,35 +492,50 @@ def load_memory_digest(limit: int = 3500, *, scope: str = "") -> str:
 
     索引层排在最前：它是每条记忆一行的目录，模型据此判断该取哪条正文，
     比把正文全塞进来省得多——这是整套记忆方案省 token 的关键。
+    索引严格按精确 scope 过滤：跨店只取授权 scope 自己的条目；
+    空 scope 只取本机个人的无 scope 条目，不混入任何带店铺 scope 的条目。
     """
+    scope = str(scope or "")
+    limit = max(0, int(limit or 0))
     parts: list[str] = []
+    header = "[分类记忆索引]（需要正文时用 memory_read/memory_search 取）\n"
     try:
-        from . import memory_store
-        index = memory_store.index_digest(scope=scope)
+        index = _strict_index_digest(scope, max(0, limit - len(header)))
         if index:
-            parts.append("[分类记忆索引]（需要正文时用 memory_read/memory_search 取）\n" + index)
+            parts.append(header + index)
     except Exception:
         pass
-    try:
-        p = note_path("")
-        if p.exists():
-            text = p.read_text(encoding="utf-8").strip()
-            if text:
-                if len(text) > limit:
-                    text = text[:limit].rstrip() + "\n…（记忆较长，其余用「回忆记忆」检索）"
-                parts.append(text)
-    except Exception:
-        pass
-    # 账户记忆索引：列出有哪些 account/<asin>.md，agent 知道其存在、可按需「回忆记忆」或读文件
-    try:
-        acc = config.CORTEX_DIR / "account"
-        if acc.exists():
-            asins = sorted(f.stem for f in acc.glob("*.md"))
-            if asins:
-                parts.append("已有账户记忆（account/<asin>.md，需要时用「回忆记忆」或读文件查看）："
-                             + ", ".join(asins))
-    except Exception:
-        pass
+    # 全局 MEMORY.md 与账户文件列表没有店铺 scope 隔离：只留给本机个人对话；
+    # 跨店授权 scope 不得读取全局/他店摘要。严格模式整体不超过 limit。
+    if not scope:
+        used = len("\n\n".join(parts))
+        remaining = max(0, limit - used - (2 if parts else 0))
+        try:
+            p = note_path("")
+            if p.exists() and remaining > 0:
+                text = p.read_text(encoding="utf-8").strip()
+                if text:
+                    if len(text) > remaining:
+                        suffix = "\n…（记忆较长，其余用「回忆记忆」检索）"
+                        keep = max(0, remaining - len(suffix))
+                        text = (text[:keep].rstrip() + suffix)[:remaining]
+                    if text:
+                        parts.append(text)
+        except Exception:
+            pass
+        # 账户记忆索引：列出有哪些 account/<asin>.md，agent 知道其存在、可按需「回忆记忆」或读文件
+        try:
+            acc = config.CORTEX_DIR / "account"
+            if acc.exists():
+                asins = sorted(f.stem for f in acc.glob("*.md"))
+                if asins:
+                    tail = ("已有账户记忆（account/<asin>.md，需要时用「回忆记忆」或读文件查看）："
+                            + ", ".join(asins))
+                    used = len("\n\n".join(parts))
+                    if used + 2 + len(tail) <= limit:
+                        parts.append(tail)
+        except Exception:
+            pass
     return "\n\n".join(parts).strip()
 
 
@@ -611,7 +680,7 @@ def is_trivial_prompt(text: str) -> bool:
 
 
 def recall_core(query: str, *, limit: int = 4, episodes: int = 6, scope: str = "",
-                record: bool = False) -> dict[str, Any]:
+                record: bool = False, include_episodes: bool = True) -> dict[str, Any]:
     """记忆检索的**唯一**核心。`recall` 工具和每轮自动召回都走这里。
 
     两条召回路径各写一份的话，早晚会漂移——而漂移的那条不会有人发现，直到某天
@@ -619,18 +688,26 @@ def recall_core(query: str, *, limit: int = 4, episodes: int = 6, scope: str = "
 
     `record=False` 是默认值，且自动召回**必须**用它：自动召回每轮都跑，
     把它计入"这条记忆被用到了"会让遗忘打分彻底失真（冷门记忆全变成热门）。
+
+    scope 精确匹配：非空 scope 只取该账号+店铺自己的分类记忆，不混入空 scope
+    的个人条目；空 scope 只取无 scope 个人条目。旧 CLI 默认（空 scope）保留
+    情景按 ASIN 可召回；跨店 scope 不读无隔离的情景。
     """
     query = (query or "").strip()
     if not query:
         return {"curated": [], "episodes": []}
+    scope = str(scope or "")
     try:
         curated = memory_store.search(query, limit=limit, scope=scope, record=record)
+        curated = _filter_exact_scope(curated, scope)
     except Exception:  # noqa: BLE001
         curated = []
-    try:
-        eps = search(query, limit=episodes)
-    except Exception:  # noqa: BLE001
-        eps = []
+    eps: list[dict[str, Any]] = []
+    if include_episodes and not scope:
+        try:
+            eps = search(query, limit=episodes)
+        except Exception:  # noqa: BLE001
+            eps = []
     return {"curated": curated, "episodes": eps}
 
 
@@ -664,6 +741,7 @@ def auto_recall_text(query: str, *, exclude=None, scope: str = "",
     这里连指针都不给，就彻底不存在"拿没登记的 [K?] 去标注结论"的风险。
     """
     exclude = exclude or set()
+    scope = str(scope or "")
     # 候选窗口就是 limit，**不为去重扩窗**。
     #
     # 扩窗（limit + len(exclude)）看着更"充分利用配额"，实测是坏的：第二轮问同一件
@@ -673,7 +751,7 @@ def auto_recall_text(query: str, *, exclude=None, scope: str = "",
     hit = recall_core(query, limit=limit, scope=scope, record=False)
     lines: list[str] = []
     names: list[str] = []
-    for h in hit["curated"]:
+    for h in _filter_exact_scope(hit.get("curated") or [], scope):
         # **自动召回必须比 recall 工具苛刻**：只收有真实词法重合的条目。
         #
         # 语义那一路是**没有相似度地板**的（刻意的：实测 bge 正确匹配只有 0.41~0.55、

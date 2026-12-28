@@ -1736,7 +1736,8 @@ def code_repair(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "repair": code_agent.repair_plan(str(payload.get("output") or payload.get("text") or ""), root=_root(payload))}
 
 
-def chat_run(payload: dict[str, Any], provider: Any | None = None) -> dict[str, Any]:
+def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
+             authorized_scope: str = "") -> dict[str, Any]:
     """Run one embedded agent turn for KLIEOP.
 
     The HTTP service defaults to read-only plan mode so write/execute tools do
@@ -1783,6 +1784,10 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None) -> dict[str, 
         ctx.workspace_declared = str(payload.get("workspace") or "")
     if payload.get("asin"):
         ctx.asin = str(payload.get("asin") or "")
+    # SC10：服务内部（仅 Python 关键字）显式授权的账号+店铺 scope。
+    # 绝不从 payload / HTTP / workspace / asin / 桥 token 推导授权。
+    ctx.authorized_scope = _clean_authorized_scope(authorized_scope)
+    ctx.no_memory = bool(payload.get("no_memory"))
 
     tool_route = routing.classify(
         message,
@@ -1818,12 +1823,13 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None) -> dict[str, 
         failure = _model_failure(model_cfg, exc)
         if payload.get("persist", True):
             messages.append({"role": "assistant", "content": model_health.friendly(str(exc))})
-            try:
-                sessions.append_turn(
-                    ctx.session_id, str(messages[0].get("content") or "") if messages else "",
-                    messages[turn_base:], model=model_cfg.get("model", ""), usage={}, created=created_at)
-            except Exception:  # noqa: BLE001 —— 落盘失败不能盖掉真正的报错
-                pass
+            if not _session_persist_blocked(payload, ctx):
+                try:
+                    sessions.append_turn(
+                        ctx.session_id, str(messages[0].get("content") or "") if messages else "",
+                        messages[turn_base:], model=model_cfg.get("model", ""), usage={}, created=created_at)
+                except Exception:  # noqa: BLE001 —— 落盘失败不能盖掉真正的报错
+                    pass
         return {"ok": False, "error": "model_error", "detail": str(exc), "events": events,
                 "session_id": ctx.session_id, **failure}
     finally:
@@ -1858,21 +1864,23 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None) -> dict[str, 
         except (FileNotFoundError, OSError, ValueError):
             pass
     if payload.get("persist", True):
-        sessions.append_turn(
-            ctx.session_id,
-            str(messages[0].get("content") or "") if messages else "",
-            messages[turn_base:],
-            model=model_cfg.get("model", ""),
-            usage={},
-            created=created_at,
-        )
+        if not _session_persist_blocked(payload, ctx):
+            sessions.append_turn(
+                ctx.session_id,
+                str(messages[0].get("content") or "") if messages else "",
+                messages[turn_base:],
+                model=model_cfg.get("model", ""),
+                usage={},
+                created=created_at,
+            )
         # 情景记忆跟着落盘走：调用方说了这一轮不留档，就不该偷偷记进记忆库。
         _record_turn_memory(payload, ctx, message, text)
     return result
 
 
 def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | None = None,
-                client_gone: "threading.Event | None" = None) -> dict[str, Any]:
+                client_gone: "threading.Event | None" = None, *,
+                authorized_scope: str = "") -> dict[str, Any]:
     """Run one embedded agent turn and emit SSE-style events through send(event, data).
 
     每条事件在发给这个客户端的同时，**也记进这条会话的活轮日志**（live_turn）。
@@ -1885,7 +1893,8 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
     """
     holder: dict[str, Any] = {}
     try:
-        return _chat_stream(payload, send_to_client, provider, client_gone, holder)
+        return _chat_stream(payload, send_to_client, provider, client_gone, holder,
+                            authorized_scope=authorized_scope)
     finally:
         live = holder.get("live")
         if live is not None:
@@ -1895,7 +1904,7 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
 
 def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | None,
                  client_gone: "threading.Event | None",
-                 holder: dict[str, Any]) -> dict[str, Any]:
+                 holder: dict[str, Any], *, authorized_scope: str = "") -> dict[str, Any]:
     from .providers import LLMError, build_chain
 
     def send(event: str, data: dict[str, Any]) -> None:
@@ -1959,6 +1968,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         ctx.workspace_declared = str(payload.get("workspace") or "")
     if payload.get("asin"):
         ctx.asin = str(payload.get("asin") or "")
+    ctx.authorized_scope = _clean_authorized_scope(authorized_scope)
+    ctx.no_memory = bool(payload.get("no_memory"))
     if remote_approval or auto_approval:
         # 放行档也接上审批通道：普通写操作照样不弹（accept_edits 先判），但发邮件、
         # 改广告这类**对外动作**由 ops 要求逐条确认，没有通道就只能拒绝。
@@ -2025,7 +2036,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         return data
     # 会话 id 到手就开活轮日志 —— 从 start 这条事件起，所有事件都同时记一份，
     # 别的连接（切回来的页面、刷新后的页面、另一台机器）据此把进度接上。
-    if payload.get("persist", True):
+    if payload.get("persist", True) and not _session_persist_blocked(payload, ctx):
         holder["live"] = live_turn.begin(ctx.session_id)
     send("start", {"ok": True, "session_id": ctx.session_id, "read_only": bool(plan_mode),
                    "goal_mode": bool(getattr(ctx, "goal_mode", False)),
@@ -2063,7 +2074,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # 现在先写用户这句话，再把本轮起点推到它后面 —— 收尾时只追加模型的回答和
     # 工具消息，不会重复。写盘失败绝不能打断这一轮：最坏退回改动前的行为。
     main_turn_idx = -1        # 这一轮是这条会话的第几轮（时间账挂在它上面）
-    if payload.get("persist", True):
+    if payload.get("persist", True) and not _session_persist_blocked(payload, ctx):
         try:
             sessions.append_turn(
                 ctx.session_id,
@@ -2139,7 +2150,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
 
     def _finish_turn_times() -> None:
         """收尾时把结束时刻/时长补上（主轮 + 这一轮里插进来的每条追加指令各算一轮）。"""
-        if not payload.get("persist", True):
+        if not payload.get("persist", True) or _session_persist_blocked(payload, ctx):
             return
         ended = time.time()
         try:
@@ -2172,6 +2183,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         """
         if not payload.get("persist", True):
             return
+        if _session_persist_blocked(payload, ctx):
+            return                      # 跨店/业务线索轮次不落共享会话，也不回写无范围记忆
         steps = list(turn_steps.values())
         new_messages = list(messages[turn_base:])
         # **已经流到用户眼前的字就是事实，必须留住。**
@@ -2340,7 +2353,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # 留观区的当面确认。**必须放在 final 之前**：它走的是选项卡那条通道，而通道
     # 依赖这条还活着的 SSE —— 轮末那个"记情景 + 触发反思"的钩子里连接已经关了，
     # 在那儿弹卡等于弹给空气。有冷却（一天一次），没有够格的条目就什么都不做。
-    if not _scheduled_turn(payload, ctx):
+    if _memory_confirm_on(payload, ctx):
         try:
             confirm = memory_reflect.maybe_confirm_pending(getattr(ctx, "ask_fn", None))
             if confirm.get("asked"):
@@ -2391,9 +2404,39 @@ def _entry_row(e: Any, *, body: bool = False) -> dict[str, Any]:
     return row
 
 
-def memory_list(*, scope: str = "", include_expired: bool = False) -> dict[str, Any]:
+def _entry_scope(e: Any) -> str:
+    if isinstance(e, dict):
+        return str(e.get("scope") or "")
+    return str(getattr(e, "scope", "") or "")
+
+
+def _scope_denied() -> dict[str, Any]:
+    return {"ok": False, "error": "scope_denied",
+            "message": "该操作不在授权的记忆作用域内。"}
+
+
+def _shared_scope_denied() -> dict[str, Any]:
+    return {"ok": False, "error": "scope_not_authorized",
+            "message": "旧共享入口只验证宿主共享令牌，不能自报店铺作用域。"}
+
+
+def memory_list(*, scope: str = "", include_expired: bool = False,
+                authorized_scope: str = "", shared_host: bool = False) -> dict[str, Any]:
     from . import memory_decay
-    entries = memory_store.list_entries(include_expired=include_expired, scope=scope)
+    trusted = _clean_authorized_scope(authorized_scope)
+    requested = str(scope or "").strip()
+    if shared_host:
+        if requested:
+            return _shared_scope_denied()
+        entries = memory_store.list_entries(include_expired=include_expired, scope="")
+        entries = [e for e in entries if _entry_scope(e) == ""]
+    elif trusted:
+        if requested and requested != trusted:
+            return _scope_denied()
+        entries = memory_store.list_entries(include_expired=include_expired, scope=trusted)
+        entries = [e for e in entries if _entry_scope(e) == trusted]
+    else:
+        entries = memory_store.list_entries(include_expired=include_expired, scope=scope)
     # 顺带把遗忘打分带上：界面要能回答"这条为什么没进上下文" ——
     # 冷门条目退出索引层但仍可检索，不说清楚的话看起来就像记忆丢了。
     ranked = {id(e): sc for e, sc in memory_decay.rank(entries)}
@@ -2406,26 +2449,66 @@ def memory_list(*, scope: str = "", include_expired: bool = False) -> dict[str, 
     return {"ok": True, "entries": rows, "total": len(rows)}
 
 
-def memory_get(name: str, category: str = "") -> dict[str, Any]:
+def memory_get(name: str, category: str = "", *, authorized_scope: str = "",
+               shared_host: bool = False) -> dict[str, Any]:
+    trusted = _clean_authorized_scope(authorized_scope)
     e = memory_store.get(name, category)
     if not e:
         return {"ok": False, "error": "not_found", "message": f"没有找到记忆 {name!r}。"}
+    want: str | None = None
+    if shared_host:
+        if _entry_scope(e) != "":
+            return _scope_denied()
+        want = ""
+    elif trusted:
+        if _entry_scope(e) != trusted:
+            return _scope_denied()
+        want = trusted
     row = _entry_row(e, body=True)
-    row["history_count"] = len(memory_store.history(e.name, e.category))
-    row["links"] = [x.name for x in memory_store.expand_linked([e], max_linked=8) if x.name != e.name]
-    row["backlinks"] = [x.name for x in memory_store.backlinks(e.name)]
+    history = memory_store.history(e.name, e.category)
+    if want is not None:
+        history = [x for x in history if _entry_scope(x) == want]
+    row["history_count"] = len(history)
+    linked = memory_store.expand_linked([e], max_linked=8)
+    row["links"] = [x.name for x in linked
+                    if x.name != e.name and (want is None or _entry_scope(x) == want)]
+    backs = memory_store.backlinks(e.name)
+    row["backlinks"] = [x.name for x in backs
+                        if want is None or _entry_scope(x) == want]
     return {"ok": True, "entry": row}
 
 
-def memory_history(name: str, category: str = "") -> dict[str, Any]:
+def memory_history(name: str, category: str = "", *, authorized_scope: str = "",
+                   shared_host: bool = False) -> dict[str, Any]:
+    trusted = _clean_authorized_scope(authorized_scope)
+    want: str | None = None
+    if shared_host:
+        e = memory_store.get(name, category)
+        if e is not None and _entry_scope(e) != "":
+            return _scope_denied()
+        want = ""
+    elif trusted:
+        e = memory_store.get(name, category)
+        if e is not None and _entry_scope(e) != trusted:
+            return _scope_denied()
+        want = trusted
     rows = memory_store.history(name, category)
+    if want is not None:
+        rows = [e for e in rows if _entry_scope(e) == want]
     return {"ok": True, "versions": [_entry_row(e, body=True) for e in rows], "total": len(rows)}
 
 
-def memory_pending_list() -> dict[str, Any]:
+def memory_pending_list(*, authorized_scope: str = "",
+                        shared_host: bool = False) -> dict[str, Any]:
     from . import memory_reflect
+    trusted = _clean_authorized_scope(authorized_scope)
+    entries = memory_store.list_pending()
+    if shared_host:
+        entries = [e for e in entries if _entry_scope(e) == ""]
+    elif trusted:
+        entries = [e for e in entries if _entry_scope(e) == trusted]
     rows = []
-    for e in memory_store.list_pending():
+    for e in entries:
         row = _entry_row(e, body=True)
         seen = 0
         for k in (e.keywords or "").split(","):
@@ -2457,18 +2540,50 @@ def memory_core_read(block: str = "") -> dict[str, Any]:
                        for b in memory_core.BLOCKS]}
 
 
-def memory_episodes(query: str = "", limit: int = 30) -> dict[str, Any]:
+def memory_episodes(query: str = "", limit: int = 30, *,
+                    authorized_scope: str = "", shared_host: bool = False) -> dict[str, Any]:
     """情景记忆检索：给"上次聊到的那个…"用。分类记忆答不上来的都在这儿。"""
+    if _clean_authorized_scope(authorized_scope):
+        return _scope_denied()
+    if shared_host:
+        # 共享入口只当宿主共享验证，不是店铺授权：情景无店铺隔离，只留本机个人行。
+        hits = memory.search(query, limit=max(limit, 1) * 5) if query.strip() else []
+        hits = [h for h in (hits or [])
+                if isinstance(h, dict)
+                and not str(h.get("asin") or "").strip()
+                and not str(h.get("scope") or "").strip()][:max(limit, 0)]
+        return {"ok": True, "episodes": hits, "total": len(hits)}
     hits = memory.search(query, limit=limit) if query.strip() else []
     return {"ok": True, "episodes": hits, "total": len(hits)}
 
 
-def memory_write(payload: dict[str, Any]) -> dict[str, Any]:
+def memory_write(payload: dict[str, Any], *, authorized_scope: str = "",
+                 shared_host: bool = False) -> dict[str, Any]:
     """界面上的人工增改。source 固定为 user —— 人在界面上敲的就是他亲口说的，
     满置信，并且从此不再允许反思去改它（见 memory_reflect 的护栏）。"""
     op = str(payload.get("operation") or "").strip()
     if op not in ("add", "update", "delete"):
         return {"ok": False, "message": "operation 只能是 add / update / delete。"}
+    trusted = _clean_authorized_scope(authorized_scope)
+    claimed = str(payload.get("scope") or "").strip()
+    if shared_host:
+        if claimed:
+            return _shared_scope_denied()
+        scope_value = ""
+        existing = memory_store.get(str(payload.get("name") or ""),
+                                     str(payload.get("category") or ""))
+        if existing is not None and _entry_scope(existing) != "":
+            return _scope_denied()
+    elif trusted:
+        if claimed and claimed != trusted:
+            return _scope_denied()
+        existing = memory_store.get(str(payload.get("name") or ""),
+                                     str(payload.get("category") or ""))
+        if existing is not None and _entry_scope(existing) != trusted:
+            return _scope_denied()
+        scope_value = trusted
+    else:
+        scope_value = str(payload.get("scope") or "")
     res = memory_store.apply(
         op,
         name=str(payload.get("name") or ""),
@@ -2477,7 +2592,7 @@ def memory_write(payload: dict[str, Any]) -> dict[str, Any]:
         description=str(payload.get("description") or ""),
         keywords=str(payload.get("keywords") or ""),
         links=str(payload.get("links") or ""),
-        scope=str(payload.get("scope") or ""),
+        scope=scope_value,
         valid_from=str(payload.get("valid_from") or ""),
         valid_until=str(payload.get("valid_until") or ""),
         source="user", confidence=1.0)
@@ -2505,10 +2620,29 @@ def memory_irrelevant(body: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "key": key, "usage": row}
 
 
-def memory_pending_decide(payload: dict[str, Any], action: str) -> dict[str, Any]:
+def memory_pending_decide(payload: dict[str, Any], action: str, *,
+                          authorized_scope: str = "",
+                          shared_host: bool = False) -> dict[str, Any]:
     name = str(payload.get("name") or "")
     if not name:
         return {"ok": False, "message": "需要 name。"}
+    trusted = _clean_authorized_scope(authorized_scope)
+    target = memory_store.get_pending(name)
+    if shared_host:
+        if str(payload.get("scope") or "").strip():
+            return _shared_scope_denied()
+        if not target:
+            return {"ok": False, "message": f"没有找到待确认记忆 {name!r}。"}
+        if _entry_scope(target) != "":
+            return _scope_denied()
+    elif trusted:
+        claimed = str(payload.get("scope") or "").strip()
+        if claimed and claimed != trusted:
+            return _scope_denied()
+        if not target:
+            return {"ok": False, "message": f"没有找到待确认记忆 {name!r}。"}
+        if _entry_scope(target) != trusted:
+            return _scope_denied()
     # confirmed_by_user=True 是**唯一**能让置信度越过不确定线的路径：
     # 自动攒够观察次数也只是转正，仍然标着"推断"。人点头才算数。
     res = (memory_store.promote_pending(name, confirmed_by_user=True) if action == "confirm"
@@ -2925,6 +3059,8 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         parsed = urlparse(self.path)
+        if (parsed.path == "/v1/memory" or parsed.path.startswith("/v1/memory/")) and not self._memory_authorized():
+            return
         qs = parse_qs(parsed.query)
         if parsed.path in ("/health", "/v1/health"):
             self._json(200, ready_health() if _first(qs, "ready") == "1" else health())
@@ -3126,17 +3262,27 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, knowledge_evidence_list(limit=_int(_first(qs, "limit"), 100)))
             return
         if parsed.path == "/v1/memory/list":
-            self._json(200, memory_list(scope=_first(qs, "scope"),
-                                        include_expired=_first(qs, "include_expired") in ("1", "true")))
+            expired = _first(qs, "include_expired") in ("1", "true")
+            if _first(qs, "scope").strip():
+                self._json(403, _shared_scope_denied())
+                return
+            self._json(200, memory_list(include_expired=expired, shared_host=True))
             return
         if parsed.path == "/v1/memory/get":
-            self._json(200, memory_get(_first(qs, "name"), _first(qs, "category")))
+            name, category = _first(qs, "name"), _first(qs, "category")
+            out = memory_get(name, category, shared_host=True)
+            self._json(403 if out.get("error") in ("scope_denied", "scope_not_authorized") else 200, out)
             return
         if parsed.path == "/v1/memory/history":
-            self._json(200, memory_history(_first(qs, "name"), _first(qs, "category")))
+            name, category = _first(qs, "name"), _first(qs, "category")
+            out = memory_history(name, category, shared_host=True)
+            self._json(403 if out.get("error") in ("scope_denied", "scope_not_authorized") else 200, out)
             return
         if parsed.path == "/v1/memory/pending":
-            self._json(200, memory_pending_list())
+            if _first(qs, "scope").strip():
+                self._json(403, _shared_scope_denied())
+                return
+            self._json(200, memory_pending_list(shared_host=True))
             return
         if parsed.path == "/v1/memory/stats":
             self._json(200, memory_stats())
@@ -3145,7 +3291,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, memory_core_read(_first(qs, "block")))
             return
         if parsed.path == "/v1/memory/episodes":
-            self._json(200, memory_episodes(_first(qs, "query"), _int(_first(qs, "limit"), 30)))
+            self._json(200, memory_episodes(_first(qs, "query"), _int(_first(qs, "limit"), 30),
+                                            shared_host=True))
             return
         if parsed.path == "/v1/knowledge/evidence/schema":
             self._json(200, {"ok": True, "schema": knowledge_evidence.schema()})
@@ -3200,6 +3347,8 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         parsed = urlparse(self.path)
+        if (parsed.path == "/v1/memory" or parsed.path.startswith("/v1/memory/")) and not self._memory_authorized():
+            return
         lifecycle = parsed.path in ("/v1/system/service/start", "/v1/system/service/stop")
         if lifecycle and self.headers.get_content_type() != "application/json":
             self._json(400, {"ok": False, "error": "json_required"})
@@ -3495,13 +3644,18 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, system_service_autostart(body))
             return
         if parsed.path == "/v1/memory/write":
-            self._json(200, memory_write(body))
+            if str(body.get("scope") or "").strip():
+                self._json(403, _shared_scope_denied())
+                return
+            self._json(200, memory_write(body, shared_host=True))
             return
         if parsed.path == "/v1/memory/confirm":
-            self._json(200, memory_pending_decide(body, "confirm"))
+            out = memory_pending_decide(body, "confirm", shared_host=True)
+            self._json(403 if out.get("error") in ("scope_denied", "scope_not_authorized") else 200, out)
             return
         if parsed.path == "/v1/memory/reject":
-            self._json(200, memory_pending_decide(body, "reject"))
+            out = memory_pending_decide(body, "reject", shared_host=True)
+            self._json(403 if out.get("error") in ("scope_denied", "scope_not_authorized") else 200, out)
             return
         if parsed.path == "/v1/memory/irrelevant":
             self._json(200, memory_irrelevant(body))
@@ -3638,6 +3792,21 @@ class _Handler(BaseHTTPRequestHandler):
             raise ValueError("expected JSON object")
         return {}
 
+    def _shared_host(self) -> bool:
+        return bool(str(getattr(self.server, "api_token", "") or "").strip())
+
+    def _memory_authorized(self) -> bool:
+        """/v1/memory/* 必须配置非空 token 且携正确 Bearer；token 仅宿主共享验证。"""
+        token = str(getattr(self.server, "api_token", "") or "")
+        if not token.strip():
+            self._json(401, {"ok": False, "error": "memory_auth_required"})
+            return False
+        header = self.headers.get("Authorization", "")
+        if hmac.compare_digest(header, f"Bearer {token}"):
+            return True
+        self._json(401, {"ok": False, "error": "unauthorized"})
+        return False
+
     def _authorized(self) -> bool:
         token = str(getattr(self.server, "api_token", "") or "")
         if not token:
@@ -3766,11 +3935,30 @@ def _schema_name(schema: Any) -> str:
     return str(fn.get("name") or "") if isinstance(fn, dict) else ""
 
 
-def _restrict_tools(ctx: ToolContext, tools: list | None) -> list:
+_MEMORY_TOOL_NAMES = frozenset({
+    "remember", "memory_read", "memory_search", "memory_write",
+    "core_memory_view", "core_memory_edit", "recall",
+})
+
+
+def _is_memory_tool(name: str) -> bool:
+    n = str(name or "")
+    return n in _MEMORY_TOOL_NAMES or n.startswith("memory_") or n.startswith("core_memory")
+
+
+def _is_subagent_tool(name: str) -> bool:
+    n = str(name or "").lower()
+    return "subagent" in n or n in {"dispatch_agent", "spawn_agent", "delegate_agent"}
+
+
+def _restrict_tools(ctx: ToolContext, tools: list | None, *,
+                    no_memory: bool | None = None) -> list:
     """给两入口共用：候选与内部 ctx.allowed_tools 取交集，并把交集绑回 ctx。
 
     tools=None 才以 TOOL_SCHEMAS 为候选；ctx.allowed_tools 仅 None 回退公开/共享名单，
     空集零工具，非集合不可信按空集拒绝；tool_search 始终剔除。
+    no_memory=True 时在交集里再去掉手动记忆工具与可绕过限制的子代理；
+    带可信 authorized_scope 的跨店轮次同样不暴露没有店铺隔离的手动记忆工具。
     """
     from .agent_tools import TOOL_SCHEMAS
     candidates = list(TOOL_SCHEMAS if tools is None else tools)
@@ -3781,6 +3969,13 @@ def _restrict_tools(ctx: ToolContext, tools: list | None) -> list:
         allowed = frozenset(x for x in raw if isinstance(x, str))
     else:
         allowed = frozenset()
+    if no_memory is None:
+        no_memory = bool(getattr(ctx, "no_memory", False))
+    if no_memory or _authorized_scope_of(ctx):
+        allowed = frozenset(
+            name for name in allowed
+            if not _is_memory_tool(name) and not _is_subagent_tool(name)
+        )
     scoped = []
     for schema in candidates:
         name = _schema_name(schema)
@@ -3836,6 +4031,80 @@ def _model_requires_key(settings: dict[str, Any]) -> bool:
     if auth in ("none", "aws_sdk"):
         return False
     return bool(settings.get("key_env") or auth in ("oauth_external", "oauth_device_code", "copilot"))
+
+
+def _clean_authorized_scope(value: Any) -> str:
+    """服务内部显式传入的可信 scope。只能来自 Python 关键字参数，绝不从载荷推导。"""
+    if not isinstance(value, str):
+        return ""
+    return value.strip()
+
+
+def _authorized_scope_of(ctx: Any) -> str:
+    return _clean_authorized_scope(getattr(ctx, "authorized_scope", ""))
+
+
+_BUSINESS_FIELD_HINTS = (
+    "account", "store", "shop", "seller", "marketplace", "profile",
+    "tenant", "brand", "asin",
+)
+
+
+def _has_business_fields(mapping: Any) -> bool:
+    if not isinstance(mapping, dict):
+        return False
+    for key, value in mapping.items():
+        name = str(key or "").lower()
+        if not name or "token" in name:
+            continue
+        if not any(hint in name for hint in _BUSINESS_FIELD_HINTS):
+            continue
+        if isinstance(value, dict):
+            if value:
+                return True
+        elif str(value or "").strip():
+            return True
+    return False
+
+
+def _has_business_clues(payload: dict[str, Any], ctx: ToolContext) -> bool:
+    """有没有业务账号/店铺线索。这里只用于「缺可信 scope 时隔离记忆」，不用于授权。"""
+    if str(getattr(ctx, "asin", "") or "").strip():
+        return True
+    # 只认调用方原始声明，不能用运行中被 agent_loop 填入的 ctx.workspace。
+    if (str(payload.get("workspace") or "").strip()
+            or str(getattr(ctx, "workspace_declared", "") or "").strip()):
+        return True
+    if isinstance(getattr(ctx, "ops_context", None), dict) and getattr(ctx, "ops_context"):
+        return True
+    if isinstance(payload.get("ops_context"), dict) and payload.get("ops_context"):
+        return True
+    if _has_business_fields(payload.get("ops_bridge")):
+        return True
+    if _has_business_fields(getattr(ctx, "ops_bridge", None)):
+        return True
+    if _has_business_fields(payload):
+        return True
+    for key in ("scope", "authorized_scope"):
+        if str(payload.get(key) or "").strip():
+            return True
+    return False
+
+
+def _memory_mode(payload: dict[str, Any], ctx: ToolContext) -> str:
+    """scoped = 有显式可信 scope；isolated = 有业务线索但无可信 scope；personal = 本机个人。"""
+    if _authorized_scope_of(ctx):
+        return "scoped"
+    if _has_business_clues(payload, ctx):
+        return "isolated"
+    return "personal"
+
+
+def _session_persist_blocked(payload: dict[str, Any], ctx: ToolContext) -> bool:
+    """跨店/业务线索轮次不写回无作用域旧会话；个人与定时轮次保留旧行为。"""
+    if _authorized_scope_of(ctx):
+        return True
+    return _memory_mode(payload, ctx) != "personal" and not _scheduled_turn(payload, ctx)
 
 
 # ── 记忆的三个开关 ────────────────────────────────────────────────────────────
@@ -3907,6 +4176,8 @@ def _memory_read_on(payload: dict[str, Any], ctx: ToolContext) -> bool:
         return False
     if str(payload.get("task_id") or ""):
         return False
+    if _memory_mode(payload, ctx) == "isolated":
+        return False
     return bool(payload.get("inject_retrieval", True))
 
 
@@ -3926,6 +4197,31 @@ def _memory_write_on(payload: dict[str, Any], ctx: ToolContext) -> bool:
         return False
     if str(payload.get("task_id") or "") or str(getattr(ctx, "task_id", "") or ""):
         return False
+    # 无可信 scope 的跨店/业务线索不落无范围情景；跨店授权走精确 scope 也不写无范围回写。
+    if _memory_mode(payload, ctx) != "personal":
+        return False
+    return True
+
+
+def _memory_confirm_on(payload: dict[str, Any], ctx: ToolContext) -> bool:
+    """自动 pending 弹卡只属于无店铺的本机个人对话。"""
+    if payload.get("no_memory"):
+        return False
+    if _scheduled_turn(payload, ctx):
+        return False
+    if str(payload.get("task_id") or "") or str(getattr(ctx, "task_id", "") or ""):
+        return False
+    if _memory_mode(payload, ctx) != "personal":
+        return False
+    if not getattr(ctx, "ask_fn", None):
+        return False
+    try:
+        pending = memory_store.list_pending()
+    except Exception:  # noqa: BLE001 —— 读取失败就不自动确认
+        return False
+    for entry in pending or []:
+        if _entry_scope(entry):
+            return False
     return True
 
 
@@ -3955,6 +4251,7 @@ def _record_turn_memory(payload: dict[str, Any], ctx: ToolContext,
 def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
                    route: "routing.Route | None" = None) -> tuple[list[dict[str, Any]], float | None, int]:
     # chat / quick / board 路线本来就关了汇报闭环，这里只处理 work 路线
+    mode = _memory_mode(payload, ctx)
     lvl = guard_level.apply(ctx, str(getattr(ctx, "turn_model", "") or ""))
     system = guard_level.system_prompt(agent_loop.SYSTEM_PROMPT, lvl) + agent_loop.runtime_context_note()
     # 记忆注入。**位置刻意排在最前**：后面的审批档位、板块工具桥、Skill 都是
@@ -3965,17 +4262,22 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
     # memory_search，等于"在网页端用 = 没有记忆"。
     if _memory_read_on(payload, ctx):
         try:
-            scope = _memory_scope(ctx)
+            # 跨店轮次只允许精确 scope：不拿全局指令/文件，也不混入空 scope 的个人条目。
+            scope = _authorized_scope_of(ctx) if mode == "scoped" else ""
             # cwd 是**服务进程**的工作目录，不是用户项目目录；有 workspace 就用它，
             # 否则拿不到项目级 AGENTS.md。
             root = str(getattr(ctx, "workspace", "") or "") or os.getcwd()
-            instructions = memory.load_instructions(root)
-            if instructions:
-                system += "\n\n[长期指令/画像]\n" + instructions
+            if mode == "personal":
+                instructions = memory.load_instructions(root)
+                if instructions:
+                    system += "\n\n[长期指令/画像]\n" + instructions
             digest = memory.load_memory_digest(scope=scope)
             if digest:
-                system += ("\n\n[记忆摘要 / MEMORY.md（其余用 memory_search / memory_read 检索）]\n"
-                           + digest)
+                if mode == "scoped":
+                    system += "\n\n[记忆摘要（当前授权作用域）]\n" + digest
+                else:
+                    system += ("\n\n[记忆摘要 / MEMORY.md（其余用 memory_search / memory_read 检索）]\n"
+                               + digest)
         except Exception:  # noqa: BLE001 —— 记忆读失败不该让这一轮跑不成
             pass
     if ctx.plan_mode:
@@ -4032,7 +4334,8 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
         else:
             system += f"\n\n[提示] 调用方请求的技能 `{skill_id}` 未找到，请按通用流程处理。"
     created_at = None
-    saved = sessions.load(ctx.session_id) if ctx.session_id else None
+    hide_session = _session_persist_blocked(payload, ctx)
+    saved = None if hide_session else (sessions.load(ctx.session_id) if ctx.session_id else None)
     if saved and isinstance(saved.get("messages"), list):
         messages = list(saved.get("messages") or [])
         created_at = saved.get("created")
@@ -4042,7 +4345,8 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
             messages.insert(0, {"role": "system", "content": system})
     else:
         messages = [{"role": "system", "content": system}]
-        history = payload.get("history") if isinstance(payload.get("history"), list) else []
+        history = ([] if hide_session
+                   else (payload.get("history") if isinstance(payload.get("history"), list) else []))
         for row in history[-20:]:
             if not isinstance(row, dict):
                 continue
@@ -4099,7 +4403,7 @@ def _chat_messages(message: str, payload: dict[str, Any], ctx: ToolContext,
             body, names = memory.auto_recall_text(
                 _recall_query(said, messages),
                 exclude=memory.already_recalled(messages),
-                scope=_memory_scope(ctx),
+                scope=(_authorized_scope_of(ctx) if mode == "scoped" else ""),
                 limit=int(config.get_setting("memory_auto_recall_limit", 4) or 4))
             if body:
                 user_content += memory.recall_block(body)

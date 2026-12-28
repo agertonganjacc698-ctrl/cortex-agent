@@ -375,7 +375,7 @@ def test_service_entries_internal_allowed_tools_and_empty_set(monkeypatch):
     monkeypatch.setattr(service, "ToolContext", make_ctx(frozenset({"memory_read"})))
     for entry in ("run", "stream"):
         provider = _FakeProvider()
-        assert _run_entry(entry, dict(_WORK), provider)["ok"] is True
+        assert _run_entry(entry, dict(_WORK, no_memory=False), provider)["ok"] is True
         assert set(provider.seen[0]) == {"memory_read"}
         assert calls["n"] == 1
         calls["n"] = 0
