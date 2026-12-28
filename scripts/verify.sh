@@ -52,11 +52,12 @@ if [[ -z "${CPY:-}" && ! -x "$PY" ]]; then
 fi
 [[ -x "$PY" && -f "$PY" ]] || die "请用 CPY 指定可执行的 Python 路径"
 
+PY_BIN="$(cd "$(dirname "$PY")" && pwd -P)"
 ISOLATED="$(mktemp -d /tmp/cortex-verify.XXXXXXXX)"
 trap 'rm -rf "$ISOLATED"' EXIT
 mkdir -p "$ISOLATED"/{home,cortex,tmp,pt,ruff-cache}
 run_isolated_py() {
-  env -i PATH="/usr/bin:/bin:/usr/sbin:/sbin" HOME="$ISOLATED/home" \
+  env -i PATH="$PY_BIN:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$ISOLATED/home" \
     CORTEX_HOME="$ISOLATED/cortex" TMPDIR="$ISOLATED/tmp" RUFF_CACHE_DIR="$ISOLATED/ruff-cache" \
     PYTEST_DEBUG_TEMPROOT="$ISOLATED/pt" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONUTF8=1 \
     HTTP_PROXY="http://127.0.0.1:1" HTTPS_PROXY="http://127.0.0.1:1" NO_PROXY="127.0.0.1,localhost" \
