@@ -212,3 +212,55 @@ def test_auto_recall_can_be_switched_off(wired):
     content = _user_content(service, {"message": "领星广告怎么优化"},
                             _ctx(service, session_id="r7"))
     assert memory.RECALL_MARKER not in content
+
+
+# ── 定时巡检轮次（schedules 板块）不读写个人记忆 ─────────────────────────────
+def test_scheduled_turn_keeps_bridge_and_business_knowledge_without_memory(wired, monkeypatch):
+    from cortex_agent import knowledge, memory
+    service = wired
+    monkeypatch.setattr(knowledge, "evidence_context",
+                        lambda *a, **k: {"text": "广告结构证据", "citations": ["K1"],
+                                         "should_retrieve": True})
+    payload = {"message": "帮我看看广告结构", "ops_bridge": {"token": "t"},
+               "ops_context": {"board": "schedules"}}
+    ctx = _ctx(service, session_id="sc1")
+    ctx.ops_bridge = {"token": "t"}
+    ctx.ops_context = {"board": "schedules"}
+    ctx.ops_unattended = True
+    assert service._memory_read_on(payload, ctx) is False
+    messages, _c, _b = service._chat_messages(payload["message"], payload, ctx)
+    system, user = str(messages[0]["content"]), str(messages[-1]["content"])
+    assert "KLIEOP 工作台" in system and "无人值守" in system
+    assert "Hector" not in system and "记忆摘要" not in system
+    assert memory.RECALL_MARKER not in user and not ctx.memory_recall
+    assert "广告结构证据" in user and ctx.knowledge_citations == ["K1"]
+
+
+def test_scheduled_turn_skips_episode_index_and_reflection(wired, monkeypatch):
+    from cortex_agent import memory, memory_reflect
+    service = wired
+    reflected = []
+    monkeypatch.setattr(memory_reflect, "maybe_reflect_async",
+                        lambda *a, **k: reflected.append(a))
+    payload = {"message": "汇总报告", "ops_bridge": {"token": "t"},
+               "ops_context": {"board": "schedules"}}
+    ctx = _ctx(service, session_id="sc2")
+    ctx.ops_bridge = {"token": "t"}
+    ctx.ops_context = {"board": "schedules"}
+    ctx.ops_unattended = True
+    assert service._memory_write_on(payload, ctx) is False
+    before = len(memory.episodes_since(0.0))
+    service._record_turn_memory(payload, ctx, "问题", "答")
+    assert len(memory.episodes_since(0.0)) == before
+    assert reflected == []
+
+
+def test_bridge_personal_chat_still_recalls_and_writes(wired):
+    from cortex_agent import memory
+    service = wired
+    payload = {"message": "领星广告怎么优化", "ops_bridge": {"token": "t"}}
+    ctx = _ctx(service, session_id="p1")
+    ctx.ops_bridge = {"token": "t"}
+    assert service._memory_read_on(payload, ctx) is True
+    assert service._memory_write_on(payload, ctx) is True
+    assert memory.RECALL_MARKER in _user_content(service, payload, ctx)
