@@ -74,7 +74,8 @@ def enqueue_actions(actions: list[Action], *, source: str = "", origin: str = "m
         rows.append(item)
         added.append(item)
         existing.add(fp)
-    _write(rows)
+    if added:
+        _write(rows)
     return added
 
 

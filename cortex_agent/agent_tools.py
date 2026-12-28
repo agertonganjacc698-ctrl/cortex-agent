@@ -145,7 +145,7 @@ TOOL_SCHEMAS = [
             "required": ["source"]}}},
     {"type": "function", "function": {
         "name": "propose_actions",
-        "description": "基于最近一次巡检，提取可执行动作（否词/调价）并做护栏检查，返回动作清单。",
+        "description": "基于巡检明细提取否词和调价建议。计划模式仅预览，获准主线检查历史护栏后加入本地待审队列。",
         "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {
         "name": "execute_actions",
@@ -475,15 +475,30 @@ def _t_run_account_diagnosis(args: dict, ctx: ToolContext) -> str:
 
 
 def _t_propose_actions(args: dict, ctx: ToolContext) -> str:
+    if ctx.cancel_check and ctx.cancel_check():
+        return "提案已取消，未入队。"
     if not ctx.last_detail_csv:
         return "还没有巡检明细，请先 run_patrol。"
     profile = profiles.resolve(asin=ctx.asin)
     protected = list(ctx.protected) + list(profile.get("protected_terms") or [])
     acts = guardrails.annotate(act_mod.extract_actions(ctx.last_detail_csv, asin=ctx.asin),
                                protected_terms=protected)
-    acts = memory.annotate(acts, ctx.asin)   # 记忆护栏：历史否决/5天稳定期
-    ctx.actions = acts
+    if ctx.cancel_check and ctx.cancel_check():
+        return "提案已取消，未入队。"
+    if ctx.plan_mode is not False:
+        # 历史护栏查询会初始化数据库，超长工具返回也会落盘。
+        lines = [f"只读预览：{len(acts)} 条候选，未入队。授权后再核对历史否决和稳定期。"]
+        for a in acts:
+            lines.append(f"  {a.summary()} — {a.block_reason if a.blocked else '待复核'}")
+        preview = "\n".join(lines)
+        if len(preview) > _RESULT_HARD_MAX:
+            return preview[:_RESULT_HARD_MAX - 1] + "…"
+        return preview
+    acts = memory.annotate(acts, ctx.asin)
+    if ctx.cancel_check and ctx.cancel_check():
+        return "提案已取消，未入队。"
     queued = action_queue.enqueue_actions(acts, source=ctx.last_detail_csv, origin="chat")
+    ctx.actions = acts
     ex = [a for a in acts if a.executable]
     bl = [a for a in acts if a.blocked]
     lines = [f"可执行 {len(ex)} 个，护栏拦截 {len(bl)} 个；新入队 {len(queued)} 个："]
@@ -1071,7 +1086,7 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
         # 工具表没挂不等于调不到：派发是按名字找的，所以子 agent 的边界必须在这里拦
         return ToolResult(False, f"这里不能用 {name}。可用：{'、'.join(sorted(allowed))}")
     # 旧白名单也不能让只读子任务把提案写入队列。
-    if getattr(ctx, "ops_readonly", False) and name == "propose_actions":
+    if name == "propose_actions" and getattr(ctx, "ops_readonly", None) is not False:
         return ToolResult(False, f"只读任务不能用 {name}。请交由获准的主线处理。")
     if name.startswith("mcp__"):
         # 一等 MCP 工具只是换了个名字，权限、规则、审批全部走同一条路
