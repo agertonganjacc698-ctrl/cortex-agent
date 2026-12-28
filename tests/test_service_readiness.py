@@ -13,7 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import socket
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import urlsplit
@@ -244,35 +246,87 @@ def test_ready_probe_requires_authorization(monkeypatch, deep_health_forbidden, 
             conn.close()
 
 
+class _Loopback:
+    """Deferred-start loopback endpoint shared by endpoint() and spawn tests."""
+
+    def __init__(self, *, redirect=None, payload=None, payloads=None, status=None,
+                 delay=0.0, calls=None, port=0):
+        self.redirect = redirect
+        self.payload = payload
+        self.payloads = payloads
+        self.status = status
+        self.delay = delay
+        self.calls = calls
+        self.hits = []
+        self.port = port
+        self._server = None
+        self._task = None
+
+    def start(self):
+        loop = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                token = self.headers.get("Authorization")
+                loop.hits.append(token)
+                if loop.calls is not None:
+                    loop.calls.append((self.command, self.path, token))
+                if loop.delay:
+                    time.sleep(loop.delay)
+                body = b'{"ok":true}'
+                if loop.redirect:
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{loop.redirect}/health")
+                elif loop.status is not None:
+                    self.send_response(loop.status)
+                elif token != "Bearer " + TOKEN:
+                    self.send_response(401)
+                else:
+                    self.send_response(200)
+                    chosen = loop.payload
+                    if loop.payloads is not None:
+                        chosen = loop.payloads[min(len(loop.hits) - 1, len(loop.payloads) - 1)]
+                    if chosen is not None:
+                        body = chosen if isinstance(chosen, bytes) else json.dumps(chosen).encode()
+                try:
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        self.port = self._server.server_port
+        self._task = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.02})
+        self._task.start()
+        return self.port
+
+    def stop(self):
+        if self._server is None:
+            return
+        self._server.shutdown()
+        self._task.join(3)
+        self._server.server_close()
+        self._server = None
+        self._task = None
+
+
 @contextmanager
-def endpoint(redirect=None):
-    hits = []
+def endpoint(redirect=None, *, payload=None, status=None, delay=0.0, calls=None):
+    loop = _Loopback(redirect=redirect, payload=payload, status=status, delay=delay, calls=calls)
+    port = loop.start()
+    try:
+        yield port, loop.hits
+    finally:
+        loop.stop()
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
 
-        def do_GET(self):
-            token = self.headers.get("Authorization")
-            hits.append(token)
-            if redirect:
-                self.send_response(302)
-                self.send_header("Location", f"http://127.0.0.1:{redirect}/health")
-            elif token != "Bearer " + TOKEN:
-                self.send_response(401)
-            else:
-                self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b'{"ok":true}')  # old daemons did not always return name
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-        task = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
-        task.start()
-        try:
-            yield server.server_port, hits
-        finally:
-            server.shutdown()
-            task.join(3)
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def test_direct_probe_and_redirect(monkeypatch):
@@ -293,6 +347,162 @@ def test_http_targets_do_not_receive_parent_token(monkeypatch):
         assert not service.system_service_start({"port": port})["ok"]
         assert not service.system_service_stop({"port": port})["ok"]
         assert hits == [None, None, None]
+
+
+READY_HEALTH = {
+    "ok": True,
+    "name": "cortex-agent",
+    "ready": True,
+    "version": "test-version",
+    "capabilities": "unknown",
+}
+
+
+def test_service_status_defaults_to_full_health_probe():
+    calls = []
+    with endpoint(payload=READY_HEALTH, calls=calls) as (port, hits):
+        status = sm.service_status(host="127.0.0.1", port=port, api_token=TOKEN)
+        assert status["health_running"] is True
+        assert calls == [("GET", "/health", "Bearer " + TOKEN)]
+        assert hits == ["Bearer " + TOKEN]
+
+
+@pytest.mark.parametrize("wait", [True, False])
+def test_service_start_precheck_uses_ready_probe_when_already_running(wait):
+    calls = []
+    with endpoint(payload=READY_HEALTH, calls=calls) as (port, hits):
+        result = sm.service_start(host="127.0.0.1", port=port, api_token=TOKEN, wait=wait)
+        assert result["ok"] and result["already_running"] is True
+        assert result["service"]["health_running"] is True
+        assert (result["service"]["health"]["ready"], result["service"]["health"]["version"],
+                result["service"]["health"]["capabilities"]) == (True, "test-version", "unknown")
+        assert calls == [("GET", "/health?ready=1", "Bearer " + TOKEN)]
+        assert hits == ["Bearer " + TOKEN]
+
+
+def test_service_start_wait_polls_ready_probe_until_positive_ready(monkeypatch):
+    port = _free_port()
+    calls = []
+    loop = _Loopback(
+        port=port,
+        calls=calls,
+        payloads=[
+            {"ok": True, "name": "cortex-agent", "ready": False, "version": "v1", "capabilities": "unknown"},
+            READY_HEALTH,
+        ],
+    )
+    spawns = []
+
+    def spawn(cmd, **kwargs):
+        spawns.append(cmd)
+        loop.start()
+        return SimpleNamespace(pid=4242, poll=lambda: None)
+
+    monkeypatch.setattr(sm.subprocess, "Popen", spawn)
+    try:
+        result = sm.service_start(host="127.0.0.1", port=port, api_token=TOKEN, wait=True, timeout=5)
+    finally:
+        loop.stop()
+    assert result["ok"] and result["started"] is True and result["pid"] == 4242
+    assert len(spawns) == 1
+    assert calls == [("GET", "/health?ready=1", "Bearer " + TOKEN)] * 2
+    assert loop.hits == ["Bearer " + TOKEN] * 2
+    assert result["service"]["health"]["ready"] is True
+    assert (result["service"]["health"]["version"], result["service"]["health"]["capabilities"]) == (
+        "test-version", "unknown")
+
+
+def test_service_start_no_wait_skips_wait_polling_and_does_not_treat_probe_false_as_ready(monkeypatch):
+    port = _free_port()
+    calls = []
+    loop = _Loopback(port=port, calls=calls, payload=READY_HEALTH)
+    spawns = []
+
+    def spawn(cmd, **kwargs):
+        spawns.append(cmd)
+        loop.start()
+        return SimpleNamespace(pid=4242)
+
+    monkeypatch.setattr(sm.subprocess, "Popen", spawn)
+    try:
+        result = sm.service_start(host="127.0.0.1", port=port, api_token=TOKEN, wait=False)
+    finally:
+        loop.stop()
+    assert result["ok"] and result["started"] is True and result["pid"] == 4242
+    assert len(spawns) == 1
+    assert calls == [] and loop.hits == []
+    assert result["service"]["health"] == {"ok": False, "skipped": True}
+    assert result["service"]["health_running"] is False
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"ok": True, "name": "cortex-agent", "version": "0.9.0",
+                      "checks": {"model": "ok"}}, id="old-full-snapshot"),
+        pytest.param({"ok": True}, id="old-without-name"),
+    ],
+)
+def test_service_start_ready_probe_accepts_old_snapshot_and_missing_name(payload):
+    calls = []
+    with endpoint(payload=payload, calls=calls) as (port, hits):
+        result = sm.service_start(host="127.0.0.1", port=port, api_token=TOKEN, wait=True)
+        assert result["ok"] and result["already_running"] is True
+        assert result["service"]["health_running"] is True
+        assert result["service"]["health"] == payload
+        assert calls == [("GET", "/health?ready=1", "Bearer " + TOKEN)]
+        assert hits == ["Bearer " + TOKEN]
+
+
+@pytest.mark.parametrize("wait", [True, False])
+def test_service_start_precheck_rejects_negative_ready(wait):
+    calls = []
+    payload = {"ok": True, "name": "cortex-agent", "ready": False, "version": "v1", "capabilities": "unknown"}
+    with endpoint(payload=payload, calls=calls) as (port, hits):
+        result = sm.service_start(host="127.0.0.1", port=port, api_token=TOKEN, wait=wait)
+        assert result["ok"] is False and result["error"] == "not_ready"
+        assert result["service"]["health_running"] is False
+        assert calls == [("GET", "/health?ready=1", "Bearer " + TOKEN)]
+        assert hits == ["Bearer " + TOKEN]
+
+
+def test_service_start_precheck_rejects_wrong_identity_without_launch():
+    calls = []
+    payload = {"ok": True, "name": "other-service", "ready": True}
+    with endpoint(payload=payload, calls=calls) as (port, hits):
+        result = sm.service_start(host="127.0.0.1", port=port, api_token=TOKEN, wait=False)
+        assert result["ok"] is False and result["error"] == "invalid_health"
+        assert calls == [("GET", "/health?ready=1", "Bearer " + TOKEN)]
+        assert hits == ["Bearer " + TOKEN]
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_service_start_precheck_rejects_auth_failure(status):
+    calls = []
+    with endpoint(status=status, payload=READY_HEALTH, calls=calls) as (port, hits):
+        result = sm.service_start(host="127.0.0.1", port=port, api_token=TOKEN, wait=False)
+        assert result["ok"] is False and result["error"] == f"http_{status}"
+        assert calls == [("GET", "/health?ready=1", "Bearer " + TOKEN)]
+        assert hits == ["Bearer " + TOKEN]
+
+
+def test_service_start_precheck_does_not_follow_redirect_or_forward_token():
+    calls = []
+    with endpoint() as (proxy, proxy_hits), endpoint(redirect=proxy, calls=calls) as (port, hits):
+        result = sm.service_start(host="127.0.0.1", port=port, api_token=TOKEN, wait=False)
+        assert result["ok"] is False and result["error"] == "http_302"
+        assert calls == [("GET", "/health?ready=1", "Bearer " + TOKEN)]
+        assert hits == ["Bearer " + TOKEN]
+        assert proxy_hits == []
+
+
+def test_service_start_precheck_timeout_is_failure_without_launch():
+    calls = []
+    with endpoint(payload=READY_HEALTH, delay=0.6, calls=calls) as (port, hits):
+        result = sm.service_start(host="127.0.0.1", port=port, api_token=TOKEN, wait=False, timeout=0.2)
+        assert result["ok"] is False and result["error"] == "health_probe_failed"
+        assert calls == [("GET", "/health?ready=1", "Bearer " + TOKEN)]
+        assert hits == ["Bearer " + TOKEN]
 
 
 def test_http_child_environment_is_isolated(monkeypatch):

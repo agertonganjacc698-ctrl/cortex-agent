@@ -176,7 +176,7 @@ def _write_pid_meta(meta: dict[str, Any]) -> None:
 
 
 def _probe_health(host: str = "127.0.0.1", port: int = 8765, timeout: float = 1.5,
-                  *, api_token: str = "") -> dict[str, Any]:
+                  *, api_token: str = "", ready: bool = False) -> dict[str, Any]:
     """Probe the configured local listener directly. Never proxy or follow redirects."""
     address = {"localhost": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
     if address not in ("127.0.0.1", "::1") or not 1 <= port <= 65535:
@@ -184,13 +184,15 @@ def _probe_health(host: str = "127.0.0.1", port: int = 8765, timeout: float = 1.
     headers = {"Authorization": f"Bearer {api_token}"} if api_token else {}
     conn = http.client.HTTPConnection(address, port, timeout=timeout)
     try:
-        conn.request("GET", "/health", headers=headers)
+        conn.request("GET", "/health?ready=1" if ready else "/health", headers=headers)
         with conn.getresponse() as resp:
             if resp.status != 200:
                 return {"ok": False, "error": f"http_{resp.status}", "reachable": True}
             data = json.loads(resp.read(1024 * 1024))
         if not isinstance(data, dict) or data.get("ok") is not True or data.get("name", "cortex-agent") != "cortex-agent":
             return {"ok": False, "error": "invalid_health", "reachable": True}
+        if ready and "ready" in data and data.get("ready") is not True:
+            return {"ok": False, "error": "not_ready", "reachable": True}
         if api_token and api_token in json.dumps(data, ensure_ascii=False):
             return {"ok": True}
         return data
@@ -216,7 +218,7 @@ def service_log_tail(lines: int = 80) -> dict[str, Any]:
 
 
 def service_status(host: str = "127.0.0.1", port: int = 8765, probe: bool = True, *,
-                   api_token: str = "", timeout: float = 1.5) -> dict[str, Any]:
+                   api_token: str = "", timeout: float = 1.5, ready: bool = False) -> dict[str, Any]:
     meta = _read_pid_meta()
     pid = int(meta.get("pid") or 0)
     pid_process_running = _pid_running(pid) if pid else False
@@ -228,7 +230,7 @@ def service_status(host: str = "127.0.0.1", port: int = 8765, probe: bool = True
     elif wrong_port:
         health = {"ok": False, "error": "pid_port_mismatch"}
     else:
-        health = _probe_health(host, port, timeout=timeout, api_token=api_token)
+        health = _probe_health(host, port, timeout=timeout, api_token=api_token, ready=ready)
     health_running = bool(health.get("ok"))
     running = bool(pid_running or health_running)
     stale_pid = bool(pid and not wrong_port and not pid_running and not health_running)
@@ -278,7 +280,8 @@ def service_start(
         return {"ok": False, "error": "invalid_timeout"}
     budget = float(timeout)
     deadline = time.monotonic() + budget
-    current = service_status(host, port, api_token="" if from_http else token, timeout=min(budget, 1.5))
+    current = service_status(host, port, api_token="" if from_http else token,
+                             timeout=min(budget, 1.5), ready=True)
     health = current["health"]
     if current["pid_port_mismatch"] or (health.get("reachable") and not current["health_running"]):
         return {"ok": False, "error": health["error"], "service": current}
@@ -339,7 +342,8 @@ def service_start(
         if proc.poll() is not None:
             return {"ok": False, "started": False, "pid": proc.pid,
                     "returncode": proc.returncode, "error": "process_exited"}
-        last_health = _probe_health(host, port, timeout=min(1.0, remaining), api_token=token)
+        last_health = _probe_health(host, port, timeout=min(1.0, remaining), api_token=token,
+                                    ready=True)
         if last_health.get("ok") and proc.poll() is None:
             state = service_status(host, port, probe=False)
             state.update(health=last_health, health_running=True, running=True)
