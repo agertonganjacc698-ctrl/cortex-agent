@@ -1,13 +1,14 @@
 """自然语言进/出计划模式 + todo_write 纪律守卫。"""
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from cortex_agent import agent_tools, memory, permission_rules, rule_engine
+from cortex_agent import agent_tools, mcp_source, memory, permission_rules, rule_engine
 from cortex_agent.cli import _plan_mode_intent
 from cortex_agent.tools_general import t_todo_write
 
@@ -118,3 +119,56 @@ def test_csv_patrol_authorized_reports(cortex_home, tmp_path, monkeypatch, patro
     assert "B0PUBLIC01" in ctx.last_report and "AI 复核" in ctx.last_report
     assert "examplebrand karaoke machine" in Path(ctx.last_detail_csv).read_text(encoding="utf-8")
     memory.record_run.assert_called_once()
+
+
+@pytest.mark.parametrize("mode", ["plan", "readonly", "excluded", "missing_asin"])
+def test_mcp_patrol_stops_before_fetch(cortex_home, monkeypatch, mode):
+    ctx = agent_tools.ToolContext(plan_mode=mode == "plan", ops_readonly=mode == "readonly",
+                                  allowed_tools=set() if mode == "excluded" else {"run_patrol"},
+                                  asin="old", last_report="旧报告", last_detail_csv="old.csv")
+    args = {"from_mcp": "fixture", "site": "US"}
+    if mode != "missing_asin":
+        args["asin"] = "B0PUBLIC01"
+    monkeypatch.setattr(mcp_source.config, "load_mcp", Mock(return_value={}))
+    monkeypatch.setattr(mcp_source, "MCPClient", Mock())
+    monkeypatch.setattr(mcp_source, "tempfile", SimpleNamespace(mkdtemp=Mock()))
+    monkeypatch.setattr(mcp_source, "rows_to_csv", Mock())
+    result = agent_tools.dispatch_result("run_patrol", args, ctx)
+    direct = agent_tools._t_run_patrol(args, ctx)
+    if mode == "missing_asin":
+        assert "需要 asin" in result.text and "需要 asin" in direct
+    else:
+        assert not result.ok and "run_patrol" in result.text and "run_patrol" in direct
+    assert (ctx.asin, ctx.last_report, ctx.last_detail_csv) == ("old", "旧报告", "old.csv")
+    mcp_source.config.load_mcp.assert_not_called()
+    mcp_source.MCPClient.assert_not_called()
+    mcp_source.tempfile.mkdtemp.assert_not_called()
+    mcp_source.rows_to_csv.assert_not_called()
+
+
+def test_mcp_patrol_authorized_mapping_and_reports(cortex_home, tmp_path, monkeypatch, patrol_csv):
+    with Path(patrol_csv["source"]).open(encoding="utf-8", newline="") as source:
+        rows = list(csv.DictReader(source))
+    fields = {key: key.lower().replace(" ", "_") for key in rows[0]}
+    payload = [{fields[key]: value for key, value in row.items()} for row in rows]
+    spec = {"dataSource": {"tool": "terms", "args": {"asin": "{asin}", "site": "{site}"},
+                           "rows_path": "data.rows", "field_map": fields}}
+    monkeypatch.setattr(mcp_source.config, "load_mcp", lambda: {"mcpServers": {"fixture": spec}})
+    client = Mock()
+    client.call_tool.return_value = {"structuredContent": {"data": {"rows": payload}}}
+    monkeypatch.setattr(mcp_source, "MCPClient", Mock(return_value=client))
+    monkeypatch.setattr(mcp_source.tempfile, "tempdir", str(tmp_path))
+    args = {"from_mcp": "fixture", "asin": "B0PUBLIC01", "site": "US"}
+    ctx = agent_tools.ToolContext()
+    result = agent_tools.dispatch_result("run_patrol", args, ctx)
+    assert result.ok and "巡检完成 ASIN=B0PUBLIC01" in result.text
+    mcp_source.MCPClient.assert_called_once_with(spec)
+    client.initialize.assert_called_once_with()
+    client.call_tool.assert_called_once_with("terms", {"asin": "B0PUBLIC01", "site": "US"})
+    mapped, = tmp_path.glob("cortex_mcp_*/fixture_B0PUBLIC01.csv")
+    with mapped.open(encoding="utf-8-sig", newline="") as saved:
+        assert list(csv.DictReader(saved)) == rows
+    out = mapped.parent / "cortex_patrol_out"
+    assert (out / "cortex-patrol-B0PUBLIC01.md").read_text(encoding="utf-8") == ctx.last_report
+    assert "B0PUBLIC01" in ctx.last_report and "AI 复核" in ctx.last_report
+    assert "examplebrand karaoke machine" in Path(ctx.last_detail_csv).read_text(encoding="utf-8")
