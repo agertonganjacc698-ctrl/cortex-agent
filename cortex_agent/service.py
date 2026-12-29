@@ -165,10 +165,70 @@ def _model_snapshot(model_cfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _isolated_rewind_scope_blocked(payload: dict[str, Any]) -> bool:
+    if _has_business_fields(payload):
+        return True
+    for key in ("scope", "authorized_scope"):
+        if str(payload.get(key) or "").strip():
+            return True
+    if str(payload.get("asin") or "").strip():
+        return True
+    if str(payload.get("task_id") or "").strip() or str(payload.get("task") or "").strip():
+        return True
+    for key in ("ops_bridge", "ops_context"):
+        value = payload.get(key)
+        if isinstance(value, dict):
+            if value:
+                return True
+        elif value:
+            return True
+    return False
+
+
+def _rewind_local_workspace(payload: dict[str, Any], sid: str) -> dict[str, Any]:
+    from . import checkpoints
+    problem, details = checkpoints.isolated_lookup(sid)
+    if problem == "busy":
+        return {"ok": False, "error": "busy", "detail": "这条会话正在跑，先停下再回退。"}
+    if problem is not None or details is None:
+        return {"ok": False, "error": "session_not_found", "detail": "没有这条会话"}
+    if _isolated_rewind_scope_blocked(payload):
+        return {"ok": False, "error": "scope_not_allowed", "detail": "隔离工作区回退不接受业务范围"}
+    ws = str(payload.get("workspace") or "").strip()
+    if ws:
+        try:
+            from pathlib import Path
+            if str(Path(ws).expanduser().resolve()) != details["root"]:
+                return {"ok": False, "error": "workspace_mismatch", "detail": "工作区和这一轮不一致"}
+        except (OSError, RuntimeError, ValueError):
+            return {"ok": False, "error": "workspace_mismatch", "detail": "工作区和这一轮不一致"}
+    try:
+        turn = int(payload.get("turn"))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "bad_turn", "detail": "turn 不对"}
+    if turn != 0:
+        return {"ok": False, "error": "bad_turn", "detail": "没有这一轮"}
+    expect = str(payload.get("expect") or "").strip()
+    if expect and expect != details["prompt"].strip():
+        return {"ok": False, "error": "bad_turn", "detail": "找不到这句话，请刷新页面再试。"}
+    live = live_turn.get(sid)
+    if live is not None and live.running:
+        return {"ok": False, "error": "busy", "detail": "这条会话正在跑，先停下再回退。"}
+    if payload.get("dry_run"):
+        p = checkpoints.plan(sid, turn)
+        p.pop("_first", None)
+        p["prompt"] = details["prompt"]
+        return {"ok": True, "dry_run": True, "turn": turn, **p}
+    return checkpoints.rewind(sid, turn, files=payload.get("files", True) is not False,
+                              force=payload.get("force") is True)
+
+
 def chat_rewind(payload: dict[str, Any]) -> dict[str, Any]:
     """回到某一轮之前。``dry_run`` 只说会发生什么；有文件在那之后被别人改过时不动手，除非 force。"""
     from . import checkpoints
     sid = str(payload.get("session_id") or "").strip()
+    if checkpoints.is_isolated_sid(sid):
+        return _rewind_local_workspace(payload, sid)
     if not sessions.is_safe_id(sid) or not sessions.load(sid):
         return {"ok": False, "error": "session_not_found", "detail": "没有这条会话"}
     try:
@@ -1834,6 +1894,14 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
                            use_tools=payload.get("use_tools") is not False,
                            max_steps=max(0, _int(payload.get("max_steps"), 0)))
     _isolate_legacy_session(payload, ctx)
+    _bind_local_workspace_rewind(payload, ctx, message, trusted_tools)
+    if (payload.get("persist", True) and not _session_persist_blocked(payload, ctx)
+            and not _scheduled_turn(payload, ctx)
+            and not getattr(ctx, "checkpoint_isolated", False)):
+        try:
+            ctx.checkpoint_turn = sessions.current_turn_index(ctx.session_id) + 1
+        except Exception:  # noqa: BLE001 — 绑定失败不影响这一轮
+            pass
 
     tool_route = routing.classify(
         message,
@@ -1868,6 +1936,9 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
         # 好好的同一个能力，网页端从来没生效过。
         ctx.provider = provider
         agent_provider = _NoToolCallProvider(provider) if no_tool_proxy else provider
+        if getattr(ctx, "checkpoint_isolated", False):
+            from . import checkpoints
+            checkpoints.begin_isolated(ctx.session_id)
         text = agent_loop.run_turn(agent_provider, ctx, messages, max_steps=(_int(payload.get("max_steps"), 0) or None),
                                    narrate=narrate, tools=turn_tools)
     except LLMError as exc:
@@ -1888,6 +1959,9 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
     finally:
         if step_context is None:
             ops_bridge.release(payload.get("ops_bridge"))
+        if getattr(ctx, "checkpoint_isolated", False):
+            from . import checkpoints
+            checkpoints.finish_isolated(ctx.session_id)
     if not getattr(ctx, "step_mode", False):
         model_health.record(model_cfg)
 
@@ -1967,6 +2041,10 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
             live.end()
         if step_context is None:
             ops_bridge.release((payload or {}).get("ops_bridge"))
+        isolated_sid = holder.get("isolated_sid")
+        if isolated_sid:
+            from . import checkpoints
+            checkpoints.finish_isolated(isolated_sid)
 
 
 def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | None,
@@ -2061,6 +2139,10 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
                            use_tools=payload.get("use_tools") is not False,
                            max_steps=max(0, _int(payload.get("max_steps"), 0)))
     _isolate_legacy_session(payload, ctx)
+    if _bind_local_workspace_rewind(payload, ctx, message, trusted_tools):
+        from . import checkpoints
+        checkpoints.begin_isolated(ctx.session_id)
+        holder["isolated_sid"] = ctx.session_id
     if remote_approval or auto_approval:
         # 放行档也接上审批通道：普通写操作照样不弹（accept_edits 先判），但发邮件、
         # 改广告这类**对外动作**由 ops 要求逐条确认，没有通道就只能拒绝。
@@ -3084,6 +3166,9 @@ def _checked_session_id(raw: Any) -> str:
     if not sid:
         return sessions.new_id()
     if not sessions.is_safe_id(sid):
+        raise ValueError("invalid session_id")
+    from . import checkpoints
+    if checkpoints.is_isolated_sid(sid):
         raise ValueError("invalid session_id")
     return sid
 
@@ -4621,6 +4706,50 @@ def _session_persist_blocked(payload: dict[str, Any], ctx: ToolContext) -> bool:
     if _authorized_scope_of(ctx):
         return True
     return _memory_mode(payload, ctx) != "personal" and not _scheduled_turn(payload, ctx)
+
+
+_LOCAL_REWIND_WRITE_TOOLS = frozenset({"write_file", "edit_file", "code_apply_patch"})
+
+
+def _bind_local_workspace_rewind(payload: dict[str, Any], ctx: ToolContext,
+                                 message: str, trusted_tools: Any) -> bool:
+    """显式本地工作区 + 宿主显式文件授权时，给这一轮独立的回退专用会话 id。"""
+    if getattr(ctx, "step_mode", False):
+        return False
+    if not payload.get("persist", True):
+        return False
+    if payload.get("use_tools") is False:
+        return False
+    if not getattr(ctx, "execute", False) or getattr(ctx, "plan_mode", False):
+        return False
+    trusted = _validate_trusted_tools(trusted_tools)
+    if not trusted or not (trusted & _LOCAL_REWIND_WRITE_TOOLS):
+        return False
+    if _authorized_scope_of(ctx) or _isolated_rewind_scope_blocked(payload):
+        return False
+    if _scheduled_turn(payload, ctx):
+        return False
+    workspace = str(payload.get("workspace") or "").strip()
+    if not workspace:
+        return False
+    try:
+        from pathlib import Path
+        root = Path(workspace).expanduser().resolve()
+        if not root.is_dir():
+            return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+    from . import checkpoints
+    old_sid = str(getattr(ctx, "session_id", "") or "")
+    new_sid = f"{checkpoints.ISOLATED_SID_PREFIX}{uuid.uuid4().hex}"
+    while new_sid == old_sid or sessions.load(new_sid):
+        new_sid = f"{checkpoints.ISOLATED_SID_PREFIX}{uuid.uuid4().hex}"
+    ctx.session_id = new_sid
+    ctx.checkpoint_turn = 0
+    ctx.checkpoint_isolated = True
+    ctx.checkpoint_root = str(root)
+    ctx.checkpoint_prompt = str(message or "")
+    return True
 
 
 def _isolate_legacy_session(payload: dict[str, Any], ctx: ToolContext) -> None:

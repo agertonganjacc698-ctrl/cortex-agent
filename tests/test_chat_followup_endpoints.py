@@ -81,9 +81,9 @@ def _captured_contexts(runs: list[dict]) -> list:
     captured: list = []
     real = service._chat_messages
 
-    def _spy(message, payload, ctx, route=None):
+    def _spy(message, payload, ctx, route=None, **kwargs):
         captured.append(ctx)
-        return real(message, payload, ctx, route)
+        return real(message, payload, ctx, route, **kwargs)
 
     service._chat_messages = _spy
     try:

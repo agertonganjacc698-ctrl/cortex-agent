@@ -103,9 +103,9 @@ def test_auto_approval_opens_execute_on_the_context():
     captured: list = []
     real_messages = service._chat_messages
 
-    def _spy(message, payload, ctx, route=None):
+    def _spy(message, payload, ctx, route=None, **kwargs):
         captured.append(ctx)
-        return real_messages(message, payload, ctx, route)
+        return real_messages(message, payload, ctx, route, **kwargs)
 
     service._chat_messages = _spy
     try:
@@ -129,9 +129,9 @@ def test_chat_run_only_executes_on_auto(cortex_home):
     captured: list = []
     real_messages = service._chat_messages
 
-    def _spy(message, payload, ctx, route=None):
+    def _spy(message, payload, ctx, route=None, **kwargs):
         captured.append(ctx)
-        return real_messages(message, payload, ctx, route)
+        return real_messages(message, payload, ctx, route, **kwargs)
 
     service._chat_messages = _spy
     try:
@@ -258,9 +258,9 @@ def test_serve_attaches_the_provider_to_the_context(cortex_home):
     captured: list = []
     real_messages = service._chat_messages
 
-    def _spy(message, payload, ctx, route=None):
+    def _spy(message, payload, ctx, route=None, **kwargs):
         captured.append(ctx)
-        return real_messages(message, payload, ctx, route)
+        return real_messages(message, payload, ctx, route, **kwargs)
 
     service._chat_messages = _spy
     try:

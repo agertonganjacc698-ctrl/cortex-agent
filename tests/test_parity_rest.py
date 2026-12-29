@@ -383,10 +383,122 @@ def test_a_real_turn_records_its_checkpoint(cortex_home, tmp_path):
             calls = [{"id": "c", "name": "write_file", "arguments": {"path": str(target), "content": "新"}}] if self.n == 1 else []
             yield {"type": "final", "content": "" if calls else "好", "tool_calls": calls, "usage": {}}
     out = service.chat_stream({"message": "写一个文件", "plan_mode": False, "approval": "auto", "workspace": str(tmp_path),
-                               "inject_retrieval": False}, lambda e, d: None, provider=P())
+                               "inject_retrieval": False}, lambda e, d: None, provider=P(),
+                              trusted_tools=frozenset({"write_file"}))
     assert target.exists()
     res = service.chat_rewind({"session_id": out["session_id"], "turn": 0})
     assert res["ok"] and not target.exists() and res["prompt"] == "写一个文件"
+
+
+@pytest.mark.parametrize("entry", ["chat_run", "chat_stream"])
+@pytest.mark.parametrize("mode", ["personal", "workspace", "no_auth", "empty_auth", "payload_auth"])
+def test_explicit_workspace_file_tools_need_host_grant(cortex_home, tmp_path, monkeypatch, entry, mode):
+    from cortex_agent import service
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "w.txt"
+
+    class P:
+        model = "m"
+        n = 0
+
+        def chat(self, messages, tools=None, **kwargs):
+            self.n += 1
+            calls = [{"id": "c", "name": "write_file", "arguments": {"path": str(target), "content": "新"}}] if self.n == 1 else []
+            return {"content": "" if calls else "好", "tool_calls": calls, "usage": {}}
+
+        def stream_chat(self, messages, tools=None, **kwargs):
+            yield {"type": "final", **self.chat(messages, tools, **kwargs)}
+
+    payload = {"message": "写一个文件", "plan_mode": False, "approval": "auto", "persist": True, "inject_retrieval": False}
+    kw = {}
+    if mode == "personal":
+        kw["trusted_tools"] = frozenset({"write_file"})
+    else:
+        payload["workspace"] = str(tmp_path)
+        if mode == "workspace":
+            kw["trusted_tools"] = frozenset({"write_file"})
+        elif mode == "empty_auth":
+            kw["trusted_tools"] = frozenset()
+        elif mode == "payload_auth":
+            payload["trusted_tools"] = ["write_file"]
+    if entry == "chat_run":
+        out = service.chat_run(payload, provider=P(), **kw)
+    else:
+        out = service.chat_stream(payload, lambda e, d: None, provider=P(), **kw)
+    sid = out["session_id"]
+    manifests = list((config.CORTEX_DIR / "checkpoints" / sid).rglob("manifest.json"))
+    if mode in ("no_auth", "empty_auth", "payload_auth"):
+        assert not target.exists() and not manifests
+        return
+    assert target.read_text(encoding="utf-8") == "新" and len(manifests) == 1
+    assert (sessions.load(sid) is not None) == (mode == "personal")
+    res = service.chat_rewind({"session_id": sid, "turn": 0})
+    assert res["ok"] and not target.exists() and res["prompt"] == "写一个文件"
+    if mode != "personal":
+        assert sessions.load(sid) is None
+
+
+def test_rewind_keep_files_then_reuse_turn(cortex_home, tmp_path):
+    sid = sessions.new_id()
+    target = tmp_path / "f.txt"
+    target.write_text("原样", encoding="utf-8")
+    _session(sid, 1)
+    _edit(sid, 0, target, "保留")
+    assert target.read_text(encoding="utf-8") == "保留"
+    res = checkpoints.rewind(sid, 0, files=False)
+    assert res["ok"] and target.read_text(encoding="utf-8") == "保留"
+    assert sessions.current_turn_index(sid) == -1
+
+    _session(sid, 1)
+    _edit(sid, 0, target, "下一版")
+    assert target.read_text(encoding="utf-8") == "下一版"
+    res = checkpoints.rewind(sid, 0)
+    assert res["ok"] and target.read_text(encoding="utf-8") == "保留"
+
+
+def test_rewind_missing_backup_is_retryable(cortex_home, tmp_path):
+    sid = sessions.new_id()
+    target = tmp_path / "f.txt"
+    target.write_text("原样", encoding="utf-8")
+    _session(sid, 1)
+    _edit(sid, 0, target, "修改版")
+    before = sessions.load(sid)
+    manifest = next((config.CORTEX_DIR / "checkpoints" / sid).rglob("manifest.json"))
+    backup = next(manifest.parent.glob("*.bin"))
+    hold = backup.with_name(backup.name + ".hold")
+    backup.rename(hold)
+    res = checkpoints.rewind(sid, 0)
+    assert res["ok"] is False
+    assert sessions.load(sid) == before and manifest.exists()
+    assert target.read_text(encoding="utf-8") == "修改版"
+    hold.rename(backup)
+    res = checkpoints.rewind(sid, 0)
+    assert res["ok"] and target.read_text(encoding="utf-8") == "原样"
+
+
+def test_rewind_malformed_manifest_preserves_state(cortex_home, tmp_path):
+    sid = sessions.new_id()
+    target = tmp_path / "f.txt"
+    target.write_text("原样", encoding="utf-8")
+    _session(sid, 1)
+    _edit(sid, 0, target, "修改版")
+    assert target.read_text(encoding="utf-8") == "修改版"
+    before = sessions.load(sid)
+    manifest = next((config.CORTEX_DIR / "checkpoints" / sid).rglob("manifest.json"))
+    backup = next(manifest.parent.glob("*.bin"))
+    raw = manifest.read_bytes()
+    backup_raw = backup.read_bytes()
+    data = json.loads(raw.decode("utf-8"))
+    next(iter(data["files"].values())).pop("existed")
+    manifest.write_bytes(json.dumps(data).encode("utf-8"))
+    res = checkpoints.rewind(sid, 0, force=True)
+    assert res["ok"] is False
+    assert sessions.load(sid) == before and manifest.exists()
+    assert backup.exists() and backup.read_bytes() == backup_raw
+    assert target.exists() and target.read_text(encoding="utf-8") == "修改版"
+    manifest.write_bytes(raw)
+    res = checkpoints.rewind(sid, 0)
+    assert res["ok"] and target.read_text(encoding="utf-8") == "原样"
 
 
 # ── 搜索可插拔 ──────────────────────────────────────────────────────────────
