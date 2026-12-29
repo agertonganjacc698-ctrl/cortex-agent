@@ -4119,8 +4119,12 @@ def _restrict_tools(ctx: ToolContext, tools: list | None, *,
     空集零工具，非集合不可信按空集拒绝；tool_search 始终剔除。
     步骤模式只以本步挂载能力为默认候选，已有 allowed_tools 边界只缩不扩。
     显式宿主 trusted_tools（frozenset）与内部权限严格取交；空集/不合法一律拒绝。
-    含 tool_search 的可信授权启用本轮受限发现：目录固定在 ctx.allowed_tools，
-    首轮只挂常驻交集与受限 tool_search，不读跨轮缓存；发现不授予新执行权。
+    含 tool_search 的可信授权启用受限发现：先把允许交集同时写入
+    ctx.trusted_tool_catalog 与 ctx.allowed_tools，再传 ctx 交给 restricted_initial；
+    有 authorized_scope 时次轮恢复已发现项，切店/换任务/换工作区自动隔离。
+    其余非发现轮立即失效当前公开会话的旧缓存；有效授权但无搜索时仅用
+    restricted_initial 绑定受限状态，不改变静态挂载与按名直调。
+    MCP 别名仅在最终交集同时含 mcp_call_tool 时保留同在交集内的 mcp__ 别名。
     no_memory=True 时去掉手动记忆工具与可绕过限制的子代理；
     带可信 authorized_scope 的跨店轮次同样不暴露没有店铺隔离的手动记忆工具。
     """
@@ -4135,6 +4139,9 @@ def _restrict_tools(ctx: ToolContext, tools: list | None, *,
         no_memory = bool(getattr(ctx, "no_memory", False))
     drop_memory = no_memory or bool(_authorized_scope_of(ctx))
     if step_mode:
+        sid = _public_session_id(ctx)
+        if sid:
+            tool_deferral.invalidate_restricted(sid)
         base = getattr(ctx, "step_mounted", frozenset())
         if not isinstance(base, (set, frozenset)):
             base = frozenset()
@@ -4164,15 +4171,24 @@ def _restrict_tools(ctx: ToolContext, tools: list | None, *,
         ctx.step_mounted = names
         return scoped
     if trusted is not None:
-        allowed = _trusted_allowed_intersection(raw, trusted)
+        intersection = _trusted_allowed_intersection(raw, trusted)
         local = frozenset(
             n for n in (_schema_name(t) for t in TOOL_SCHEMAS)
             if n and not n.startswith("mcp__")
         ) | {"tool_search"}
         step_mounted = getattr(ctx, "step_mounted", None)
+        blocked: frozenset[str] = frozenset()
         if isinstance(step_mounted, (set, frozenset)):
-            local = local - frozenset(x for x in step_mounted if isinstance(x, str))
-        allowed = allowed & local
+            blocked = frozenset(x for x in step_mounted if isinstance(x, str))
+            local = local - blocked
+        allowed = intersection & local
+        if "mcp_call_tool" in allowed:
+            allowed = allowed | frozenset(
+                n for n in intersection
+                if isinstance(n, str)
+                and n.startswith("mcp__")
+                and n not in blocked
+            )
     elif quick_only:
         if raw is None:
             allowed = _QUICK_READONLY_TOOLS
@@ -4193,15 +4209,31 @@ def _restrict_tools(ctx: ToolContext, tools: list | None, *,
             name for name in allowed
             if not _is_memory_tool(name) and not _is_subagent_tool(name)
         )
+    if trusted is not None and allowed and not quick_only:
+        workspace = getattr(ctx, "workspace", None)
+        if workspace == "":
+            ctx.workspace = os.getcwd()
+        elif workspace:
+            root = task_scope.project_root_for(workspace)
+            if root is not None and str(root) == os.path.realpath(
+                    os.path.expanduser(workspace)):
+                ctx.workspace = str(root)
     discovery = trusted is not None and not quick_only and "tool_search" in allowed
     if discovery:
         ctx.trusted_tool_catalog = allowed
-        scoped = tool_deferral.restricted_initial(TOOL_SCHEMAS, allowed)
-        names = frozenset(n for n in (_schema_name(t) for t in scoped) if n)
         ctx.allowed_tools = allowed
+        scoped = tool_deferral.restricted_initial(TOOL_SCHEMAS, allowed, ctx=ctx)
+        names = frozenset(n for n in (_schema_name(t) for t in scoped) if n)
         ctx.tool_search_mounted = "tool_search" in names
         ctx.live_tools = list(scoped)
         return scoped
+    sid = _public_session_id(ctx)
+    if sid:
+        tool_deferral.invalidate_restricted(sid)
+    if trusted and not quick_only:
+        ctx.trusted_tool_catalog = allowed
+        ctx.allowed_tools = allowed
+        tool_deferral.restricted_initial(TOOL_SCHEMAS, allowed, ctx=ctx)
     if quick_only:
         candidates = [t for t in TOOL_SCHEMAS if _schema_name(t) in _QUICK_READONLY_TOOLS]
     scoped = []
@@ -4282,6 +4314,9 @@ def _select_turn_tools(ctx: ToolContext, payload: dict[str, Any], route: Any,
     no_tools = use_tools_off or is_chat or turn_kind == "greeting"
     step_mode = bool(getattr(ctx, "step_mode", False))
     if no_tools:
+        sid = _public_session_id(ctx)
+        if sid:
+            tool_deferral.invalidate_restricted(sid)
         ctx.allowed_tools = frozenset()
         ctx.live_tools = []
         ctx.tool_search_mounted = False
@@ -4599,6 +4634,7 @@ def _isolate_legacy_session(payload: dict[str, Any], ctx: ToolContext) -> None:
         return
     data = sessions.load(sid)
     if data and sessions.has_legacy_injected_messages(data):
+        tool_deferral.invalidate_restricted(sid)
         ctx.session_id = sessions.new_id()
         ctx.legacy_session_isolated = True
 

@@ -1367,26 +1367,27 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
         denial = _patrol_denial(ctx)
         if denial:
             return ToolResult(False, denial)
-    raw_allowed = getattr(ctx, "allowed_tools", None)
-    catalog = getattr(ctx, "trusted_tool_catalog", None)
-    restricted_catalog = isinstance(catalog, frozenset)
-    if restricted_catalog:
-        if isinstance(raw_allowed, (set, frozenset)):
-            allowed = (frozenset(n for n in raw_allowed if isinstance(n, str))
-                       & frozenset(n for n in catalog if isinstance(n, str)))
-        else:
-            allowed = frozenset()
-    else:
-        allowed = raw_allowed
-    if name == "tool_search" and (allowed is not None or restricted_catalog):
+    raw_catalog = getattr(ctx, "trusted_tool_catalog", None)
+    restricted_catalog = isinstance(raw_catalog, frozenset)
+    allowed, scope_error = tool_deferral.restricted_scope(ctx)
+    if scope_error:
+        if host_private is not None:
+            return tools_general._host_scope_reject_result(
+                host_private, "allowed_tools_missing", "guard", mutate=False)
+        return ToolResult(False, scope_error)
+    if name == "tool_search" and (
+            allowed is not None or restricted_catalog or raw_catalog is not None
+            or getattr(ctx, "_sc16_restricted", None) is not None):
         live = getattr(ctx, "live_tools", None)
         mounted = bool(getattr(ctx, "tool_search_mounted", False)) and (
             isinstance(live, list) and any(
                 isinstance(t, dict)
                 and str((t.get("function") or {}).get("name") or "") == "tool_search"
                 for t in live))
-        if not (restricted_catalog and "tool_search" in allowed
-                and "tool_search" in catalog and mounted):
+        if not (restricted_catalog and raw_catalog is not None
+                and "tool_search" in raw_catalog
+                and allowed is not None and "tool_search" in allowed
+                and mounted):
             # 受限作用域不允许动态扩展本地工具（也不触发工具缓存扩张）。
             return ToolResult(False, "当前工具范围受限，不能使用 tool_search 扩展工具。")
     if allowed is not None and name not in allowed:
@@ -1398,13 +1399,25 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
     # 旧白名单也不能让只读子任务把提案写入队列。
     if name == "propose_actions" and getattr(ctx, "ops_readonly", None) is not False:
         return ToolResult(False, f"只读任务不能用 {name}。请交由获准的主线处理。")
-    if name.startswith("mcp__"):
-        # 一等 MCP 工具只是换了个名字，权限、规则、审批全部走同一条路
-        server, tool = tool_deferral.split_mcp(name)
-        name, args = "mcp_call_tool", {"server": server, "tool": tool, "arguments": args or {}}
+    verify_mcp = None
+    if name == "mcp_call_tool" or name.startswith("mcp__"):
+        if allowed is not None:
+            prepared = tool_deferral.prepare_restricted_mcp_call(name, args, allowed)
+            if prepared is None:
+                return ToolResult(False, "当前工具范围受限，不能调用未授权或无法确认的 MCP 工具。")
+            server, tool, full_args, needs_verify = prepared
+            name, args = "mcp_call_tool", full_args
+            if needs_verify:
+                verify_mcp = (server, tool, allowed)
+        elif name.startswith("mcp__"):
+            # 一等 MCP 工具只是换了个名字，权限、规则、审批全部走同一条路
+            server, tool = tool_deferral.split_mcp(name)
+            name, args = "mcp_call_tool", {"server": server, "tool": tool, "arguments": args or {}}
     if host_private is not None:
         def fn(a, c):
             return tools_general._host_verify_execute(host_private, c, a)
+    elif allowed is not None and name == "mcp_list_tools":
+        fn = tool_deferral.restricted_mcp_list_tools
     elif name in STEP_TOOL_NAMES:
         fn = _STEP_DISPATCH.get(name)
     else:
@@ -1419,6 +1432,8 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
                 host_private, "rule_deny", "guard", mutate=False)
         return ToolResult(False, f"已拦截：你的权限规则（{permission_rules.rules_file().name}）不允许这一步。"
                                  "不要换个写法绕过去，告诉用户即可。")
+    if verify_mcp is not None and not tool_deferral.verify_restricted_mcp_call(*verify_mcp):
+        return ToolResult(False, "当前工具范围受限，不能调用未授权或无法确认的 MCP 工具。")
     if rule:
         # 规则只对这一次调用有效。并行派发的都是只读工具、不走审批，所以不会串。
         ctx.perm.rule, ctx.rule_ask = rule, rule == "ask"
