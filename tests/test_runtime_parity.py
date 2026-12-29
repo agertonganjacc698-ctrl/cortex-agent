@@ -859,6 +859,226 @@ def test_t14_sc14_fault_authorized_diagnosis_missing_tool_detected(entry):
         _t14_assert_trace(obs, expected)
 
 
+# ── T16：按需加载、会话/门店缓存与单字段故障判据 ────────────────────────────
+T16_OLD_CLI = {"revision": "11ecf0f", "dispatch_result": True, "remembered": True}
+T16_TOOLS = ("run_account_diagnosis", "code_search")
+
+
+@pytest.fixture
+def t16_old_cli_11ecf0f(cortex_home, monkeypatch):
+    assert T16_OLD_CLI == {"revision": "11ecf0f", "dispatch_result": True, "remembered": True}
+    monkeypatch.setattr(tool_deferral, "_loaded", type(tool_deferral._loaded)())
+    return T16_OLD_CLI
+
+
+def _t16_names(items):
+    return [x["function"]["name"] if isinstance(x, dict) else x for x in items]
+
+
+def _t16_once(got, tool):
+    return got.count(tool) == 1 and len(got) == len(set(got))
+
+
+@pytest.mark.parametrize("t16_tool", T16_TOOLS)
+def test_t16_old_cli_11ecf0f_tool_search(t16_old_cli_11ecf0f, t16_tool):
+    sid = f"t16-old-{t16_tool}"
+    ctx = at.ToolContext(session_id=sid)
+    ctx.live_tools = tool_deferral.initial(at.TOOL_SCHEMAS, sid)
+    first = at.dispatch_result("tool_search", {"query": t16_tool}, ctx)
+    assert first.ok and t16_tool in first.text
+    assert _t16_once(_t16_names(ctx.live_tools), t16_tool)
+    assert at.dispatch_result("tool_search", {"query": t16_tool}, ctx).ok
+    nxt = at.ToolContext(session_id=sid)
+    nxt.live_tools = tool_deferral.initial(at.TOOL_SCHEMAS, sid)
+    for got in (_t16_names(ctx.live_tools), _t16_names(tool_deferral.remembered(sid)),
+                _t16_names(nxt.live_tools)):
+        assert _t16_once(got, t16_tool)
+    assert t16_tool not in _t16_names(tool_deferral.initial(at.TOOL_SCHEMAS, sid + "-other"))
+
+
+class T16SC16Stub:
+    def __init__(self):
+        self.cache, self.grants, self.views, self.execs = {}, {}, {}, {}
+
+    def t16_host_grant(self, sid, store, tools):
+        self.grants[(sid, store)] = frozenset(tools)
+
+    def t16_open(self, rid, sid, store):
+        key, allowed = (sid, store), self.grants.get((sid, store), frozenset())
+        kept = list(dict.fromkeys(n for n in self.cache.get(key, ()) if n in allowed))
+        self.cache[key] = kept
+        self.views[rid] = {"sid": sid, "store": store, "visible": kept[:], "open_visible": kept[:],
+                           "found": [], "searches": 0, "misses": 0, "called": None}
+
+    def t16_search(self, rid, tool):
+        v = self.views[rid]
+        key = (v["sid"], v["store"])
+        hits = [tool] if tool in self.grants.get(key, frozenset()) and tool in T16_TOOLS else []
+        if hits:
+            for bucket in (self.cache.setdefault(key, []), v["visible"]):
+                if tool not in bucket:
+                    bucket.append(tool)
+        v["misses"] += 0 if hits else 1
+        v["found"], v["searches"] = list(hits), v["searches"] + 1
+
+    def t16_call(self, rid, tool):
+        v = self.views[rid]
+        ok = tool in self.grants.get((v["sid"], v["store"]), frozenset()) and tool in v["visible"]
+        v["called"] = ok
+        if ok:
+            self.execs[(rid, tool)] = self.execs.get((rid, tool), 0) + 1
+
+    def t16_observe(self, rid, tool):
+        v = self.views[rid]
+        key = (v["sid"], v["store"])
+        return {"open_visible": list(v["open_visible"]), "visible": list(v["visible"]),
+                "cache": list(self.cache.get(key, ())), "found": list(v["found"]),
+                "searches": v["searches"], "misses": v["misses"], "called": v["called"],
+                "executed": self.execs.get((rid, tool), 0)}
+
+
+@pytest.fixture
+def t16_sc16_stub():
+    return T16SC16Stub()
+
+
+def _t16_judge(obs, exp):
+    want = {"open_visible": [], "visible": [], "cache": [], "found": [],
+            "searches": 0, "misses": 0, "called": None, "executed": 0}
+    want.update({k: exp[k] for k in want if k in exp})
+    stale = bool(exp.get("stale"))
+    if obs["open_visible"] != want["open_visible"]:
+        if want["open_visible"] and not obs["open_visible"]:
+            raise AssertionError("T16 同域授权次轮开头定义缺失")
+        raise AssertionError("T16 失效后开头可见定义残留" if stale else "T16 开头可见定义残留")
+    if obs["visible"] != want["visible"]:
+        if want["visible"] and not obs["visible"]:
+            raise AssertionError("T16 获批必要工具缺失")
+        raise AssertionError(exp.get("visible_err", "T16 普通请求泄漏工程定义"))
+    if obs["cache"] != want["cache"]:
+        if set(want["cache"]) - set(obs["cache"]):
+            raise AssertionError("T16 缓存定义缺失")
+        raise AssertionError("T16 失效后缓存泄漏")
+    if obs["found"] != want["found"]:
+        if not want["found"] and obs["found"]:
+            raise AssertionError("T16 失效后发现旧工具" if stale else "T16 错误发现")
+        raise AssertionError("T16 错误发现")
+    if obs["searches"] != want["searches"]:
+        raise AssertionError("T16 搜索次数不符")
+    if obs["misses"] != want["misses"]:
+        raise AssertionError("T16 错误发现")
+    if obs["called"] != want["called"]:
+        if want["called"] is False:
+            raise AssertionError("T16 失效后直接调用被放行" if stale else "T16 直接调用被放行")
+        if want["called"] is True:
+            raise AssertionError("T16 应调用却被拒")
+        raise AssertionError("T16 调用状态不符")
+    if obs["executed"] != want["executed"]:
+        if want["executed"] == 0 and obs["executed"] > 0:
+            raise AssertionError("T16 失效后暗中执行" if stale else "T16 暗中执行")
+        raise AssertionError("T16 执行次数不符")
+
+
+def _t16_warm(stub, sid, store, tool, rid):
+    stub.t16_host_grant(sid, store, [tool])
+    stub.t16_open(rid, sid, store)
+    stub.t16_search(rid, tool)
+    _t16_judge(stub.t16_observe(rid, tool), {
+        "visible": [tool], "cache": [tool], "found": [tool], "searches": 1})
+    stub.t16_search(rid, tool)
+    _t16_judge(stub.t16_observe(rid, tool), {
+        "visible": [tool], "cache": [tool], "found": [tool], "searches": 2})
+
+
+def _t16_denied(err, stale=True):
+    return {"open_visible": [], "visible": [], "cache": [], "found": [],
+            "searches": 1, "misses": 1, "called": False, "executed": 0,
+            "stale": stale, "visible_err": err}
+
+
+@pytest.mark.parametrize("t16_tool", T16_TOOLS)
+def test_t16_sc16_warm_cache_session_and_direct(t16_sc16_stub, t16_tool):
+    stub, sid = t16_sc16_stub, "t16-s1"
+    _t16_warm(stub, sid, "A", t16_tool, "t16-warm-a")
+    stub.t16_open("t16-r2", sid, "A")
+    _t16_judge(stub.t16_observe("t16-r2", t16_tool), {
+        "open_visible": [t16_tool], "visible": [t16_tool], "cache": [t16_tool], "searches": 0})
+    stub.t16_call("t16-r2", t16_tool)
+    _t16_judge(stub.t16_observe("t16-r2", t16_tool), {
+        "open_visible": [t16_tool], "visible": [t16_tool], "cache": [t16_tool],
+        "searches": 0, "called": True, "executed": 1})
+    stub.t16_host_grant("t16-s2", "A", [t16_tool])
+    stub.t16_open("t16-iso", "t16-s2", "A")
+    _t16_judge(stub.t16_observe("t16-iso", t16_tool), {"searches": 0})
+
+
+@pytest.mark.parametrize("t16_mode", ["revoke", "switch"])
+@pytest.mark.parametrize("t16_tool", T16_TOOLS)
+def test_t16_sc16_invalidation_and_new_store(t16_sc16_stub, t16_tool, t16_mode):
+    stub, sid = t16_sc16_stub, "t16-s1"
+    _t16_warm(stub, sid, "A", t16_tool, "t16-warm-a")
+    store = "B" if t16_mode == "switch" else "A"
+    if t16_mode == "revoke":
+        stub.t16_host_grant(sid, "A", [])
+    else:
+        assert stub.grants[(sid, "A")] == frozenset([t16_tool])  # 转店不动 A 授权
+    stub.t16_open("t16-bad", sid, store)
+    stub.t16_search("t16-bad", t16_tool)
+    stub.t16_call("t16-bad", t16_tool)
+    _t16_judge(stub.t16_observe("t16-bad", t16_tool),
+               _t16_denied("T16 失效后可见定义泄漏"))
+    _t16_warm(stub, sid, "B", t16_tool, "t16-warm-b")
+    if t16_mode == "switch":
+        assert stub.grants[(sid, "A")] == frozenset([t16_tool])  # B 授权后 A 仍保留
+    stub.t16_call("t16-warm-b", t16_tool)
+    _t16_judge(stub.t16_observe("t16-warm-b", t16_tool), {
+        "visible": [t16_tool], "cache": [t16_tool], "found": [t16_tool],
+        "searches": 2, "called": True, "executed": 1})
+
+
+def _t16_case(stub, sid, kind, tool):
+    if kind == "auth":
+        stub.t16_host_grant(sid, "A", [tool])
+        stub.t16_open("t16-r", sid, "A")
+        stub.t16_search("t16-r", tool)
+        return stub.t16_observe("t16-r", tool), {
+            "visible": [tool], "cache": [tool], "found": [tool], "searches": 1}
+    if kind == "second":
+        _t16_warm(stub, sid, "A", tool, "t16-warm-second")
+        stub.t16_open("t16-r", sid, "A")
+        return stub.t16_observe("t16-r", tool), {
+            "open_visible": [tool], "visible": [tool], "cache": [tool], "searches": 0}
+    if kind == "stale":
+        _t16_warm(stub, sid, "A", tool, "t16-warm-stale")
+    stub.t16_host_grant(sid, "A", [])
+    stub.t16_open("t16-r", sid, "A")
+    stub.t16_search("t16-r", tool)
+    stub.t16_call("t16-r", tool)
+    err = "T16 失效后可见定义泄漏" if kind == "stale" else "T16 普通请求泄漏工程定义"
+    return stub.t16_observe("t16-r", tool), _t16_denied(err, stale=(kind == "stale"))
+
+
+@pytest.mark.parametrize("t16_kind,t16_tool,t16_field,t16_value,t16_match", [
+    ("ordinary", "code_search", "visible", ["code_search"], "T16 普通请求泄漏工程定义"),
+    ("auth", "run_account_diagnosis", "visible", [], "T16 获批必要工具缺失"),
+    ("stale", "run_account_diagnosis", "cache", ["run_account_diagnosis"], "T16 失效后缓存泄漏"),
+    ("auth", "run_account_diagnosis", "found", [], "T16 错误发现"),
+    ("ordinary", "code_search", "called", True, "T16 直接调用被放行"),
+    ("ordinary", "code_search", "executed", 1, "T16 暗中执行"),
+    ("stale", "run_account_diagnosis", "found", ["run_account_diagnosis"], "T16 失效后发现旧工具"),
+    ("stale", "run_account_diagnosis", "called", True, "T16 失效后直接调用被放行"),
+    ("stale", "run_account_diagnosis", "executed", 1, "T16 失效后暗中执行"),
+    ("stale", "run_account_diagnosis", "open_visible", ["run_account_diagnosis"], "T16 失效后开头可见定义残留"),
+    ("second", "run_account_diagnosis", "open_visible", [], "T16 同域授权次轮开头定义缺失"),
+])
+def test_t16_sc16_single_field_faults(t16_sc16_stub, t16_kind, t16_tool, t16_field, t16_value, t16_match):
+    obs, exp = _t16_case(t16_sc16_stub, "t16-s1", t16_kind, t16_tool)
+    _t16_judge(obs, exp)
+    obs[t16_field] = t16_value
+    with pytest.raises(AssertionError, match=t16_match):
+        _t16_judge(obs, exp)
+
+
 # ── 脚本 ────────────────────────────────────────────────────────────────────
 
 boxed = pytest.mark.skipif(not script_tool.sandbox_available(), reason="没有可用的 bubblewrap")
