@@ -82,6 +82,26 @@ def initial(all_tools: list[dict[str, Any]], session_id: str, *, light: bool = F
     return out + [SCHEMA]
 
 
+def _restricted_schema() -> dict[str, Any]:
+    """受限目录的 tool_search：不暴露任何未授权工具的名字或类别。"""
+    return {"type": "function", "function": {
+        "name": "tool_search",
+        "description": "按需载入本轮已获授权的工具。用一两个词描述要做的事，命中的已授权工具会立刻挂上，下一步就能直接调用。",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "要做的事或工具名"}},
+            "required": ["query"]}}}
+
+
+def restricted_initial(all_tools: list[dict[str, Any]], allowed: frozenset[str]) -> list[dict[str, Any]]:
+    """显式可信受限目录的首轮：常驻交集 + 受限 tool_search；不读跨轮缓存。"""
+    names = frozenset(n for n in allowed if isinstance(n, str) and not n.startswith("mcp__"))
+    out = [t for t in all_tools
+           if _name(t) in CORE and _name(t) in names and _name(t) != "tool_search"]
+    if "tool_search" in names:
+        out.append(_restricted_schema())
+    return out
+
+
 _CJK = re.compile(r"[一-鿿]+")
 
 
@@ -141,16 +161,40 @@ def _mcp_matches(terms: list[str]) -> list[tuple[int, dict[str, Any]]]:
     return out
 
 
+def _restricted_allowed(ctx: Any) -> frozenset[str] | None:
+    """本轮受限目录与当前执行允许集的交集；None 表示未受限（独立 CLI 旧路径）。"""
+    catalog = getattr(ctx, "trusted_tool_catalog", None)
+    allowed = getattr(ctx, "allowed_tools", None)
+    if isinstance(catalog, frozenset):
+        if not isinstance(allowed, (set, frozenset)):
+            return frozenset()
+        return (frozenset(n for n in allowed if isinstance(n, str))
+                & frozenset(n for n in catalog if isinstance(n, str)))
+    if allowed is not None:
+        if isinstance(allowed, (set, frozenset)):
+            return frozenset(n for n in allowed if isinstance(n, str))
+        return frozenset()
+    return None
+
+
 def search(args: dict[str, Any], ctx: Any) -> str:
     from .agent_tools import TOOL_SCHEMAS
     query = str(args.get("query") or "").strip()
     terms = _terms(query)
     if not terms:
         return "query 为空：说说要做什么。"
+    restricted = _restricted_allowed(ctx)
     live = getattr(ctx, "live_tools", None)
-    have = {_name(t) for t in live} if isinstance(live, list) else {_name(t) for t in TOOL_SCHEMAS}
+    if restricted is not None:
+        pool = [t for t in TOOL_SCHEMAS
+                if _name(t) in restricted and not _name(t).startswith("mcp__")]
+        have = ({_name(t) for t in live if _name(t) in restricted}
+                if isinstance(live, list) else set())
+    else:
+        pool = TOOL_SCHEMAS
+        have = {_name(t) for t in live} if isinstance(live, list) else {_name(t) for t in TOOL_SCHEMAS}
     scored = []
-    for t in TOOL_SCHEMAS:
+    for t in pool:
         n = _name(t)
         if n in have or n == "tool_search":
             continue
@@ -159,7 +203,7 @@ def search(args: dict[str, Any], ctx: Any) -> str:
         if sc:
             scored.append((sc, n, t))
     scored.sort(key=lambda x: (-x[0], x[1]))
-    if getattr(ctx, "allowed_tools", None) is None:
+    if restricted is None and getattr(ctx, "allowed_tools", None) is None:
         for sc, t in _mcp_matches(terms):
             if _name(t) not in have:
                 scored.append((sc, _name(t), t))
@@ -167,11 +211,14 @@ def search(args: dict[str, Any], ctx: Any) -> str:
     top = [x for x in scored[:5] if x[0] * 2 >= scored[0][0]]
     if not top:
         already = [n for n in have if any(w in n for w in terms)]
+        if restricted is not None:
+            return ("没有匹配的已授权工具。"
+                    + (f"已经挂着的相关工具：{'、'.join(sorted(already))}。" if already else ""))
         return ("没有匹配的工具。" + (f"已经挂着的相关工具：{'、'.join(sorted(already))}。" if already else "")
                 + "工作台功能用 klieop_ops_list_tools 搜，外部 MCP 用 mcp_list_tools 搜。")
     if isinstance(live, list):
         live.extend(t for _, _, t in top)
-    # MCP 工具不跨轮记：目录会变，下一轮按名字也照样调得到
-    _remember(getattr(ctx, "session_id", "") or "", [n for _, n, _ in top if not n.startswith("mcp__")])
+    if restricted is None:
+        _remember(getattr(ctx, "session_id", "") or "", [n for _, n, _ in top if not n.startswith("mcp__")])
     return "已载入，下一步可直接调用：\n" + "\n".join(
         f"- {n}：{str(t['function'].get('description') or '')[:160]}" for _, n, t in top)

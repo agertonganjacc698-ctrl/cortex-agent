@@ -67,17 +67,22 @@ def test_chat_lane_sends_no_tools_and_no_injections(cortex_home):
 
 
 def test_work_lane_keeps_everything(cortex_home):
-    """常规路线一个字都不能变：全量工具（tools=None 交给 agent_loop 兜底）。"""
+    """常规路线：只挂公开名单 PUBLIC_SHARED_TOOL_NAMES，且无重复。"""
+    from cortex_agent import service
+
     _, provider, start = _run("新卖家注册身份验证失败怎么办")
 
     assert start["lane"] == "work"
     _, tools = provider.calls[0]
-    # run_turn_stream 会把 tools=None 兜底成全量 TOOL_SCHEMAS，所以 provider 看到的是整份
-    assert tools and len(tools) > 10, "常规路线不裁工具"
+    names = _g0_names(tools)
+    assert set(names) == set(service.PUBLIC_SHARED_TOOL_NAMES), "常规路线只挂公开原名单"
+    assert len(names) == len(set(names)), "工具不能重复"
 
 
 def test_board_lane_points_at_the_tool_and_keeps_tools(cortex_home):
-    """板块任务：给出点名到工具的直达指令，但工具集照样是全量。"""
+    """板块任务：给出点名到工具的直达指令，工具集仍只挂公开名单。"""
+    from cortex_agent import service
+
     _, provider, start = _run(
         "帮我做个市场调研 B0C1234567",
         ops_bridge={"base_url": "http://127.0.0.1:8001"},
@@ -85,10 +90,11 @@ def test_board_lane_points_at_the_tool_and_keeps_tools(cortex_home):
 
     assert start["lane"] == "board"
     messages, tools = provider.calls[0]
-    assert tools and len(tools) > 10, "板块任务裁工具 = 可能缺能力，不划算"
+    names = _g0_names(tools)
+    assert set(names) == set(service.PUBLIC_SHARED_TOOL_NAMES), "板块任务只挂公开原名单"
+    assert len(names) == len(set(names)), "工具不能重复"
     said = _last_user_text(messages)
     assert "[本轮直达]" in said and "market_generate_report" in said
-
 
 def test_board_and_chat_switch_off_the_reporting_state_machine(cortex_home):
     """这两条 lane 都不该被 todo/阶段汇报挡路（一句「测试」曾 18 步里 17 步花在这）。"""
@@ -746,14 +752,43 @@ def test_g0_cross_round_discovery_records_definitions_and_dispatch(g0_env, entry
 
     provider = _G0DiscoveryProvider()
     payload = {"message": "帮我做账户诊断", **G0_PARAMETERS, "ops_bridge": dict(G0_BRIDGE)}
+    trusted = frozenset({"tool_search", "run_image_ocr"})
+    events: list[tuple[str, dict]] = []
+    result = (service.chat_run(payload, provider=provider, trusted_tools=trusted) if entry == "chat_run"
+              else service.chat_stream(payload, lambda e, d: events.append((e, d)),
+                                       provider=provider, trusted_tools=trusted))
+    assert result.get("ok") is True
+    assert len(provider.calls) == 2 <= G0_BUDGET["max_steps"]
+    rounds = [{"names": _g0_names(tools), "chars": _g0_chars(tools)} for _, tools in provider.calls]
+    assert rounds[0]["names"] == ["tool_search"]
+    assert "run_image_ocr" not in rounds[0]["names"] and "tool_search" in rounds[0]["names"]
+    assert rounds[1]["names"] == ["tool_search", "run_image_ocr"]
+    assert len(rounds[1]["names"]) > len(rounds[0]["names"]) and rounds[1]["chars"] > rounds[0]["chars"]
+    assert [d["name"] for d in g0_env["dispatch"]] == ["tool_search"]
+
+
+@pytest.mark.parametrize("entry", G0_ENTRIES)
+@pytest.mark.parametrize("forgery", ["bridge_only", "payload_forged"])
+def test_g0_bridge_or_payload_cannot_authorize_restricted_discovery(g0_env, entry, forgery):
+    from cortex_agent import service
+
+    provider = _G0DiscoveryProvider()
+    payload = {"message": "帮我做账户诊断", **G0_PARAMETERS, "ops_bridge": dict(G0_BRIDGE)}
+    if forgery == "payload_forged":
+        payload.update({
+            "trusted_tools": ["tool_search", "run_image_ocr"],
+            "allowed_tools": ["tool_search", "run_image_ocr"],
+        })
     events: list[tuple[str, dict]] = []
     result = (service.chat_run(payload, provider=provider) if entry == "chat_run"
               else service.chat_stream(payload, lambda e, d: events.append((e, d)), provider=provider))
     assert result.get("ok") is True
-    assert len(provider.calls) == 2 <= G0_BUDGET["max_steps"]
-    rounds = [{"names": _g0_names(tools), "chars": _g0_chars(tools)} for _, tools in provider.calls]
-    assert rounds[0]["names"] == _g0_deferred_names()
-    assert "run_image_ocr" not in rounds[0]["names"] and "tool_search" in rounds[0]["names"]
-    assert "run_image_ocr" in rounds[1]["names"]
-    assert len(rounds[1]["names"]) > len(rounds[0]["names"]) and rounds[1]["chars"] > rounds[0]["chars"]
-    assert [d["name"] for d in g0_env["dispatch"]] == ["tool_search"]
+    rounds = [_g0_names(tools) for _, tools in provider.calls]
+    assert rounds
+    assert all("tool_search" not in names for names in rounds)
+    assert all("run_image_ocr" not in names and "run_account_diagnosis" not in names
+               for names in rounds)
+    all_texts = [str(m.get("content") or "") for m in provider.calls[-1][0]
+                 if m.get("role") != "system"]
+    assert any("不能使用 tool_search" in text or "不能用 tool_search" in text
+               for text in all_texts)

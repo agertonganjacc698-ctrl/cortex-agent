@@ -1367,10 +1367,28 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
         denial = _patrol_denial(ctx)
         if denial:
             return ToolResult(False, denial)
-    allowed = getattr(ctx, "allowed_tools", None)
-    if name == "tool_search" and allowed is not None:
-        # 受限作用域不允许动态扩展本地工具（也不触发工具缓存扩张）。
-        return ToolResult(False, "当前工具范围受限，不能使用 tool_search 扩展工具。")
+    raw_allowed = getattr(ctx, "allowed_tools", None)
+    catalog = getattr(ctx, "trusted_tool_catalog", None)
+    restricted_catalog = isinstance(catalog, frozenset)
+    if restricted_catalog:
+        if isinstance(raw_allowed, (set, frozenset)):
+            allowed = (frozenset(n for n in raw_allowed if isinstance(n, str))
+                       & frozenset(n for n in catalog if isinstance(n, str)))
+        else:
+            allowed = frozenset()
+    else:
+        allowed = raw_allowed
+    if name == "tool_search" and (allowed is not None or restricted_catalog):
+        live = getattr(ctx, "live_tools", None)
+        mounted = bool(getattr(ctx, "tool_search_mounted", False)) and (
+            isinstance(live, list) and any(
+                isinstance(t, dict)
+                and str((t.get("function") or {}).get("name") or "") == "tool_search"
+                for t in live))
+        if not (restricted_catalog and "tool_search" in allowed
+                and "tool_search" in catalog and mounted):
+            # 受限作用域不允许动态扩展本地工具（也不触发工具缓存扩张）。
+            return ToolResult(False, "当前工具范围受限，不能使用 tool_search 扩展工具。")
     if allowed is not None and name not in allowed:
         if host_private is not None:
             return tools_general._host_scope_reject_result(

@@ -1763,7 +1763,8 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
              evidence_result: dict[str, Any] | None = None,
              inventory_context: dict[str, Any] | None = None,
              host_skills: Sequence[skills.Skill] | None = None,
-             step_context: dict[str, Any] | None = None) -> dict[str, Any]:
+             step_context: dict[str, Any] | None = None,
+             trusted_tools: frozenset[str] | None = None) -> dict[str, Any]:
     """Run one embedded agent turn for KLIEOP.
 
     The HTTP service defaults to read-only plan mode so write/execute tools do
@@ -1828,6 +1829,7 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
         ctx.task_id = ""
         ctx.no_memory = True
         ctx.goal_mode = False
+        _bind_step_trusted_tools(ctx, trusted_tools)
         _prepare_step_turn(ctx, message, _turn_kind(message), step_context,
                            use_tools=payload.get("use_tools") is not False,
                            max_steps=max(0, _int(payload.get("max_steps"), 0)))
@@ -1839,13 +1841,9 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
         has_attachments=bool(payload.get("images") or payload.get("attachments")
                              or payload.get("references")),
     )
-    if ctx.step_mode:
-        turn_tools = _restrict_tools(ctx, _step_tools_for(payload, ctx))
-    else:
-        turn_tools = _restrict_tools(ctx, _tools_for(
-            payload, tool_route, ctx.session_id, str(getattr(ctx, "turn_model", "") or "")))
-
     turn_kind = _turn_kind(message)
+    turn_tools, no_tool_proxy = _select_turn_tools(
+        ctx, payload, tool_route, turn_kind, trusted_tools)
     messages, created_at, turn_base = _chat_messages(
         message, payload, ctx, turn_kind=turn_kind, inventory_context=inventory_context,
         evidence_result=evidence_result, host_skills=host_skills)
@@ -1869,7 +1867,8 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
         # "provider", None)` 拿不到就静默降级 —— 没有报错、没有事件，终端里跑得
         # 好好的同一个能力，网页端从来没生效过。
         ctx.provider = provider
-        text = agent_loop.run_turn(provider, ctx, messages, max_steps=(_int(payload.get("max_steps"), 0) or None),
+        agent_provider = _NoToolCallProvider(provider) if no_tool_proxy else provider
+        text = agent_loop.run_turn(agent_provider, ctx, messages, max_steps=(_int(payload.get("max_steps"), 0) or None),
                                    narrate=narrate, tools=turn_tools)
     except LLMError as exc:
         failure = _model_failure(model_cfg, exc)
@@ -1941,7 +1940,8 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
                 evidence_result: dict[str, Any] | None = None,
                 inventory_context: dict[str, Any] | None = None,
                 host_skills: Sequence[skills.Skill] | None = None,
-                step_context: dict[str, Any] | None = None) -> dict[str, Any]:
+                step_context: dict[str, Any] | None = None,
+                trusted_tools: frozenset[str] | None = None) -> dict[str, Any]:
     """Run one embedded agent turn and emit SSE-style events through send(event, data).
 
     每条事件在发给这个客户端的同时，**也记进这条会话的活轮日志**（live_turn）。
@@ -1959,7 +1959,8 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
                             evidence_result=evidence_result,
                             inventory_context=inventory_context,
                             host_skills=host_skills,
-                            step_context=step_context)
+                            step_context=step_context,
+                            trusted_tools=trusted_tools)
     finally:
         live = holder.get("live")
         if live is not None:
@@ -1974,7 +1975,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
                  evidence_result: dict[str, Any] | None = None,
                  inventory_context: dict[str, Any] | None = None,
                  host_skills: Sequence[skills.Skill] | None = None,
-                 step_context: dict[str, Any] | None = None) -> dict[str, Any]:
+                 step_context: dict[str, Any] | None = None,
+                 trusted_tools: frozenset[str] | None = None) -> dict[str, Any]:
     from .providers import LLMError, build_chain
 
     def send(event: str, data: dict[str, Any]) -> None:
@@ -2054,6 +2056,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         ctx.task_id = ""
         ctx.no_memory = True
         ctx.goal_mode = False
+        _bind_step_trusted_tools(ctx, trusted_tools)
         _prepare_step_turn(ctx, message, _turn_kind(message), step_context,
                            use_tools=payload.get("use_tools") is not False,
                            max_steps=max(0, _int(payload.get("max_steps"), 0)))
@@ -2142,11 +2145,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     # 等收尾再说就晚了 —— 那时候用户已经在等回答，看不看进度条都无所谓了。
     # 组工具清单可能要连 MCP（外部进程/网络），是准备阶段里最容易卡住的一步
     stage("tools", "准备可用工具")
-    if ctx.step_mode:
-        turn_tools = _restrict_tools(ctx, _step_tools_for(payload, ctx))
-    else:
-        turn_tools = _restrict_tools(ctx, _tools_for(
-            payload, route, ctx.session_id, str(getattr(ctx, "turn_model", "") or "")))
+    turn_tools, no_tool_proxy = _select_turn_tools(
+        ctx, payload, route, turn_kind, trusted_tools)
     send("context", context.snapshot(messages, turn_tools, model_cfg.get("model", "")))
 
     # 自动技能匹配：serve 一直只注入知识证据、不选技能（CLI 会）。开了 auto_skill
@@ -2360,10 +2360,11 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         # "provider", None)` 拿不到就静默降级 —— 没有报错、没有事件，终端里跑得
         # 好好的同一个能力，网页端从来没生效过。
         ctx.provider = provider
+        agent_provider = _NoToolCallProvider(provider) if no_tool_proxy else provider
         # 长任务（板块报告、后台命令）等结果的时候也要能被叫停，所以挂到 ctx 上
         ctx.cancel_check = lambda: bool(getattr(holder.get("live"), "cancel_requested", False))
         out = agent_loop.run_turn_stream(
-            provider,
+            agent_provider,
             ctx,
             messages,
             max_steps=(_int(payload.get("max_steps"), 0) or None),
@@ -4073,20 +4074,66 @@ def _is_subagent_tool(name: str) -> bool:
     return "subagent" in n or n in {"dispatch_agent", "spawn_agent", "delegate_agent"}
 
 
+_QUICK_READONLY_TOOLS = PUBLIC_SHARED_TOOL_NAMES & frozenset({
+    "web_fetch", "web_search", "ask_user_question",
+})
+
+
+def _trusted_allowed_intersection(existing: Any,
+                                  trusted: frozenset[str]) -> frozenset[str]:
+    """有效 trusted 与已有允许集严格取交；已有 None 表示宿主可定，非集合按拒绝。"""
+    if existing is None:
+        return trusted
+    if isinstance(existing, (set, frozenset)):
+        return trusted & frozenset(x for x in existing if isinstance(x, str))
+    return frozenset()
+
+
+def _bind_step_trusted_tools(ctx: ToolContext, trusted_tools: Any) -> None:
+    """步骤准备前把宿主授权收紧进 ctx.allowed_tools，供 _prepare_step_turn 裁剪。"""
+    trusted = _validate_trusted_tools(trusted_tools)
+    if trusted is None:
+        return
+    ctx.allowed_tools = _trusted_allowed_intersection(
+        getattr(ctx, "allowed_tools", None), trusted)
+
+
+def _validate_trusted_tools(trusted_tools: Any) -> frozenset[str] | None:
+    """None = 未启用宿主授权；非 frozenset/空集/非名字一律按拒绝处理。"""
+    if trusted_tools is None:
+        return None
+    if not isinstance(trusted_tools, frozenset) or not trusted_tools:
+        return frozenset()
+    if not all(isinstance(name, str) and name for name in trusted_tools):
+        return frozenset()
+    return trusted_tools
+
+
 def _restrict_tools(ctx: ToolContext, tools: list | None, *,
-                    no_memory: bool | None = None) -> list:
+                    no_memory: bool | None = None,
+                    trusted_tools: Any = None,
+                    quick_only: bool = False) -> list:
     """给两入口共用：候选与内部 ctx.allowed_tools 取交集，并把交集绑回 ctx。
 
     tools=None 才以 TOOL_SCHEMAS 为候选；ctx.allowed_tools 仅 None 回退公开/共享名单，
     空集零工具，非集合不可信按空集拒绝；tool_search 始终剔除。
     步骤模式只以本步挂载能力为默认候选，已有 allowed_tools 边界只缩不扩。
-    no_memory=True 时在交集里再去掉手动记忆工具与可绕过限制的子代理；
+    显式宿主 trusted_tools（frozenset）与内部权限严格取交；空集/不合法一律拒绝。
+    含 tool_search 的可信授权启用本轮受限发现：目录固定在 ctx.allowed_tools，
+    首轮只挂常驻交集与受限 tool_search，不读跨轮缓存；发现不授予新执行权。
+    no_memory=True 时去掉手动记忆工具与可绕过限制的子代理；
     带可信 authorized_scope 的跨店轮次同样不暴露没有店铺隔离的手动记忆工具。
     """
     from .agent_tools import TOOL_SCHEMAS
     candidates = list(TOOL_SCHEMAS if tools is None else tools)
     raw = getattr(ctx, "allowed_tools", None)
     step_mode = bool(getattr(ctx, "step_mode", False))
+    trusted = _validate_trusted_tools(trusted_tools)
+    ctx.tool_search_mounted = False
+    ctx.trusted_tool_catalog = None
+    if no_memory is None:
+        no_memory = bool(getattr(ctx, "no_memory", False))
+    drop_memory = no_memory or bool(_authorized_scope_of(ctx))
     if step_mode:
         base = getattr(ctx, "step_mounted", frozenset())
         if not isinstance(base, (set, frozenset)):
@@ -4098,29 +4145,77 @@ def _restrict_tools(ctx: ToolContext, tools: list | None, *,
             allowed = base & frozenset(x for x in raw if isinstance(x, str))
         else:
             allowed = frozenset()
+        if trusted is not None:
+            allowed = _trusted_allowed_intersection(allowed, trusted)
+        # 步骤内宿主授权只能收紧不能扩权；空集/非法已按拒绝处理，拒绝轨迹保持原样。
+        if drop_memory:
+            allowed = frozenset(
+                name for name in allowed
+                if not _is_memory_tool(name) and not _is_subagent_tool(name)
+            )
+        scoped = []
+        for schema in candidates:
+            name = _schema_name(schema)
+            if name and name != "tool_search" and name in allowed:
+                scoped.append(schema)
+        names = frozenset(n for n in (_schema_name(t) for t in scoped) if n)
+        ctx.allowed_tools = names
+        ctx.live_tools = list(scoped)
+        ctx.step_mounted = names
+        return scoped
+    if trusted is not None:
+        allowed = _trusted_allowed_intersection(raw, trusted)
+        local = frozenset(
+            n for n in (_schema_name(t) for t in TOOL_SCHEMAS)
+            if n and not n.startswith("mcp__")
+        ) | {"tool_search"}
+        step_mounted = getattr(ctx, "step_mounted", None)
+        if isinstance(step_mounted, (set, frozenset)):
+            local = local - frozenset(x for x in step_mounted if isinstance(x, str))
+        allowed = allowed & local
+    elif quick_only:
+        if raw is None:
+            allowed = _QUICK_READONLY_TOOLS
+        elif isinstance(raw, (set, frozenset)):
+            allowed = frozenset(x for x in raw if isinstance(x, str)) & _QUICK_READONLY_TOOLS
+        else:
+            allowed = frozenset()
     elif raw is None:
         allowed = PUBLIC_SHARED_TOOL_NAMES
     elif isinstance(raw, (set, frozenset)):
         allowed = frozenset(x for x in raw if isinstance(x, str))
     else:
         allowed = frozenset()
-    if no_memory is None:
-        no_memory = bool(getattr(ctx, "no_memory", False))
-    if no_memory or _authorized_scope_of(ctx):
+    if quick_only:
+        allowed = allowed & _QUICK_READONLY_TOOLS
+    if drop_memory:
         allowed = frozenset(
             name for name in allowed
             if not _is_memory_tool(name) and not _is_subagent_tool(name)
         )
+    discovery = trusted is not None and not quick_only and "tool_search" in allowed
+    if discovery:
+        ctx.trusted_tool_catalog = allowed
+        scoped = tool_deferral.restricted_initial(TOOL_SCHEMAS, allowed)
+        names = frozenset(n for n in (_schema_name(t) for t in scoped) if n)
+        ctx.allowed_tools = allowed
+        ctx.tool_search_mounted = "tool_search" in names
+        ctx.live_tools = list(scoped)
+        return scoped
+    if quick_only:
+        candidates = [t for t in TOOL_SCHEMAS if _schema_name(t) in _QUICK_READONLY_TOOLS]
     scoped = []
     for schema in candidates:
         name = _schema_name(schema)
         if name and name != "tool_search" and name in allowed:
             scoped.append(schema)
     names = frozenset(n for n in (_schema_name(t) for t in scoped) if n)
-    ctx.allowed_tools = names
+    if trusted is not None:
+        ctx.trusted_tool_catalog = allowed
+        ctx.allowed_tools = allowed
+    else:
+        ctx.allowed_tools = names
     ctx.live_tools = list(scoped)
-    if step_mode:
-        ctx.step_mounted = names
     return scoped
 
 
@@ -4151,6 +4246,61 @@ def _tools_for(payload: dict[str, Any], route: "routing.Route | None" = None,
 def _turn_kind(message: str) -> str:
     """两个公开入口共用的本轮材料类别；只按用户原话判断。"""
     return context.classify_turn(task_scope._user_said(message))
+
+
+class _NoToolCallProvider:
+    """无工具轮次的轻量代理：转发 chat/stream_chat，清空模型强发的 tool_calls。"""
+
+    def __init__(self, inner: Any):
+        object.__setattr__(self, "_inner", inner)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_inner"), name, value)
+
+    def chat(self, messages: Any, tools: Any = None, **kwargs: Any) -> Any:
+        reply = self._inner.chat(messages, tools=tools, **kwargs)
+        if isinstance(reply, dict) and reply.get("tool_calls"):
+            return {**reply, "tool_calls": []}
+        return reply
+
+    def stream_chat(self, messages: Any, tools: Any = None, **kwargs: Any) -> Any:
+        for ev in self._inner.stream_chat(messages, tools=tools, **kwargs):
+            if isinstance(ev, dict) and ev.get("tool_calls"):
+                yield {**ev, "tool_calls": []}
+            else:
+                yield ev
+
+
+def _select_turn_tools(ctx: ToolContext, payload: dict[str, Any], route: Any,
+                       turn_kind: str, trusted_tools: Any) -> tuple[list, bool]:
+    """两入口共用的本轮工具选择；返回 (本轮工具, 是否需要无工具代理)。"""
+    use_tools_off = payload.get("use_tools") is False
+    is_chat = bool(getattr(route, "is_chat", False)) if route is not None else False
+    no_tools = use_tools_off or is_chat or turn_kind == "greeting"
+    step_mode = bool(getattr(ctx, "step_mode", False))
+    if no_tools:
+        ctx.allowed_tools = frozenset()
+        ctx.live_tools = []
+        ctx.tool_search_mounted = False
+        ctx.trusted_tool_catalog = None
+        if step_mode:
+            ctx.step_mounted = frozenset()
+        # 问候与显式禁用无论是否步骤模式，均启用无工具代理。
+        return [], True
+    if step_mode:
+        return _restrict_tools(ctx, _step_tools_for(payload, ctx),
+                               trusted_tools=trusted_tools), False
+    quick_only = turn_kind == "concept" or bool(getattr(route, "is_quick", False))
+    if quick_only:
+        return _restrict_tools(ctx, None, trusted_tools=trusted_tools,
+                               quick_only=True), False
+    if trusted_tools is not None:
+        return _restrict_tools(ctx, None, trusted_tools=trusted_tools), False
+    # 缺省无宿主授权：work/board 继续公开原名单，桥本身不触发扩展或发现。
+    return _restrict_tools(ctx, None), False
 
 
 _STEP_PRODUCT_WORDS = ("替代品", "替代", "平替", "替换", "substitut", "replacement", "alternative")
