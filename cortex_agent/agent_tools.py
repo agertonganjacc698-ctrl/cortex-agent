@@ -10,10 +10,12 @@ import math
 import os
 import traceback
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 
 from . import coder_agent, config as config_mod, script_tool, tool_deferral
 from . import account_diagnosis, action_queue, actions as act_mod, competitor_audit, executor, guardrails, hooks, image_audit, knowledge, listing_audit, memory, memory_core, memory_store, ocr, offer_audit, ops_bridge, permission, patrol as patrol_mod, profiles, review_audit, skills, tools_general
+from . import policy
 from .rule_engine import RuleEngineError
 
 
@@ -551,7 +553,9 @@ TOOL_SCHEMAS = [
                                                              "互不依赖的几件事用它同时推进"},
             "continue_id": {"type": "string", "description": "接着某个子 agent 继续问（它记得之前查到的）"},
             "check_id": {"type": "string", "description": "只看某个后台子 agent 的进度/结论，不派新的"},
-            "model": {"type": "string", "description": "换个模型跑，写法 服务商:模型名；不填跟主线一致"}},
+            "model": {"type": "string", "description": "换个模型跑，写法 服务商:模型名；不填跟主线一致"},
+            "tools": {"type": "array", "items": {"type": "string"},
+                      "description": "可选：只收窄本次子 agent 的工具名数组；空数组=不给工具，只能选当前角色与父级已授权工具"}},
             "required": []}}},
     {"type": "function", "function": {
         "name": "ask_user_question",
@@ -884,9 +888,74 @@ def _t_core_memory_edit(args: dict, ctx: ToolContext) -> str:
     return _memory_write_outcome(ctx, bool(res.get("ok")), res.get("message", ""))
 
 
+
+def _is_readonly_subtask(ctx: ToolContext) -> bool:
+    return getattr(ctx, "tool_scope", None) is not None
+
+
+def _guard_readonly_paths(name: str, args: dict, ctx: ToolContext) -> tuple[dict, str]:
+    """只读子任务有声明根时校验路径参数，返回新 args 与错误信息。"""
+    if not _is_readonly_subtask(ctx):
+        return args, ""
+    if name in ("read_file", "list_dir"):
+        field, kind = "path", "path"
+    elif name == "run_account_diagnosis":
+        field, kind = "source", "path"
+    elif name in ("run_image_audit", "run_image_ocr"):
+        field, kind = "paths", "paths"
+    else:
+        return args, ""
+    if not isinstance(args, dict):
+        return {}, f"这里不能用 {name} 访问该路径：参数格式无效。"
+    declared = getattr(ctx, "workspace_declared", None)
+    if not declared or (isinstance(declared, str) and not declared.strip()):
+        if getattr(ctx, "legacy_allow_undeclared_root", False):
+            return args, ""
+        return {}, f"这里不能用 {name} 访问该路径：未声明工作区根。"
+    try:
+        root = Path(declared).expanduser().resolve()
+    except Exception:
+        return args, f"这里不能用 {name} 访问该路径：工作区根无效。"
+    out = dict(args)
+    if kind == "paths":
+        raw_items = out.get(field)
+        if not isinstance(raw_items, (list, tuple)) or not raw_items:
+            return args, f"这里不能用 {name} 访问该路径：paths 必须是非空路径列表。"
+        raw_items = list(raw_items)
+    else:
+        if name == "list_dir" and field not in out:
+            out[field] = "."
+        raw_items = [out.get(field)]
+    checked: list[str] = []
+    for raw in raw_items:
+        if not isinstance(raw, str) or not raw.strip():
+            return args, f"这里不能用 {name} 访问该路径：路径参数无效。"
+        try:
+            path = Path(tools_general._ws_path(ctx, raw)).resolve()
+            if not path.is_relative_to(root) or not path.exists():
+                return args, f"这里不能用 {name} 访问该路径：路径不存在或越界。"
+            if name == "list_dir":
+                if not path.is_dir():
+                    return args, f"这里不能用 {name} 访问该路径：目录无效。"
+            elif name in ("read_file", "run_account_diagnosis", "run_image_audit", "run_image_ocr"):
+                if not path.is_file():
+                    return args, f"这里不能用 {name} 访问该路径：需要文件路径。"
+            if not policy.check_path(path, "read")[0]:
+                return args, f"这里不能用 {name} 访问该路径：路径未授权。"
+        except Exception:
+            return args, f"这里不能用 {name} 访问该路径：路径校验失败。"
+        checked.append(str(path))
+    out[field] = checked if kind == "paths" else checked[0]
+    return out, ""
+
+
 def _t_knowledge_search(args: dict, ctx: ToolContext) -> str:
     query = str(args.get("query") or "")
-    evidence = knowledge.evidence_context(query, limit=int(args.get("limit") or 5))
+    limit = int(args.get("limit") or 5)
+    if _is_readonly_subtask(ctx):
+        evidence = knowledge.evidence_context(query, limit=limit, read_only=True)
+    else:
+        evidence = knowledge.evidence_context(query, limit=limit)
     merged, text = knowledge.merge_citations(
         list(ctx.knowledge_citations or []),
         list(evidence.get("citations") or []),
@@ -900,7 +969,10 @@ def _t_knowledge_search(args: dict, ctx: ToolContext) -> str:
 
 
 def _t_skill_search(args: dict, ctx: ToolContext) -> str:
-    return skills.render_search(args.get("query", ""), limit=int(args.get("limit") or 5))
+    limit = int(args.get("limit") or 5)
+    if _is_readonly_subtask(ctx):
+        return skills.render_search(args.get("query", ""), limit=limit, read_only=True)
+    return skills.render_search(args.get("query", ""), limit=limit)
 
 
 def _t_run_listing_audit(args: dict, ctx: ToolContext) -> str:
@@ -1256,10 +1328,13 @@ _RESULT_HARD_MAX = 40000
 
 
 def _fit_result(text: Any, ctx: ToolContext) -> str:
-    """超长结果落盘，只回开头 + 文件路径，让模型按需 read_file 续读。"""
+    """超长结果落盘；只读子任务只截断，不落盘。"""
     text = text if isinstance(text, str) else str(text)
     if len(text) <= _RESULT_HARD_MAX:
         return text
+    if _is_readonly_subtask(ctx):
+        tail = "全文太长，请缩小范围再取。"
+        return text[:_RESULT_HARD_MAX // 2] + f"\n…（结果共 {len(text)} 字，以上是开头。{tail}）"
     path = tools_general._spill_output(ctx, text)
     tail = f"全文已存：{path}，用 read_file 的 offset/limit 接着读。" if path else "全文太长，请缩小范围再取。"
     return text[:_RESULT_HARD_MAX // 2] + f"\n…（结果共 {len(text)} 字，以上是开头。{tail}）"
@@ -1390,6 +1465,9 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
                 and mounted):
             # 受限作用域不允许动态扩展本地工具（也不触发工具缓存扩张）。
             return ToolResult(False, "当前工具范围受限，不能使用 tool_search 扩展工具。")
+    frozen = getattr(ctx, "tool_scope", None)
+    if frozen is not None and name not in frozen:
+        return ToolResult(False, f"这里不能用 {name}。")
     if allowed is not None and name not in allowed:
         if host_private is not None:
             return tools_general._host_scope_reject_result(
@@ -1399,6 +1477,9 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
     # 旧白名单也不能让只读子任务把提案写入队列。
     if name == "propose_actions" and getattr(ctx, "ops_readonly", None) is not False:
         return ToolResult(False, f"只读任务不能用 {name}。请交由获准的主线处理。")
+    args, path_err = _guard_readonly_paths(name, args, ctx)
+    if path_err:
+        return ToolResult(False, path_err)
     verify_mcp = None
     if name == "mcp_call_tool" or name.startswith("mcp__"):
         if allowed is not None:
@@ -1558,7 +1639,11 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
     **所有角色都是只读的**：子 agent 跑在后台，写/执行类工具的审批没有人能应答。
     """
     from . import agent_loop, bg_agents, config, subagents  # 延迟导入避免循环依赖
-    parent_scope = _allowed_tool_scope(ctx)
+    parent_scope, scope_error = tool_deferral.restricted_scope(ctx)
+    if scope_error:
+        return f"这里不能用 dispatch_subagent：{scope_error}"
+    if getattr(ctx, "ops_readonly", False):
+        return "只读子 agent 不能递归派子 agent。"
     if parent_scope is not None and "dispatch_subagent" not in parent_scope:
         return "这里不能用 dispatch_subagent。请交由获准的主线处理。"
     session = getattr(ctx, "session_id", "") or ""
@@ -1571,13 +1656,25 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
         return "task 为空：描述要子 agent 查清的问题。"
     if getattr(ctx, "provider", None) is None:
         return "当前环境无可用主脑 provider，无法派子 agent。"
+    tools_present = "tools" in args
+    requested_tools: frozenset[str] | None = None
+    if tools_present:
+        raw_tools = args.get("tools")
+        if isinstance(raw_tools, (list, tuple)) and all(
+                isinstance(x, str) and x.strip() for x in raw_tools):
+            requested_tools = frozenset(x.strip() for x in raw_tools)
+        else:
+            requested_tools = frozenset()
     cont = str(args.get("continue_id") or "").strip()
     prev = bg_agents.get(cont, session) if cont else None
     if cont and prev is None:
         return f"没有这个子 agent：{cont}，去掉 continue_id 重新派一个。"
     if prev is not None and not prev.done.is_set():
         return f"{cont} 还在跑，等它回来再接着问。"
-    role = subagents.get_role(prev.role if prev else str(args.get("role") or ""))
+    raw_role = args.get("role")
+    role_arg = str(raw_role).strip() if raw_role is not None else ""
+    role_present = "role" in args
+    role = subagents.get_role(prev.role if prev else role_arg)
     try:
         provider = _subagent_provider(ctx, str(args.get("model") or role.model or "").strip())
     except ValueError as e:
@@ -1607,6 +1704,7 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
         # 子 agent 有**自己的**预算，不吃主线额度：派三个去查三件事，
         # 不该让主线只剩三分之一的配额。
         sub_ctx = ToolContext(workspace=getattr(ctx, "workspace", ""), plan_mode=True,
+                              workspace_declared=getattr(ctx, "workspace_declared", "") or getattr(ctx, "workspace", ""),
                               provider=provider, perm=permission.PermissionState(),
                               progress_reporting_disabled=True)
         sub_ctx.ops_bridge = dict(ctx.ops_bridge or {})
@@ -1620,21 +1718,43 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
         sub_messages = [{"role": "system", "content": role.system},
                         {"role": "user", "content": task}]
     job.ctx, job.messages = sub_ctx, sub_messages
+    if prev is not None and not coder:
+        sub_ctx.ops_bridge = dict(getattr(ctx, "ops_bridge", None) or {})
+        sub_ctx.ops_context = dict(getattr(ctx, "ops_context", None) or {})
+        sub_ctx.ops_readonly = True              # 续问按当前父级刷新只读桥上下文
     parent_cancel = getattr(ctx, "cancel_check", None) or (lambda: False)
     sub_ctx.cancel_check = lambda: bool(job.stop or parent_cancel())
-    schemas = subagents.tools_for(role, _subagent_schemas())
+    # 仅未指定 role 且非续问，并满足无桥/父限/请求/默认覆盖的旧 CLI 路径保留只读全集。
+    legacy = (not role_present and prev is None and not getattr(ctx, "ops_bridge", None)
+              and parent_scope is None and not tools_present
+              and role is subagents.BUILTIN_ROLES.get(subagents.DEFAULT_ROLE))
     if coder:
         schemas = [t for t in TOOL_SCHEMAS if t["function"]["name"] in coder_agent.TOOLS]
-    elif sub_ctx.ops_bridge.get("token"):
-        # 角色的白名单管的是本地工具；能查工作台数据是每个角色都需要的
-        have = {t["function"]["name"] for t in schemas}
-        schemas = schemas + [t for t in TOOL_SCHEMAS if t["function"]["name"] in _SUBAGENT_OPS - have]
+    elif legacy:
+        schemas = _subagent_schemas()
+    else:
+        schemas = subagents.tools_for(role, _subagent_schemas(), requested=requested_tools)
+    if coder and requested_tools is not None:
+        schemas = [t for t in schemas if t["function"]["name"] in requested_tools]
+    if prev is not None:
+        # 续问不超过上次实际工具集（独立冻结上限）。
+        frozen = getattr(prev, "tool_scope", None)
+        if isinstance(frozen, (set, frozenset)):
+            prev_scope = frozenset(frozen)
+            schemas = [t for t in schemas if t["function"]["name"] in prev_scope]
+        elif not coder:
+            schemas = []
 
     if parent_scope is not None:
         # 子代理不能比受限父级看到更多工具（也不吃父级白名单之外的子代理默认集）。
         schemas = [t for t in schemas if t["function"]["name"] in parent_scope]
-    sub_ctx.allowed_tools = frozenset(t["function"]["name"] for t in schemas)
+    scope_now = frozenset(t["function"]["name"] for t in schemas)
+    sub_ctx.allowed_tools = scope_now
     sub_ctx.live_tools = list(schemas)
+    if not coder:
+        sub_ctx.tool_scope = scope_now
+        job.tool_scope = scope_now
+        sub_ctx.legacy_allow_undeclared_root = bool(legacy)
 
     def go() -> str:
         out = agent_loop.run_turn(provider, sub_ctx, sub_messages, max_steps=max_steps,
@@ -1670,11 +1790,6 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
         job.done.set()
     head = "【子 agent 结论】" if role.name == subagents.DEFAULT_ROLE else f"【子 agent · {role.name}】"
     return f"{head}（{job.id}，接着追问传 continue_id）\n" + (job.result or "（无结论）")
-
-
-#: 连着工作台时，每个子 agent 角色额外拿到的只读工具
-_SUBAGENT_OPS = frozenset({"klieop_ops_list_tools", "klieop_ops_call_tool", "klieop_ops_read_result",
-                           "mcp_list_tools", "mcp_call_tool"})
 
 
 _DISPATCH["dispatch_subagent"] = t_dispatch_subagent

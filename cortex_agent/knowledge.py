@@ -1376,7 +1376,9 @@ def _ensure_evidence_standard(query: str, hits: list[dict[str, Any]],
     return hits[: max(0, requested - 1)] + [guard]
 
 
-def evidence_context(query: str, limit: int = 4, max_chars: int = 2600) -> dict[str, Any]:
+def evidence_context(
+    query: str, limit: int = 4, max_chars: int = 2600, *, read_only: bool = False
+) -> dict[str, Any]:
     """Return ranked evidence, stable citation keys and a prompt-ready context block."""
     decision = retrieval_decision(query)
     if not decision["should_retrieve"]:
@@ -1385,7 +1387,9 @@ def evidence_context(query: str, limit: int = 4, max_chars: int = 2600) -> dict[
             "freshness_review_required": False,
         }
     requested = max(1, min(int(limit or 4), 10))
-    hits = _fused_candidates(query, limit=min(50, requested * 3))
+    # 只读改用词法检索，避免触发向量索引重建或缓存。
+    select_candidates = search if read_only else _fused_candidates
+    hits = select_candidates(query, limit=min(50, requested * 3))
     algorithm_question = any(term in str(query or "").lower() for term in ("算法", "algorithm", "流量池", "权重", "自然排名", "organic rank"))
     query_low = str(query or "").lower()
     query_markets = _query_markets(query_low)
@@ -1573,7 +1577,8 @@ def evidence_context(query: str, limit: int = 4, max_chars: int = 2600) -> dict[
         ]
         citations = [pair[0] for pair in visible_pairs]
         hits = [pair[1] for pair in visible_pairs]
-    _record_retrieval(query, gap_hits, decision)
+    if not read_only:
+        _record_retrieval(query, gap_hits, decision)
     return {
         **decision,
         "text": text,

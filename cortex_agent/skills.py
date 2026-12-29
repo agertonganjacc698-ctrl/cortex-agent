@@ -934,8 +934,12 @@ def context_for_query(query: str, limit: int = 2, max_chars: int = 1800) -> tupl
     return _ContextResult(text, ids, entries, max_chars)
 
 
-def render_search(query: str, limit: int = 8) -> str:
-    hits = search(query, limit=limit)
+def render_search(query: str, limit: int = 8, *, read_only: bool = False) -> str:
+    # 只读使用词法检索，避免技能语义检索写入 memory.db。
+    if read_only:
+        hits = search(query, limit=limit, semantic=False)
+    else:
+        hits = search(query, limit=limit)
     if not hits:
         return "（无匹配 skill）"
     lines = []

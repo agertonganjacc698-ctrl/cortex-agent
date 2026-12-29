@@ -16,12 +16,13 @@ def test_builtin_roles_cover_the_roadmap_split():
             "listing_auditor", "ads_reviewer", "knowledge_auditor"} <= names
 
 
-def test_default_role_keeps_the_old_behaviour():
+def test_default_role_keeps_the_old_behaviour(legacy_tools_a072b80):
     """不传 role 时行为必须和加这套东西之前一样：只读全集。"""
-    role = subagents.get_role("")
+    role = subagents.Role(name="researcher", description="旧默认", system="旧默认", tools=())
     assert role.name == subagents.DEFAULT_ROLE
     assert role.tools == ()
-    assert len(subagents.tools_for(role, _readonly())) == len(_readonly())
+    assert len(legacy_tools_a072b80(role, _readonly())) == len(_readonly())
+    assert subagents.get_role("").name == subagents.DEFAULT_ROLE
 
 
 def test_an_unknown_role_falls_back_instead_of_failing():
@@ -56,10 +57,21 @@ def test_no_role_can_ever_recurse():
         assert "dispatch_subagent" not in got, role.name
 
 
+def _legacy_tools_a072b80(role, readonly_schemas):
+    allowed = set(role.tools) & {
+        schema["function"]["name"] for schema in readonly_schemas
+    }
+    picked = [
+        schema for schema in readonly_schemas
+        if schema["function"]["name"] in allowed
+    ]
+    return picked if picked else list(readonly_schemas)
+
+
 @pytest.fixture
 def legacy_tools_a072b80():
-    """上一兼容实装仍将无交集回退到只读全集。"""
-    return subagents.tools_for
+    """冻结旧选择器：交集为空时回退到只读全集。"""
+    return _legacy_tools_a072b80
 
 
 def test_a_role_that_narrows_to_nothing_falls_back_to_everything(legacy_tools_a072b80):
@@ -166,22 +178,18 @@ def test_dispatch_without_a_role_is_unchanged(cortex_home, monkeypatch):
     assert seen["max_steps"] == 12
 
 
-# T17 只验证目标契约。SC17 切换时再接实装，当前 Role.tools 不能区分缺省与显式空集。
 @pytest.fixture
 def target_tools():
-    """固定纯读能力样本。每单先验授权，再按可选请求收窄。"""
-    capabilities = {
-        "researcher": {"read_file", "knowledge_search"},
-        "data_analyst": {"read_file", "knowledge_search"},
-        "listing_auditor": {"read_file", "knowledge_search"},
-        "ads_reviewer": {"read_file", "knowledge_search"},
-        "knowledge_auditor": {"knowledge_search", "skill_search"},
-        "code_explorer": {"grep", "code_search"},
-    }
-
+    """接实装：先按父级授权筛只读样本，再按角色与请求收窄。"""
     def discover(role, granted, requested=None):
-        allowed = capabilities[role] & granted
-        return allowed if requested is None else allowed & requested
+        schemas = [
+            schema for schema in _readonly()
+            if schema["function"]["name"] in granted
+        ]
+        tools = subagents.tools_for(
+            subagents.get_role(role), schemas, requested=requested
+        )
+        return {schema["function"]["name"] for schema in tools}
 
     return discover
 
@@ -231,6 +239,199 @@ def test_target_detects_leak_and_missing_tool(target_tools, mutated_role, case):
 
 
 _IMPLICIT_WRITES = {"run_patrol", "propose_actions"}
+
+
+def test_roles_with_empty_or_unknown_tools_select_nothing():
+    readonly = _readonly()
+    assert readonly
+    rogue = subagents.Role(name="rogue", description="x", system="y", tools=())
+    missing = subagents.Role(
+        name="rogue", description="x", system="y", tools=("并不存在的工具",)
+    )
+    assert subagents.tools_for(rogue, readonly, requested=None) == []
+    assert subagents.tools_for(missing, readonly, requested=None) == []
+
+
+def _agent_doc(name, tools_line=""):
+    return (
+        f"---\nname: {name}\ndescription: 自定义角色\nsystem: 自定义角色提示\n"
+        f"{tools_line}---\n自定义角色提示\n"
+    )
+
+
+def _custom_tool_names(name, granted=None):
+    role = subagents.get_role(name)
+    assert role.source == "user"
+    schemas = _readonly()
+    if granted is not None:
+        schemas = [
+            schema for schema in schemas
+            if schema["function"]["name"] in granted
+        ]
+    tools = subagents.tools_for(role, schemas, requested=None)
+    return {schema["function"]["name"] for schema in tools}
+
+
+def test_custom_role_default_tools_can_read(cortex_home):
+    _write_agent(cortex_home, "custom_default", _agent_doc("custom_default"))
+    assert "read_file" in _custom_tool_names("custom_default")
+
+
+@pytest.mark.parametrize("tools_line", [
+    "tools: []\n",
+    "tools: null\n",
+    "tools: read_file\n",
+])
+def test_custom_role_empty_or_invalid_tools_select_nothing(cortex_home, tools_line):
+    name = "custom_empty"
+    _write_agent(cortex_home, name, _agent_doc(name, tools_line))
+    assert _custom_tool_names(name) == set()
+
+
+def test_custom_role_cannot_expand_builtin_tools(cortex_home):
+    name = "researcher"
+    _write_agent(cortex_home, name, _agent_doc(name, "tools: [read_file, grep]\n"))
+    assert _custom_tool_names(name, {"read_file", "grep"}) == {"read_file"}
+
+
+class _RecordingProvider:
+    def __init__(self):
+        self.tool_names = set()
+
+    def chat(self, messages, tools=None, **kwargs):
+        self.tool_names = {
+            tool["function"]["name"] for tool in (tools or [])
+        }
+        return {"content": "已核对", "tool_calls": []}
+
+
+_OPERATIONAL_ROLES = (
+    "researcher", "data_analyst", "listing_auditor", "ads_reviewer", "knowledge_auditor",
+)
+_MIXED = frozenset({
+    "read_file", "grep", "code_search", "write_file", "memory_write",
+    "dispatch_subagent",
+}) | _IMPLICIT_WRITES
+_MARKER = "SC17-已落盘标记"
+_FORBIDDEN_CALLS = (
+    ("grep", {"pattern": "SC17"}),
+    ("code_search", {"query": "SC17"}),
+    ("write_file", {"path": "sample.txt", "content": "篡改"}),
+    ("memory_write", {"content": "越权"}),
+    ("dispatch_subagent", {"task": "查证", "role": "researcher"}),
+    ("run_patrol", {}),
+    ("propose_actions", {"actions": []}),
+)
+
+
+def _dispatch_child(tmp_path, role, allowed, *, requested=None, catalog=None):
+    provider = _RecordingProvider()
+    parent = agent_tools.ToolContext(
+        provider=provider, workspace=str(tmp_path), session_id=tmp_path.name,
+        allowed_tools=frozenset(allowed), ops_bridge={"token": "dummy"},
+    )
+    if catalog is not None:
+        parent.trusted_tool_catalog = frozenset(catalog)
+    args = {"task": "查证", "role": role}
+    if requested is not None:
+        args["tools"] = list(requested)
+    out = agent_tools.dispatch("dispatch_subagent", args, parent)
+    assert out.endswith("已核对")
+    from cortex_agent import bg_agents
+    child = bg_agents.get(out.split("（")[1].split("，")[0], parent.session_id).ctx
+    live_names = {t["function"]["name"] for t in child.live_tools}
+    assert provider.tool_names == live_names == set(child.allowed_tools)
+    assert child.plan_mode is True
+    assert child.ops_readonly is True
+    return child
+
+
+@pytest.mark.parametrize("role", _OPERATIONAL_ROLES)
+def test_dispatch_operational_roles_only_read_file(tmp_path, cortex_home, role):
+    sample = tmp_path / "sample.txt"
+    sample.write_text(_MARKER, encoding="utf-8")
+    child = _dispatch_child(tmp_path, role, _MIXED)
+    assert set(child.allowed_tools) == {"read_file"}
+    result = agent_tools.dispatch_result("read_file", {"path": "sample.txt"}, child)
+    assert result.ok is True
+    assert _MARKER in result.text
+    for tool, args in _FORBIDDEN_CALLS:
+        assert agent_tools.dispatch_result(tool, args, child).ok is False, tool
+    assert sample.read_text(encoding="utf-8") == _MARKER
+
+
+def test_dispatch_code_explorer_single_grep_grant(tmp_path, cortex_home):
+    allowed = frozenset({"dispatch_subagent", "grep"})
+    child = _dispatch_child(tmp_path, "code_explorer", allowed)
+    assert set(child.allowed_tools) == {"grep"}
+
+
+@pytest.mark.parametrize(("allowed", "catalog", "requested"), [
+    (_MIXED - {"read_file"}, _MIXED, None),
+    (_MIXED, _MIXED - {"read_file"}, None),
+    (frozenset({"dispatch_subagent"}), None, None),
+    (_MIXED, None, []),
+    (frozenset({"dispatch_subagent", "read_file", "mcp_call_tool"}), None, []),
+    (frozenset({"dispatch_subagent", "read_file", "klieop_ops_call_tool"}), None, []),
+])
+def test_dispatch_child_tools_stay_empty(
+    tmp_path, cortex_home, allowed, catalog, requested
+):
+    child = _dispatch_child(
+        tmp_path, "researcher", allowed, requested=requested, catalog=catalog
+    )
+    assert set(child.allowed_tools) == set()
+
+
+_KNOWLEDGE_GRANT = frozenset({"dispatch_subagent", "knowledge_search", "skill_search"})
+
+
+def test_temporary_home_knowledge_skills_are_read_only(tmp_path, cortex_home):
+    log_path = cortex_home / "knowledge" / "retrieval_log.jsonl"
+    memory_path = cortex_home / "memory.db"
+
+    def assert_untouched():
+        assert not log_path.exists()
+        assert not memory_path.exists()
+
+    assert_untouched()
+    child = _dispatch_child(tmp_path, "knowledge_auditor", _KNOWLEDGE_GRANT)
+    assert set(child.allowed_tools) == {"knowledge_search", "skill_search"}
+    assert_untouched()
+    hit = agent_tools.dispatch_result(
+        "knowledge_search", {"query": "上架报错 90220", "limit": 2}, child
+    )
+    assert hit.ok is True
+    assert "[K1]" in hit.text
+    assert child.knowledge_citations[0]["key"] == "K1"
+    assert_untouched()
+    skill = agent_tools.dispatch_result(
+        "skill_search", {"query": "否定关键词", "limit": 5}, child
+    )
+    assert skill.ok is True
+    assert "amazon.negative_keyword_guard" in skill.text
+    assert_untouched()
+
+    main = agent_tools.ToolContext()
+    main_hit = agent_tools.dispatch_result(
+        "knowledge_search", {"query": "上架报错 90220", "limit": 2}, main
+    )
+    assert main_hit.ok is True
+    import json
+    last = json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert last["query"] == "上架报错 90220"
+
+
+def test_readonly_knowledge_search_does_not_initialize_index_db(tmp_path, cortex_home):
+    index = cortex_home / "retrieval" / "index.db"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    index.write_bytes(b"")
+    child = _dispatch_child(tmp_path, "knowledge_auditor", _KNOWLEDGE_GRANT)
+    result = agent_tools.dispatch_result(
+        "knowledge_search", {"query": "亚马逊 QZ14077", "limit": 2}, child
+    )
+    assert result.ok is True
+    assert index.read_bytes() == b""
 
 
 @pytest.mark.parametrize("name", sorted(_IMPLICIT_WRITES))
