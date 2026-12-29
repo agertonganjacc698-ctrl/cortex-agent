@@ -215,7 +215,7 @@ def _seed_scoped_stores(cortex_home):
 
 
 def test_scoped_admin_list_get_and_pending_confirm_isolated(cortex_home):
-    from cortex_agent import memory_store, service
+    from cortex_agent import service
     _, memory_store = _seed_scoped_stores(cortex_home)
     a_scope = "账号甲/店铺甲"
     b_scope = "账号乙/店铺乙"
