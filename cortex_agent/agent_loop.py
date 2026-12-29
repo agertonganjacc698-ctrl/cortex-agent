@@ -1361,6 +1361,8 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
     # 立约要在第一次模型调用之前：及格线是这一轮的输入，不是收尾时才补的说明。
     _prepare_goal(ctx, status, provider, narrate)
     _inject_goal_note(ctx, messages)
+    turn_anchor = context.turn_anchor(ctx, messages)
+    request_state = None
     guard = _new_loop_guard()
     silent_steps = 0                 # 连着多少步只干活没说话（见 _nudge_progress_narration）
     _ceiling = _goal_ceiling(ctx, max_steps)
@@ -1373,9 +1375,16 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
             turn_budget.mark_ceiling()
         if (getattr(ctx, "cancel_check", None) or (lambda: False))():
             raise KeyboardInterrupt
-        _maybe_compact(messages, provider, step_idx, narrate, ctx, status)
+        if status is not None and not status.compact_warned:
+            warn = context.compact_unfit_warning(messages, getattr(ctx, "live_tools", None))
+            if warn:
+                status.compact_warned = True
+                narrate(ui.message("warn", warn))
+        request_messages, request_tools, request_state = context.prepare_request(
+            ctx, messages, getattr(ctx, "live_tools", None) or [], step_idx=step_idx,
+            anchor=turn_anchor, prev_state=request_state)
         status.before_model_step(step_idx, narrate)
-        msg = provider.chat(messages, tools=tool_schemas)
+        msg = provider.chat(request_messages, tools=request_tools)
         turn_budget.add_cost(_step_cost(provider, msg.get("usage") or {}))
         tool_calls = msg.get("tool_calls") or []
         if not tool_calls:
@@ -1408,6 +1417,7 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
             else:
                 messages[-1]["content"] = content
             return content
+        context.guard_step_dispatch(ctx, request_state, tool_calls, defer_unallowed=True)
         _append_tool_call_msg(messages, None if status.wrote_code else msg.get("content"), tool_calls)
         _dispatch_tool_calls(ctx, messages, status, tool_calls, step_idx, max_steps, narrate,
                              guard=guard)
@@ -1562,6 +1572,8 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
                         behavioral_task=bool(getattr(ctx, "behavioral_task", False)))
     _prepare_goal(ctx, status, provider, narrate, emit)
     _inject_goal_note(ctx, messages)
+    turn_anchor = context.turn_anchor(ctx, messages)
+    request_state = None
     guard = _new_loop_guard()
     silent_steps = 0                 # 连着多少步只干活没说话（见 _nudge_progress_narration）
     _ceiling = _goal_ceiling(ctx, max_steps)
@@ -1577,7 +1589,14 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             turn_budget.mark_ceiling()
         if cancel_check() or (status.wrote_code and ctx.cancel_check and ctx.cancel_check()):
             raise KeyboardInterrupt
-        _maybe_compact(messages, provider, step_idx, narrate, ctx, status)
+        if status is not None and not status.compact_warned:
+            warn = context.compact_unfit_warning(messages, getattr(ctx, "live_tools", None))
+            if warn:
+                status.compact_warned = True
+                narrate(ui.message("warn", warn))
+        request_messages, request_tools, request_state = context.prepare_request(
+            ctx, messages, getattr(ctx, "live_tools", None) or [], step_idx=step_idx,
+            anchor=turn_anchor, prev_state=request_state)
         status.before_model_step(step_idx, narrate)
         final = {"content": "", "tool_calls": [], "usage": {}}
         printed_any = False
@@ -1592,7 +1611,7 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             or (defer_citation_text and bool(getattr(ctx, "knowledge_citations", [])))
         )
         llm_started = time.monotonic()
-        for ev in provider.stream_chat(messages, tools=tool_schemas):
+        for ev in provider.stream_chat(request_messages, tools=request_tools):
             if cancel_check():
                 raise KeyboardInterrupt
             if ev["type"] == "text":
@@ -1685,6 +1704,7 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             getattr(ctx, "session_id", ""), preamble, tool_calls))
         # 这一步的正文是"工具前的开场白"。它不是答案，等下一稿开始时该让位。
         superseded_by = "tool_call"
+        context.guard_step_dispatch(ctx, request_state, tool_calls, defer_unallowed=True)
         _append_tool_call_msg(messages, preamble, tool_calls)
         _dispatch_tool_calls(ctx, messages, status, tool_calls, step_idx, max_steps, narrate,
                              emit=emit, guard=guard)

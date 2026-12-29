@@ -364,6 +364,802 @@ def _tool_tokens(tools: Optional[list]) -> int:
         return 0
 
 
+def _msg_text(m):
+    if not isinstance(m, dict):
+        return m if isinstance(m, str) else ""
+    c = m.get("content")
+    return (
+        "\n".join(str(b.get("text") or "") for b in c if isinstance(b, dict))
+        if isinstance(c, list)
+        else ("" if c is None else str(c))
+    )
+
+
+def _msg_full(m):
+    t = _msg_text(m)
+    for tc in (m.get("tool_calls") or []) if isinstance(m, dict) else []:
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        if isinstance(fn, dict):
+            t += "\n%s\n%s" % (fn.get("name") or "", fn.get("arguments") or "")
+    return t
+
+
+def _has_pending(text):
+    return bool(text) and (
+        bool(re.search(r"""write_state["']?\s*[:=：]\s*["']?(unknown|written_unsettled)\b""", text, re.I))
+        or any(
+            k in text
+            for k in ("intent_id", "idempotency_key", "requires_recheck", "禁止重发", "回查")
+        )
+        or ("executor" in text and "_pending" in text)
+        or "executor._pending" in text
+    )
+
+
+def _pending_pos(text):
+    found = []
+    mt = re.search(
+        r"""write_state["']?\s*[:=：]\s*["']?(?:unknown|written_unsettled)\b""",
+        text,
+        re.I,
+    )
+    if mt:
+        found.append(mt.start())
+    for k in (
+        "intent_id",
+        "idempotency_key",
+        "requires_recheck",
+        "禁止重发",
+        "回查",
+        "_pending",
+    ):
+        pos = text.find(k)
+        if pos >= 0:
+            found.append(pos)
+    return min(found) if found else 0
+
+
+def _pending_line_start(text, pos):
+    line_start = text.rfind("\n", 0, pos) + 1
+    brace = text.rfind("{", line_start, pos)
+    cur = line_start
+    for _ in range(8):
+        if cur <= 0:
+            break
+        end = cur - 1
+        prev = text.rfind("\n", 0, end) + 1
+        line = text[prev:end].strip()
+        if (
+            not line
+            or len(line) > 240
+            or line.startswith("```")
+            or all(ch in "-=_*~—#" for ch in line)
+            or not (
+                re.match(
+                    r"""^\s*(?:[-*]\s*)?(?:\d+\s*[:\t|]\s*)?"""
+                    r"""["']?[\w\u4e00-\u9fff.-]+["']?\s*[:=：]""",
+                    line,
+                )
+                or line.startswith(("{", "["))
+            )
+        ):
+            break
+        cur = prev
+    if cur < line_start:
+        return cur
+    return brace if brace >= 0 else cur
+
+
+def _pending_json_starts(text):
+    dec = json.JSONDecoder()
+    starts = []
+    for mt in re.finditer(r"\{", text):
+        sub = text[mt.start() :]
+        try:
+            _, end = dec.raw_decode(sub)
+        except ValueError:
+            continue
+        if _has_pending(sub[:end]):
+            starts.append(mt.start())
+    return starts
+
+
+def _pending_tail(text):
+    if not _has_pending(text):
+        return 0
+    first = _pending_pos(text)
+    start = _pending_line_start(text, first)
+    for js in _pending_json_starts(text):
+        if js <= first and first - js <= 4000:
+            if js < start:
+                start = js
+            break
+    return max(0, start)
+
+
+def _tool_name(schema):
+    fn = schema.get("function") if isinstance(schema, dict) else None
+    return (
+        str((fn or {}).get("name") or "")
+        if isinstance(fn, dict)
+        else (str(schema.get("name") or "") if isinstance(schema, dict) else "")
+    )
+
+
+def _norm_set(v):
+    if isinstance(v, str):
+        return {v}
+    return {str(x) for x in v} if v else set()
+
+
+def _duty_maps():
+    from .agent_tools import STEP_CAPABILITY_SPECS
+
+    t2d, d2t = {}, {}
+    for d, s in (STEP_CAPABILITY_SPECS or {}).items():
+        if isinstance(s, dict) and s.get("tool"):
+            t, d = str(s["tool"]), str(d)
+            t2d[d], d2t[t] = t, d
+    return t2d, d2t
+
+
+def hard_request_limit():
+    vals = [x for x in (int(hard_ceiling()), max(1, int(current_window() * 0.88))) if x > 0]
+    return min(vals) if vals else 2000
+
+
+def _first_user_index(ctx, messages):
+    p = getattr(ctx, "persisted_user_message", None)
+    text = _msg_text(p) if isinstance(p, dict) else (p if isinstance(p, str) else "")
+    for want in (True, False):
+        for i in range(len(messages) - 1, -1, -1):
+            m = messages[i]
+            if isinstance(m, dict) and m.get("role") == "user" and (not want or (text and text in _msg_text(m))):
+                return i
+    return len(messages)
+
+
+def turn_anchor(ctx, messages):
+    return (_first_user_index(ctx, messages), len(messages))
+
+
+def _parse_result(text):
+    if not isinstance(text, str):
+        return None
+    d = {"fields": []}
+    for line in text.splitlines():
+        mt = re.match(r"^\s*([A-Za-z_]+)\s*:\s*(.*)$", line)
+        if not mt:
+            continue
+        k, v = mt.group(1).lower(), mt.group(2).strip()
+        if k == "field":
+            d["fields"].append(v)
+        elif k in ("source", "window", "version", "ref", "sku", "status"):
+            ms = re.match(r"(ok|empty|failed|unqueried)(?:\b|\s|（|\()", v, re.I) if k == "status" else None
+            d[k] = ms.group(1).lower() if ms else v
+    return d if d.get("status") in ("ok", "empty", "failed", "unqueried") else None
+
+
+def _result_check(ctx, duty, parsed):
+    s = getattr(ctx, "step_sources", None)
+    proj = s.get(duty) if isinstance(s, dict) else None
+    proj = proj if isinstance(proj, dict) else {}
+    sku = str(getattr(ctx, "step_sku", "") or "")
+    if not parsed.get("sku") or (sku and str(parsed["sku"]).strip() != sku):
+        return "mismatch"
+    for k in ("source", "window", "version", "ref"):
+        exp, got = proj.get(k), parsed.get(k)
+        if exp not in (None, "") and got in (None, ""):
+            return "invalid"
+        if exp not in (None, "") and str(got).strip() != str(exp).strip():
+            return "mismatch"
+    return "ok" if parsed.get("version") else "invalid"
+
+
+def _step_snapshot(ctx):
+    from copy import deepcopy
+
+    keys = "step_mode step_authorized step_scope authorized_scope step_marketplace step_sku step_auth_version step_roles step_selected step_needs step_catalog_duties step_mounted allowed_tools step_use_tools step_sources step_max_steps session_id turn_id task_id".split()
+    return {k: deepcopy(getattr(ctx, k, None)) for k in keys}
+
+
+def _identity_ok(ctx):
+    from .agent_tools import _step_identity_ok
+
+    return bool(_step_identity_ok(ctx))
+
+
+def _llm_error(message):
+    from .providers import LLMError
+
+    return LLMError(message)
+
+
+def _prompt_block(ctx, roles, selected, needs, catalog, mounted, sources, use_tools):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from .service import _step_prompt_block
+
+    c = dict(
+        step_authorized=bool(getattr(ctx, "step_authorized", False)),
+        step_scope=getattr(ctx, "step_scope", None),
+        step_marketplace=getattr(ctx, "step_marketplace", None),
+        step_sku=getattr(ctx, "step_sku", None),
+        step_auth_version=getattr(ctx, "step_auth_version", None),
+        step_roles=set(roles),
+        step_selected=set(selected),
+        step_needs=set(needs),
+        step_catalog_duties=set(catalog),
+        step_mounted=set(mounted),
+        step_max_steps=getattr(ctx, "step_max_steps", 0),
+        step_use_tools=bool(use_tools),
+        step_sources=deepcopy(sources),
+    )
+    block = _step_prompt_block(SimpleNamespace(**c))
+    return block if isinstance(block, str) else ""
+
+
+def _split_user(ctx, message):
+    content, marker = _msg_text(message), "[本步状态 / 预算]"
+    p = getattr(ctx, "persisted_user_message", None)
+    ptext = _msg_text(p) if isinstance(p, dict) else (p if isinstance(p, str) else "")
+    if ptext and content.startswith(ptext):
+        rest = content[len(ptext) :]
+        cut = rest.find(marker)
+        return (ptext + rest[:cut].rstrip("\n"), rest[cut:]) if cut >= 0 else (content, "")
+    pos = content.find(marker)
+    return (content[:pos].rstrip("\n"), content[pos:]) if pos >= 0 else (content, "")
+
+
+def _old_pending_keep(messages, user_idx):
+    keep, tids = set(), {}
+    for i in range(min(user_idx, len(messages))):
+        m = messages[i]
+        if not isinstance(m, dict) or m.get("role") == "system" or not _has_pending(_msg_full(m)):
+            continue
+        keep.add(i)
+        if m.get("role") != "tool":
+            continue
+        tid = str(m.get("tool_call_id") or "")
+        for j in range(i - 1, -1, -1):
+            am = messages[j]
+            if (
+                isinstance(am, dict)
+                and am.get("role") == "assistant"
+                and any(isinstance(tc, dict) and str(tc.get("id") or "") == tid for tc in am.get("tool_calls") or [])
+            ):
+                keep.add(j)
+                tids.setdefault(j, set()).add(tid)
+                break
+    return keep, tids
+
+
+def _old_pending_copy(m, tids):
+    from copy import deepcopy
+
+    n, pending = deepcopy(m), _has_pending(_msg_text(m))
+    if n.get("role") == "assistant" and n.get("tool_calls"):
+        kept = [tc for tc in n.get("tool_calls") or [] if isinstance(tc, dict) and str(tc.get("id") or "") in tids]
+        if kept:
+            n["tool_calls"] = kept
+            n["content"] = None if not pending else n.get("content")
+            return n
+        if pending:
+            n.pop("tool_calls", None)
+            return n
+        return None
+    return n
+
+
+def _step_clean(ctx, messages, user_idx, feedback_start, effective, info, keep_idx, keep_tids):
+    from copy import deepcopy
+
+    t2d, d2t = info["tool_by_duty"], info["duty_by_tool"]
+    eff_tools = {t2d[d] for d in effective} & info["mounted"] & info["allowed"]
+    calls = {}
+    for i, m in enumerate(messages):
+        if i < user_idx or not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        for tc in m.get("tool_calls") or []:
+            if isinstance(tc, dict):
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                name = str(fn.get("name") or tc.get("name") or "")
+                calls[str(tc.get("id") or "")] = (i, name, d2t.get(name))
+    valid, completed = set(), set()
+    for i, m in enumerate(messages):
+        if i < feedback_start or i < user_idx or not isinstance(m, dict) or m.get("role") != "tool":
+            continue
+        tid = str(m.get("tool_call_id") or "")
+        meta = calls.get(tid)
+        parsed = _parse_result(_msg_text(m)) if meta and meta[2] and meta[1] in eff_tools else None
+        if not parsed:
+            continue
+        chk = _result_check(ctx, meta[2], parsed)
+        if chk == "mismatch":
+            raise _llm_error("步骤来源版本或店铺/SKU 已变化，停止。")
+        if chk == "ok":
+            valid.add(tid)
+            completed.add(meta[2]) if parsed["status"] in ("ok", "empty") else None
+    out, user_pos = [], None
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict):
+            continue
+        role, pending = m.get("role"), _has_pending(_msg_text(m))
+        if role == "system" or (role == "user" and i > user_idx):
+            out.append(deepcopy(m))
+        elif i < user_idx:
+            n = _old_pending_copy(m, keep_tids.get(i, set())) if i in keep_idx else None
+            if n is not None:
+                out.append(n)
+        elif i == user_idx and role == "user":
+            user_pos = len(out)
+            out.append(deepcopy(m))
+        elif role == "assistant" and m.get("tool_calls"):
+            kept = [
+                deepcopy(tc)
+                for tc in m.get("tool_calls") or []
+                if isinstance(tc, dict) and str(tc.get("id") or "") in valid
+            ]
+            n = deepcopy(m)
+            if kept:
+                n["tool_calls"] = kept
+                n["content"] = None if not pending else n.get("content")
+                out.append(n)
+            elif pending:
+                n.pop("tool_calls", None)
+                out.append(n)
+        elif role == "assistant" and pending:
+            out.append(deepcopy(m))
+        elif role == "tool" and (i in keep_idx or (str(m.get("tool_call_id") or "") in valid and i >= feedback_start)):
+            out.append(deepcopy(m))
+    return out, completed, user_pos
+
+
+def _invalid_step_messages(ctx, messages, user_idx, keep_idx, keep_tids):
+    from copy import deepcopy
+
+    out = []
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "system":
+            out.append(deepcopy(m))
+        elif i < user_idx:
+            n = _old_pending_copy(m, keep_tids.get(i, set())) if i in keep_idx else None
+            if n is not None:
+                out.append(n)
+        elif role == "user":
+            n = deepcopy(m)
+            if i == user_idx:
+                n["content"] = _split_user(ctx, m)[0]
+            out.append(n)
+    return out
+
+
+def _step_tool_schemas(names, base_tools):
+    if not names:
+        return []
+    from copy import deepcopy
+    from .agent_tools import step_tool_schemas
+
+    schemas = deepcopy(list(step_tool_schemas(set(names))))
+    order = {_tool_name(s): i for i, s in enumerate(base_tools)}
+    schemas.sort(key=lambda s: order.get(_tool_name(s), len(order)))
+    return schemas
+
+
+def _protected_msg(m, i, user_idx, step_mode):
+    if not isinstance(m, dict):
+        return True
+    role, txt = m.get("role"), _msg_full(m)
+    if role == "system" or (role == "user" and (step_mode or i >= user_idx)):
+        return True
+    return bool(
+        _has_pending(txt)
+        or any(
+            k in txt
+            for k in ("±20%", "硬闸", "系统安全", "只读", "审批", "取消", "read_only", "readonly", "approval", "cancel")
+        )
+        or (re.search(r"(?im)^\s*source\s*:", txt) and re.search(r"(?im)^\s*(status|window|version|ref|sku)\s*:", txt))
+    )
+
+
+def _tool_essential(schema):
+    name, text = _tool_name(schema).lower(), json.dumps(schema, ensure_ascii=False).lower()
+    return (
+        any(k in name for k in ("approval", "approve", "cancel", "read_only", "readonly"))
+        or ("取消" in text or "cancel" in text)
+        or (
+            ("只读" in text or "read_only" in text or "readonly" in text)
+            and ("审批" in text or "approval" in text or "approve" in text)
+        )
+    )
+
+
+def _trim_budget(ctx, messages, tools, step_mode, user_idx):
+    from copy import deepcopy
+
+    msgs, tool_list = deepcopy(messages), deepcopy(tools)
+    hard = hard_request_limit()
+    total = estimate_tokens(msgs) + _tool_tokens(tool_list)
+    target = hard
+    if total <= hard and should_compact_midturn(total):
+        soft = compact_threshold()
+        if 0 < soft < hard and total > soft:
+            target = soft
+    protected = {i for i, m in enumerate(msgs) if _protected_msg(m, i, user_idx, step_mode)}
+    turns, i = [], 0
+    while i < len(msgs):
+        m, unit, j = msgs[i], [i], i + 1
+        if isinstance(m, dict) and m.get("role") == "user":
+            while j < len(msgs) and not (
+                isinstance(msgs[j], dict) and msgs[j].get("role") in ("user", "system")
+            ):
+                unit.append(j)
+                j += 1
+        elif isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls"):
+            while j < len(msgs) and isinstance(msgs[j], dict) and msgs[j].get("role") == "tool":
+                unit.append(j)
+                j += 1
+        turns.append(unit)
+        i = j
+    guarded = {k for unit in turns if any(k in protected for k in unit) for k in unit}
+    pieces, i = [], 0
+    while i < len(msgs):
+        m, unit, j = msgs[i], [i], i + 1
+        if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls"):
+            while j < len(msgs) and isinstance(msgs[j], dict) and msgs[j].get("role") == "tool":
+                unit.append(j)
+                j += 1
+        pieces.append(unit)
+        i = j
+    idx_tok = {k: estimate_tokens([msgs[k]]) for k in range(len(msgs))}
+    removed = set()
+
+    def take(unit):
+        nonlocal total
+        fresh = [k for k in unit if k not in removed]
+        if not fresh:
+            return
+        removed.update(fresh)
+        total = max(0, total - sum(idx_tok[k] for k in fresh))
+
+    ex_re = re.compile(r"可选示例|示例(?:数据|回答|对话)?|例如|比如|for example|\bexample\b", re.I)
+    for unit in pieces:
+        if total <= target:
+            break
+        if any(k in guarded for k in unit):
+            continue
+        if any(isinstance(msgs[k], dict) and msgs[k].get("role") == "user" for k in unit):
+            continue
+        if ex_re.search("\n".join(_msg_full(msgs[k]) for k in unit)):
+            take(unit)
+    for unit in turns:
+        if total <= target:
+            break
+        if any(k in guarded for k in unit) or not all(k < user_idx for k in unit):
+            continue
+        take(unit)
+    alive = [k for k in range(len(msgs)) if k not in removed]
+    total = estimate_tokens([msgs[k] for k in alive]) + _tool_tokens(tool_list)
+    suffix = "…[按预算省略]"
+    for k in alive:
+        if total <= target:
+            break
+        m = msgs[k]
+        if not isinstance(m, dict) or not isinstance(m.get("content"), str):
+            continue
+        if m.get("role") == "system" or (m.get("role") == "user" and (step_mode or k >= user_idx)):
+            continue
+        content = m["content"]
+        if _has_pending(content):
+            tail = _pending_tail(content)
+            if tail > 0 and not _protected_msg(
+                {"role": "assistant", "content": content[:tail]}, k, user_idx, step_mode
+            ):
+                before = estimate_tokens([m])
+                m["content"] = content[tail:]
+                total -= before - estimate_tokens([m])
+    for cap in (240, 80):
+        if total <= target:
+            break
+        for k in alive:
+            if total <= target:
+                break
+            if k in protected:
+                continue
+            m = msgs[k]
+            if not isinstance(m, dict) or not isinstance(m.get("content"), str):
+                continue
+            role, content = m.get("role"), m["content"]
+            if role == "system" or (role == "user" and (step_mode or k >= user_idx)):
+                continue
+            if _has_pending(content) or len(content) <= cap:
+                continue
+            use_cap = cap if len(content) > cap + len(suffix) else len(content) - len(suffix) - 1
+            if use_cap <= 0:
+                continue
+            new = content[:use_cap] + suffix
+            if len(new) >= len(content):
+                continue
+            before = estimate_tokens([m])
+            m["content"] = new
+            total -= before - estimate_tokens([m])
+    while total > target and tool_list and not step_mode:
+        cand = [k for k, s in enumerate(tool_list) if not _tool_essential(s)]
+        if not cand:
+            break
+        idx = max(cand, key=lambda x: len(json.dumps(tool_list[x], ensure_ascii=False)))
+        before_tools = _tool_tokens(tool_list)
+        tool_list.pop(idx)
+        total -= before_tools - _tool_tokens(tool_list)
+    out = [msgs[k] for k in alive]
+    if estimate_tokens(out) + _tool_tokens(tool_list) > hard:
+        raise _llm_error("请求超过上下文硬上限，已在调用模型前停止。")
+    return out, tool_list
+
+
+def compact_unfit_warning(messages, tools=None):
+    est = estimate_tokens(messages)
+    total = est + (_tool_tokens(tools) if tools else 0)
+    if not should_compact_midturn(total) or worth_compacting(messages):
+        return None
+    soft, hard = compact_threshold(), hard_request_limit()
+    if not (0 < soft < hard and soft < total <= hard):
+        return None
+    return (
+        f"上下文约 {est} tok 已越过压缩阈值，但可压缩的历史不足 "
+        f"{MIN_COMPACTIBLE_TOKENS} tok —— 占用主要来自 system 提示词与"
+        "工具定义，压缩帮不上忙，本轮跳过。若长期如此，请把 compact_at_tokens "
+        "调到 system 提示词之上（config set compact_at_tokens <n>）。"
+    )
+
+
+def _permission_keys():
+    return ("step_roles", "step_selected", "step_needs", "step_catalog_duties", "step_mounted", "allowed_tools")
+
+
+def _permissions_expanded(prev_snap, snap):
+    for k in _permission_keys():
+        if _norm_set(snap.get(k)) - _norm_set(prev_snap.get(k)):
+            return True
+    if snap.get("step_use_tools") and not prev_snap.get("step_use_tools"):
+        return True
+    prev_src = prev_snap.get("step_sources") if isinstance(prev_snap.get("step_sources"), dict) else {}
+    cur_src = snap.get("step_sources") if isinstance(snap.get("step_sources"), dict) else {}
+    return bool(set(cur_src) - set(prev_src))
+
+
+def _source_changed(prev_snap, snap, duties):
+    prev_src = prev_snap.get("step_sources") if isinstance(prev_snap.get("step_sources"), dict) else {}
+    cur_src = snap.get("step_sources") if isinstance(snap.get("step_sources"), dict) else {}
+    for d in duties:
+        a, b = prev_src.get(d), cur_src.get(d)
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            return True
+        for k in ("source", "window", "version", "ref"):
+            if a.get(k) != b.get(k):
+                return True
+    return False
+
+
+def _effective_ctx(ctx):
+    t2d, d2t = _duty_maps()
+    known = set(t2d)
+
+    def duties(key):
+        return {d for d in _norm_set(getattr(ctx, key, ())) if d in known}
+
+    roles, selected = duties("step_roles"), duties("step_selected")
+    needs, catalog = duties("step_needs"), duties("step_catalog_duties")
+    mounted, allowed = _norm_set(getattr(ctx, "step_mounted", ())), _norm_set(getattr(ctx, "allowed_tools", ()))
+    md = {d2t[n] for n in mounted if n in d2t}
+    ad = {d2t[n] for n in allowed if n in d2t}
+    src = getattr(ctx, "step_sources", None)
+    src_duties = {d for d in src if d in known} if isinstance(src, dict) else set()
+    return roles & selected & needs & catalog & md & ad & src_duties, t2d, mounted, allowed
+
+
+def prepare_request(ctx, messages, tools, step_idx=0, anchor=None, prev_state=None):
+    from copy import deepcopy
+
+    base_tools = list(tools or [])
+    is_step = bool(getattr(ctx, "step_mode", False))
+    if prev_state and bool(prev_state.get("step_mode")) != is_step:
+        raise _llm_error("步骤模式在轮内切换，停止。")
+    uid, fs = (
+        (_first_user_index(ctx, messages), len(messages) if step_idx == 0 else 0)
+        if anchor is None
+        else (int(anchor[0]), int(anchor[1]))
+    )
+    if anchor is None and step_idx != 0:
+        fs = min(len(messages), uid + 1)
+    if not is_step:
+        out, out_tools = _trim_budget(ctx, messages, base_tools, False, uid)
+        return (
+            out,
+            out_tools,
+            {"step_mode": False, "step_idx": step_idx, "allowed_tool_names": {_tool_name(s) for s in out_tools}},
+        )
+    t2d, d2t = _duty_maps()
+    known = set(t2d)
+
+    def duty_set(key, default=None):
+        return _norm_set(getattr(ctx, key, default)) & known
+
+    roles, selected, needs, catalog = [
+        duty_set(k, ()) for k in ("step_roles", "step_selected", "step_needs", "step_catalog_duties")
+    ]
+    mounted, allowed = _norm_set(getattr(ctx, "step_mounted", None)), _norm_set(getattr(ctx, "allowed_tools", None))
+    sources = {
+        d: deepcopy(v)
+        for d, v in (getattr(ctx, "step_sources", None) or {}).items()
+        if d in known and isinstance(v, dict)
+    }
+    md, ad = {d2t[n] for n in mounted if n in d2t}, {d2t[n] for n in allowed if n in d2t}
+    effective = roles & selected & needs & catalog & md & ad & set(sources)
+    info = {"mounted": mounted, "allowed": allowed, "tool_by_duty": t2d, "duty_by_tool": d2t}
+    keep_idx, keep_tids = _old_pending_keep(messages, uid)
+    prior = any(isinstance(m, dict) and m.get("role") in ("assistant", "tool") for m in messages[uid:])
+    snap = _step_snapshot(ctx)
+    if not _identity_ok(ctx):
+        if prior or (prev_state and prev_state.get("step_mode")):
+            raise _llm_error("步骤身份、店铺、授权或版本已变化，停止。")
+        out, out_tools = _trim_budget(
+            ctx, _invalid_step_messages(ctx, messages, uid, keep_idx, keep_tids), [], True, uid
+        )
+        return (
+            out,
+            out_tools,
+            {
+                "step_mode": True,
+                "step_idx": step_idx,
+                "authorized": False,
+                "snapshot": snap,
+                "allowed_tool_names": set(),
+                "effective_duties": (),
+                "source_versions": {},
+            },
+        )
+    if prev_state and prev_state.get("step_mode"):
+        prev_snap = prev_state.get("snapshot") or {}
+        for k in (
+            "step_mode",
+            "step_authorized",
+            "step_scope",
+            "authorized_scope",
+            "step_marketplace",
+            "step_sku",
+            "step_auth_version",
+            "session_id",
+            "turn_id",
+            "task_id",
+        ):
+            if prev_snap.get(k) != snap.get(k):
+                raise _llm_error("步骤身份、店铺、授权或版本已变化，停止。")
+        if _permissions_expanded(prev_snap, snap):
+            raise _llm_error("步骤权限扩大，停止。")
+        if "effective_duties" in prev_state:
+            effective &= set(prev_state.get("effective_duties") or ())
+        if _source_changed(prev_snap, snap, effective):
+            raise _llm_error("来源版本已变化，停止。")
+    if prior and (not roles or not mounted or not allowed):
+        raise _llm_error("步骤授权已撤销，停止。")
+    out, completed, user_pos = _step_clean(ctx, messages, uid, fs, effective, info, keep_idx, keep_tids)
+    if (
+        prev_state
+        and prev_state.get("step_mode")
+        and prev_state.get("effective_duties")
+        and not effective
+        and not set(prev_state.get("effective_duties") or ()) <= completed
+    ):
+        raise _llm_error("步骤授权已撤销，停止。")
+    if prior and not effective and not completed:
+        raise _llm_error("步骤授权已撤销，停止。")
+    available, remaining = {_tool_name(s) for s in base_tools}, effective - completed
+    use_tools = bool(getattr(ctx, "step_use_tools", False))
+    request_names = (
+        set() if not use_tools else ({t2d[d] for d in remaining if d in t2d} & mounted & allowed & available)
+    )
+    out_tools = _step_tool_schemas(request_names, base_tools)
+    if user_pos is not None and isinstance(out[user_pos], dict) and out[user_pos].get("role") == "user":
+        base, _ = _split_user(ctx, out[user_pos])
+        if not selected or not use_tools:
+            block = _prompt_block(ctx, roles, selected, needs, catalog, mounted, sources, use_tools)
+        elif remaining:
+            block = _prompt_block(
+                ctx,
+                remaining,
+                remaining,
+                remaining,
+                remaining,
+                request_names,
+                {d: deepcopy(sources[d]) for d in remaining if d in sources},
+                True,
+            )
+        else:
+            block = _prompt_block(
+                ctx,
+                effective,
+                effective,
+                effective,
+                effective,
+                request_names,
+                {d: deepcopy(sources[d]) for d in effective if d in sources},
+                use_tools,
+            )
+        out[user_pos]["content"] = base + ("\n\n" + block.lstrip("\n") if block.strip() else "")
+    out, out_tools = _trim_budget(ctx, out, out_tools, True, uid)
+    return (
+        out,
+        out_tools,
+        {
+            "step_mode": True,
+            "step_idx": step_idx,
+            "authorized": True,
+            "snapshot": snap,
+            "allowed_tool_names": {_tool_name(s) for s in out_tools},
+            "effective_duties": tuple(sorted(effective)),
+            "source_versions": {d: deepcopy((sources.get(d) or {}).get("version")) for d in effective},
+        },
+    )
+
+
+def guard_step_dispatch(ctx, request_state, tool_calls, defer_unallowed=False):
+    if not request_state or not request_state.get("step_mode") or not tool_calls:
+        return
+    if not getattr(ctx, "step_mode", False):
+        raise _llm_error("步骤模式已关闭，停止工具分派。")
+    prev_snap, snap = request_state.get("snapshot") or {}, _step_snapshot(ctx)
+    for k in (
+        "step_mode",
+        "step_authorized",
+        "step_scope",
+        "authorized_scope",
+        "step_marketplace",
+        "step_sku",
+        "step_auth_version",
+        "session_id",
+        "turn_id",
+        "task_id",
+    ):
+        if prev_snap.get(k) != snap.get(k):
+            raise _llm_error("步骤身份、店铺、授权或版本已变化，停止工具分派。")
+    if _permissions_expanded(prev_snap, snap):
+        raise _llm_error("步骤权限扩大，停止工具分派。")
+    prev_eff = set(request_state.get("effective_duties") or ())
+    if _identity_ok(ctx):
+        cur_eff, t2d, mounted, allowed = _effective_ctx(ctx)
+        if cur_eff - prev_eff:
+            raise _llm_error("步骤权限扩大，停止工具分派。")
+        if _source_changed(prev_snap, snap, cur_eff):
+            raise _llm_error("来源版本已变化，停止工具分派。")
+        cur_tools = (
+            {t2d[d] for d in cur_eff if t2d[d] in mounted and t2d[d] in allowed}
+            if snap.get("step_use_tools")
+            else set()
+        )
+    else:
+        if request_state.get("authorized", True):
+            raise _llm_error("步骤授权已撤销，停止工具分派。")
+        cur_tools = set()
+    allowed_tools, ctx_allowed = (
+        set(request_state.get("allowed_tool_names") or ()),
+        _norm_set(getattr(ctx, "allowed_tools", ())),
+    )
+    for tc in tool_calls:
+        fn = tc.get("function") if isinstance(tc, dict) and isinstance(tc.get("function"), dict) else {}
+        name = str(fn.get("name") or tc.get("name") or "") if isinstance(tc, dict) else ""
+        if name and name in allowed_tools and name in cur_tools:
+            continue
+        if name and name in allowed_tools:
+            raise _llm_error("工具调用已不在本步授权交集内，停止分派。")
+        if defer_unallowed and name and name not in ctx_allowed:
+            continue
+        raise _llm_error("工具调用不在本步授权交集内，停止分派。")
+
+
 def snapshot(messages: list[dict], tools: Optional[list] = None, model: str = "") -> dict:
     """上下文占用快照：{used, window, percent, breakdown{system,tools,messages}, estimated}。
 
