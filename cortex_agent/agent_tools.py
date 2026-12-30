@@ -50,6 +50,7 @@ class ToolContext:
     cancel_check: Any = None
     ops_unattended: bool = False                               # 定时任务：没人在场
     ops_readonly: bool = False                                 # 子 agent / 脚本：板块能力只许读
+    ops_r1_quota: Any = None                                   # 主线显式分配给子任务的 R1 额度（仅内存）
     turn_model: str = ""                                       # 这一轮实际用的模型名
     write_root: str = ""                                       # 只许写这个目录（可写子 agent 的克隆）
     sandbox: str = ""                                          # 强制命令进沙箱：strict / workspace / readonly
@@ -2093,6 +2094,16 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
     role_present = "role" in args
     role = subagents.get_role(prev.role if prev else role_arg)
     is_operator = role.name in operator_names
+    builtin_operator = (
+        role.name in operator_names
+        and subagents.BUILTIN_ROLES.get(role.name) is role
+    )
+    if prev is None:
+        explicit_role = role_arg.strip().lower()
+        if not role_present or explicit_role not in operator_names:
+            builtin_operator = False
+        elif subagents.BUILTIN_ROLES.get(explicit_role) is not role:
+            builtin_operator = False
     operator_bridge = (_filtered_ops_bridge(getattr(ctx, "ops_bridge", None))
                        if is_operator else None)
     if is_operator:
@@ -2258,6 +2269,29 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
         schemas = subagents.tools_for(role, _subagent_schemas(), requested=requested_tools)
     if coder and requested_tools is not None:
         schemas = [t for t in schemas if t["function"]["name"] in requested_tools]
+    parent_has_call_scope = (
+        isinstance(parent_scope, (set, frozenset))
+        and "dispatch_subagent" in parent_scope
+        and "klieop_ops_call_tool" in parent_scope
+    )
+    requested_call_tool = (
+        requested_tools is not None
+        and "klieop_ops_call_tool" in requested_tools
+    )
+    can_attach_ops_call = (
+        not coder
+        and builtin_operator
+        and auth.bridge_present is True
+        and auth.bridge_valid is True
+        and parent_has_call_scope
+        and requested_call_tool
+    )
+    if can_attach_ops_call:
+        if not any(t["function"]["name"] == "klieop_ops_call_tool" for t in schemas):
+            for t in TOOL_SCHEMAS:
+                if t["function"]["name"] == "klieop_ops_call_tool":
+                    schemas.append(t)
+                    break
     if prev is not None:
         # 续问不超过上次实际工具集（独立冻结上限）。
         frozen = getattr(prev, "tool_scope", None)
@@ -2277,6 +2311,15 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
         sub_ctx.tool_scope = scope_now
         job.tool_scope = scope_now
         sub_ctx.legacy_allow_undeclared_root = bool(legacy)
+    sub_ctx._ops_r1_guard = None
+    sub_ctx._ops_r1_history = None
+    if can_attach_ops_call and "klieop_ops_call_tool" in scope_now and not coder:
+        guard = ops_bridge.quota_guard_for_child(ctx, auth)
+        if guard is not None:
+            sub_ctx._ops_r1_guard = guard
+        history = ops_bridge.quota_history_for_child(ctx, auth)
+        if history is not None:
+            sub_ctx._ops_r1_history = history
 
     def go() -> str:
         try:
