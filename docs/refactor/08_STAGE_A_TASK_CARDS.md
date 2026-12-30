@@ -37,7 +37,7 @@ M 卡遵循 [G0](05_EVALS_AND_MIGRATION.md)。先将旧接线正例固定在旧�
 | A05 | `cortex_agent/agent_loop.py`、`cortex_agent/context.py`、`tests/test_midturn_compaction.py` | 同轮按步重选工具、证据与预算，无关历史和跨店标记为零。超限先去可选例子、无关历史、次要全文与非必要工具。保留安全、来源、取消及待回查，仍超限则停止 | G2+G3，拒绝缺约束请求 |
 | A07 | `cortex_agent/agent_tools.py`、`cortex_agent/patrol.py`、`tests/test_plan_mode.py` | 对照 CSV、MCP 临时 CSV 和模拟领星巡检。只读返回结果或明确拒绝。核查 `rule_engine` 创建输出目录、临时文件、记忆和 `shadow.record` 写调用，新增均须为零，旧报告内容与摘要不变。另验获准留档。超出清单先另批子片，见 [A07](../tasks/A07.md) | G3+G4，关隐写路径 |
 | A08 | `cortex_agent/agent_tools.py`、`cortex_agent/action_queue.py`、`tests/test_action_queue.py` | 比较提案前后队列和审计。只读预览不入队，授权入队仅一次，取消和重复调用不新增任务 | G3+G4，停入队并核账 |
-| A06 | `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_parallel.py` | 按需选授权模板，不固定拆解。子任务只收子问题、范围、证据与额度，只回摘要、引用和缺口。并发任务埋不同标记，禁止整段历史转发、横向泄漏或越权回传 | G2+G3，停派发 |
+| A06 | `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py`、`cortex_agent/service.py`、`tests/test_subagent_parallel.py` | 双入口默认单 Agent，仅宿主从 step_context 按需选授权模板，不固定拆解。子任务只收子问题、范围、证据与额度，只回摘要、引用和缺口。并发任务埋不同标记，禁止整段历史转发、横向泄漏或越权回传 | G2+G3，停派发 |
 | M02 | `cortex_agent/guard_level.py`、`cortex_agent/agent_loop.py`、`tests/test_progress_narration.py` | 原第 4 条工具结果含提醒的断言留在旧夹具。目标提示单标来源，不改工具事实或用户原话。分别对照计划、回看和利润题下一步建议，允许反驳与改道。只减冗余，保留用户要求的计划、进度和强制检查 | G0+G3，无法单独开关则只记差异 |
 | M03 | `cortex_agent/agent_tools.py`、`cortex_agent/thinking.py`、`tests/test_thinking.py` | 从可信建任务处标明来源，禁止仅凭静默、缺路由或用户自报识别子任务。旧夹具保留静默模拟正例。对照静默主轮问候与工作题、真实子任务及并发、下一轮的解析和最终请求。尊重显式设置与默认值，未知内部来源保守兼容，子任务与未知来源均不得改写共享主线设置 | G0+G1，保留已验配置 |
 | M04 | `cortex_agent/providers/chain.py`、`tests/test_robustness.py`、`tests/test_thinking.py` | 对照直连、双成员首选与首事件前失败转备，检查实际成员最终参数。支持时传递显式及自适应值，并保持本地默认 high，`auto` 按提供方语义处理（本次 OpenAI 兼容样例省略），未知不伪造支持，已有输出或副作用禁止切换 | G0+G6，缺必需能力即停 |

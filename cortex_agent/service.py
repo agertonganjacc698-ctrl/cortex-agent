@@ -4451,7 +4451,7 @@ def _prepare_step_turn(ctx: ToolContext, message: str, turn_kind: str,
                        step_context: Any, *, use_tools: bool = True,
                        max_steps: int = 0) -> None:
     """只从可信宿主显式步骤建立本步有效边界；失败时保持隔离并零私有目录工具。"""
-    from . import agent_tools
+    from . import agent_tools, subagents
     ctx.step_mode = True
     if not getattr(ctx, "step_public_session_id", ""):
         ctx.step_public_session_id = str(getattr(ctx, "session_id", "") or "")
@@ -4467,6 +4467,7 @@ def _prepare_step_turn(ctx: ToolContext, message: str, turn_kind: str,
     ctx.step_catalog_duties = frozenset()
     ctx.step_mounted = frozenset()
     ctx.step_sources = {}
+    ctx.step_delegations = {}
     ctx.step_max_steps = (
         max_steps if isinstance(max_steps, int)
         and not isinstance(max_steps, bool) and max_steps > 0 else 0
@@ -4524,6 +4525,25 @@ def _prepare_step_turn(ctx: ToolContext, message: str, turn_kind: str,
         return
     selected_effective = duties & selected
     mounted_duties = selected_effective if use_tools else frozenset()
+    delegations_out = {}
+    if "delegations" in step_context:
+        delegations_raw = step_context.get("delegations")
+        if not isinstance(delegations_raw, dict):
+            return
+        for duty_key, delegation_spec in delegations_raw.items():
+            if (not isinstance(duty_key, str)
+                    or duty_key not in agent_tools.STEP_CAPABILITY_SPECS):
+                return
+            if not isinstance(delegation_spec, dict) or set(delegation_spec) != {"role", "max_steps"}:
+                return
+            role = subagents._select_step_operator_role(delegation_spec.get("role"))
+            steps = delegation_spec.get("max_steps")
+            if role is None:
+                return
+            if isinstance(steps, bool) or not isinstance(steps, int) or steps != 1:
+                return
+            if duty_key in mounted_duties:
+                delegations_out[duty_key] = {"role": role.name, "max_steps": 1}
     ctx.step_scope = scope
     ctx.step_marketplace = "DE"
     ctx.step_sku = sku
@@ -4547,6 +4567,7 @@ def _prepare_step_turn(ctx: ToolContext, message: str, turn_kind: str,
         if item is not None:
             projected[duty] = item
     ctx.step_sources = projected
+    ctx.step_delegations = delegations_out
     ctx.step_authorized = True
 
 

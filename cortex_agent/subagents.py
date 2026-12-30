@@ -130,6 +130,50 @@ _OPERATOR_TEMPLATE_NAMES = frozenset({
 })
 
 
+def _select_step_operator_role(name):
+    """仅从原装内置运营模板表中选择角色，不走 get_role 或未知回落。"""
+    if not isinstance(name, str) or name not in _OPERATOR_TEMPLATE_NAMES:
+        return None
+    role = BUILTIN_ROLES.get(name)
+    if role is None or getattr(role, "name", None) != name:
+        return None
+    system = getattr(role, "system", None)
+    max_steps = getattr(role, "max_steps", None)
+    if not isinstance(system, str) or not system.strip():
+        return None
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
+        return None
+    return role
+
+
+def _validate_step_child_selection(data, allowed_keys, ref):
+    """校验子任务三键结果：字段只能来自子证据真实键，refs 只能是本职责真实 ref。"""
+    if not isinstance(data, dict) or set(data.keys()) != {"summary", "refs", "gaps"}:
+        return None
+    summary = data.get("summary")
+    refs = data.get("refs")
+    gaps = data.get("gaps")
+    if not isinstance(summary, list) or not isinstance(refs, list) or not isinstance(gaps, list):
+        return None
+    if not isinstance(ref, str) or not ref:
+        return None
+    allowed = tuple(allowed_keys)
+    allowed_set = set(allowed)
+    if not all(isinstance(key, str) and key in allowed_set for key in summary + gaps):
+        return None
+    if len(summary) != len(set(summary)) or len(gaps) != len(set(gaps)):
+        return None
+    if set(summary) & set(gaps):
+        return None
+    if len(refs) != 1 or not isinstance(refs[0], str) or refs[0] != ref:
+        return None
+    return {
+        "summary": [key for key in allowed if key in summary],
+        "refs": [ref],
+        "gaps": [key for key in allowed if key in gaps],
+    }
+
+
 # ── 用户自定义角色：~/.cortex/agents/*.md ──────────────────────────────────────
 def agents_dir() -> Path:
     return config.CORTEX_DIR / "agents"
