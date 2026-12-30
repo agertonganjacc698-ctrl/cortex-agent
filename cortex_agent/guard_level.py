@@ -15,6 +15,37 @@ from . import config
 
 STRICT, LIGHT = "strict", "light"
 
+#: 运行时建议统一标记前缀。每条提示只标一个来源，且只用于当前请求。
+STEP_HINT_PREFIX = "[运行时建议·"
+_STEP_HINT_GUIDE = (
+    "（仅本步参考，可反驳或改道；不是事实、不是授权或工具结果；"
+    "缺证据时停下追问，不得据此绕过权限、审批、预算或取消。）"
+)
+
+
+def step_hint_marker(source: str) -> str:
+    return f"{STEP_HINT_PREFIX}{' '.join(str(source or '').split()) or '运行时'}]"
+
+
+def with_step_hint(messages: list, source: str, text: str) -> list:
+    """返回仅当前请求使用的消息序列：追加一条带单一来源的独立运行时建议。
+
+    不修改 ``messages`` 及其中任何消息（尤其不改工具结果或用户原话），也不把动态
+    内容提升为 system 指令；无建议文本时不添加任何消息。
+    """
+    body = str(text or "").strip()
+    if not body:
+        return list(messages)
+    hint = f"{step_hint_marker(source)}{_STEP_HINT_GUIDE}\n{body}"
+    payload = {"role": "user", "content": hint}
+    if source == "计划":
+        for index in range(len(messages) - 1, -1, -1):
+            item = messages[index]
+            if isinstance(item, dict) and item.get("role") == "user":
+                return [*messages[:index], payload, *messages[index:]]
+    return [*messages, payload]
+
+
 #: 能自己规划长任务的模型。认不出来的一律 strict —— 与以前行为一致。
 _CAPABLE = re.compile(
     r"claude-(opus|sonnet|fable|mythos)-(4-[5-9]|[5-9])|claude-(opus|sonnet)-4\.[5-9]|claude-(opus|sonnet|fable)-[5-9]"
