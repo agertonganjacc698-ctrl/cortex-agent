@@ -105,7 +105,7 @@ M03 复跑 M01 和 G0 的 `tests/test_service_routing.py`，不修改该文件�
 | SC14 | `cortex_agent/service.py`、`cortex_agent/tool_deferral.py`、`tests/test_use_tools_off.py`、`cortex_agent/agent_tools.py`、`tests/test_service_routing.py` | 复跑 G0 工具矩阵。默认问候双入口零定义、零调用，显式禁工具全题生效。概念问答无运行器、研发或无关写入口，授权跨域任务仍能发现所需工具，发现不授予执行权。ACOS 有桥 25、无桥 9 仅为旧样本 | G0+G3，保留授权正例，关闭越权路径 |
 | SC16 | `cortex_agent/service.py`、`cortex_agent/agent_tools.py`、`cortex_agent/tool_deferral.py`、`tests/test_tool_dispatch_result.py` | 发现、缓存与 MCP 别名限授权交集，分派再验动作权限和审批。换店、换任务、撤权后旧命中失效，空集保持空，允许合法跨板块请求 | G3，拒绝失效工具 |
 | SC17 | `cortex_agent/subagents.py`、`cortex_agent/agent_tools.py`、`cortex_agent/knowledge.py`、`cortex_agent/skills.py`、`tests/test_subagent_roles.py` | 保留`researcher`、`data_analyst`、`listing_auditor`、`ads_reviewer`、`knowledge_auditor`。五角色逐项测只读、无递归、无记忆写，显式空集不扩权。只读子任务检索保留知识引证和风险检查，不写缺口日志或技能向量缓存，主线行为不变。`data_analyst` 巡检和提案已复现隐写，止写子片先隔离或拒绝有写风险的调用。T17、SC16、A05、A07、A08 均通过后，仅在 SC17 正式切换时按项复验纯读再开放。缺证继续关闭，保留获准主线 | G3，阻断越权分派 |
-| SC18 | `cortex_agent/bg_agents.py`、`cortex_agent/agent_tools.py`、`tests/test_subagent_parallel.py` | 独立问题可并发并返回短结论和证据。可查进度、追问、取消。恢复重验主体、店铺、桥及预算，取消后无新调用 | G1+G3，停新派发并留痕 |
+| SC18 | `cortex_agent/bg_agents.py`、`cortex_agent/agent_tools.py`、`cortex_agent/agent_loop.py`、`tests/test_subagent_parallel.py` | 独立问题可并发并返回短结论和证据。可查进度、追问、取消。恢复重验主体、店铺、桥及预算，后台收取与等待按当前授权隔离，取消后无新调用 | G1+G3，停新派发并留痕 |
 | SC19 | `cortex_agent/ops_bridge.py`、`cortex_agent/agent_tools.py`、`tests/test_ops_bridge_v2.py` | 子任务默认`R0`，主线明确分配额度才可用`R1`。独立复核同快照不重复取费，`R2`以上与未知风险拒绝 | G3，退至R0 |
 | SC22 | `cortex_agent/serve_workers.py`、`cortex_agent/schedule.py`、`tests/test_schedule_store.py` | 模拟任务归属，宿主管理的任务本端不重复触发。独立`CLI`原计划可读、可暂停恢复，归属未知不执行 | G2+G6，停重复触发并保留数据 |
 

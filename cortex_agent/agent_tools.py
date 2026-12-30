@@ -553,6 +553,7 @@ TOOL_SCHEMAS = [
                                                              "互不依赖的几件事用它同时推进"},
             "continue_id": {"type": "string", "description": "接着某个子 agent 继续问（它记得之前查到的）"},
             "check_id": {"type": "string", "description": "只看某个后台子 agent 的进度/结论，不派新的"},
+            "cancel_id": {"type": "string", "description": "取消某个子 agent（停止后不再执行；重复取消幂等，不派新任务）"},
             "model": {"type": "string", "description": "换个模型跑，写法 服务商:模型名；不填跟主线一致"},
             "tools": {"type": "array", "items": {"type": "string"},
                       "description": "可选：只收窄本次子 agent 的工具名数组；空数组=不给工具，只能选当前角色与父级已授权工具"}},
@@ -1647,11 +1648,45 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
     if parent_scope is not None and "dispatch_subagent" not in parent_scope:
         return "这里不能用 dispatch_subagent。请交由获准的主线处理。"
     session = getattr(ctx, "session_id", "") or ""
-    check = str(args.get("check_id") or "").strip()
+    auth = bg_agents.auth_snapshot(ctx, parent_scope=parent_scope, scope_error=scope_error)
+    if auth is None:
+        return "这里不能用 dispatch_subagent：当前授权无效或已变化。"
+
+    def _id_arg(key: str) -> tuple[str | None, str | None]:
+        if key not in args:
+            return None, None
+        raw = args.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            return None, f"{key} 必须是非空子 agent 编号，不能留空或混用。"
+        return raw.strip(), None
+
+    check, err = _id_arg("check_id")
+    if err:
+        return err
+    cont, err = _id_arg("continue_id")
+    if err:
+        return err
+    cancel_id, err = _id_arg("cancel_id")
+    if err:
+        return err
+    if sum(1 for x in (check, cont, cancel_id) if x) > 1:
+        return "check_id、continue_id、cancel_id 一次只能传一个，不能混用。"
+    if cancel_id:
+        job = bg_agents.cancel(cancel_id, session, ctx=ctx)
+        if job is None:
+            return f"没有这个子 agent：{cancel_id}"
+        if job.cancelled:
+            return f"{cancel_id} 已取消（已停止）。"
+        return f"{cancel_id} 已结束。"
     if check:
-        job = bg_agents.get(check, session)
+        if bg_agents.parent_cancelled(ctx) or bg_agents.parent_budget_blocked(ctx):
+            return "当前任务已取消或预算已用完，不能领取子 agent 结果。"
+        job = bg_agents.get(check, session, ctx=ctx)
         return bg_agents.text(job) if job else f"没有这个子 agent：{check}"
-    task = (args.get("task") or "").strip()
+    raw_task = args.get("task")
+    if not isinstance(raw_task, str):
+        return "task 必须是非空字符串。"
+    task = raw_task.strip()
     if not task:
         return "task 为空：描述要子 agent 查清的问题。"
     if getattr(ctx, "provider", None) is None:
@@ -1665,38 +1700,109 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
             requested_tools = frozenset(x.strip() for x in raw_tools)
         else:
             requested_tools = frozenset()
-    cont = str(args.get("continue_id") or "").strip()
-    prev = bg_agents.get(cont, session) if cont else None
+    prev = bg_agents.get(cont, session, ctx=ctx) if cont else None
     if cont and prev is None:
         return f"没有这个子 agent：{cont}，去掉 continue_id 重新派一个。"
-    if prev is not None and not prev.done.is_set():
-        return f"{cont} 还在跑，等它回来再接着问。"
+    if prev is not None:
+        if prev.cancelled:
+            return f"{cont} 已取消，不能接着问；请重新派一个。"
+        if prev.error:
+            return f"{cont} 执行出错，不能接着问；请重新派一个。"
+        if not prev.done.is_set():
+            return f"{cont} 还在跑，等它回来再接着问。"
+        if prev.continued_by:
+            return f"{cont} 已经被继续问过，只能从最新的成功结果接着问。"
     raw_role = args.get("role")
     role_arg = str(raw_role).strip() if raw_role is not None else ""
     role_present = "role" in args
     role = subagents.get_role(prev.role if prev else role_arg)
+    if "max_steps" in args:
+        raw_steps = args.get("max_steps")
+        if isinstance(raw_steps, bool) or not isinstance(raw_steps, int) or raw_steps <= 0:
+            return "max_steps 必须是正整数；不填则按角色默认步数。"
+        base_steps = raw_steps
+    else:
+        base_steps = role.max_steps
+    if isinstance(base_steps, bool) or not isinstance(base_steps, int) or base_steps <= 0:
+        return "子 agent 步数配置无效。"
+    try:
+        raw_cap = config.get_setting("subagent_max_steps_cap", 40)
+    except Exception:  # noqa: BLE001
+        return "子 agent 配置无效：subagent_max_steps_cap。"
+    if isinstance(raw_cap, bool):
+        return "子 agent 配置无效：subagent_max_steps_cap 必须是正整数。"
+    if isinstance(raw_cap, int):
+        cap = raw_cap
+    elif isinstance(raw_cap, str) and raw_cap.strip():
+        s = raw_cap.strip()
+        if s.startswith("+"):
+            s = s[1:]
+        if not s.isdigit():
+            return "子 agent 配置无效：subagent_max_steps_cap 必须是正整数。"
+        cap = int(s)
+    else:
+        return "子 agent 配置无效：subagent_max_steps_cap 必须是正整数。"
+    if cap <= 0:
+        return "子 agent 配置无效：subagent_max_steps_cap 必须是正整数。"
+    max_steps = min(base_steps, cap)
+    background = bool(args.get("background"))
+    if prev is None and auth.bridge_present and not auth.bridge_valid:
+        if background or not bg_agents.legacy_token_only_bridge(getattr(ctx, "ops_bridge", None)):
+            return "桥配置无效：无法派出子 agent。"
+    if bg_agents.parent_cancelled(ctx):
+        return "父任务已取消，不能再派或继续子 agent。"
+    prev_budget = None
+    if prev is not None:
+        prev_budget = getattr(prev.ctx, "subagent_budget", None)
+        if not bg_agents.is_turn_budget(prev_budget):
+            return f"{cont} 的预算状态无效，不能接着问；请重新派一个。"
+    child_budget, final_steps, budget_err = bg_agents.make_budget(
+        max_steps, ctx=ctx, prev_budget=prev_budget)
+    if child_budget is None:
+        if budget_err == "parent_exhausted":
+            return "主线预算已用完，不能再派或继续子 agent。"
+        if budget_err == "prev_exhausted":
+            return f"{cont} 的额度已耗尽或被阻断，不能接着问；请重新派一个。"
+        return "子 agent 步数或额度不足，无法派发。"
     try:
         provider = _subagent_provider(ctx, str(args.get("model") or role.model or "").strip())
     except ValueError as e:
         return f"派不出去：{e}"
-    try:
-        _cap = int(config.get_setting("subagent_max_steps_cap", 40))
-    except (TypeError, ValueError):
-        _cap = 40
-    max_steps = min(int(args.get("max_steps") or role.max_steps), max(1, _cap))
-    background = bool(args.get("background"))
-    if background and len(bg_agents.running(session)) >= bg_agents.MAX_RUNNING:
-        return f"已有 {bg_agents.MAX_RUNNING} 个子 agent 在后台跑，先等它们回来。"
     coder = role.name == "coder"
-    job = bg_agents.create(session, role.name, task, background)
+    if prev is None:
+        job = bg_agents.create(
+            session, role.name, task, background, ctx=ctx, auth=auth,
+            max_running=(bg_agents.MAX_RUNNING if background else None))
+        if job is None:
+            return f"已有 {bg_agents.MAX_RUNNING} 个子 agent 在后台跑，先等它们回来。"
+    else:
+        job, why = bg_agents.create_continuation(
+            prev, session, role.name, task, background, ctx=ctx, auth=auth,
+            max_running=(bg_agents.MAX_RUNNING if background else None))
+        if job is None:
+            if why == "limit":
+                return f"已有 {bg_agents.MAX_RUNNING} 个子 agent 在后台跑，先等它们回来。"
+            if why == "running":
+                return f"{cont} 还在跑，等它回来再接着问。"
+            if why == "cancelled":
+                return f"{cont} 已取消，不能接着问；请重新派一个。"
+            if why == "error":
+                return f"{cont} 执行出错，不能接着问；请重新派一个。"
+            if why in ("superseded", "claimed"):
+                return f"{cont} 已经被继续问过，只能从最新的成功结果接着问。"
+            return f"没有这个子 agent：{cont}，去掉 continue_id 重新派一个。"
     if coder and prev is None:
         job.origin = getattr(ctx, "workspace", "") or os.getcwd()
         job.clone, err = coder_agent.clone(job.origin, job.id)
         if err:
-            job.done.set()
+            bg_agents.finish_error(job, err)
             return f"派不出去：{err}"
     elif coder:
         job.origin, job.clone = prev.origin, prev.clone
+    output_hint = (
+        "输出要求：先给短结论，再列明来源证据与仍存在的缺口；未查到或未核实的写进缺口，不要编造。"
+        "内容过长时优先保留结论、明确来源和关键尾部证据。"
+    )
     if prev is not None:
         sub_ctx, sub_messages = prev.ctx, prev.messages
         sub_messages.append({"role": "user", "content": task})
@@ -1707,23 +1813,33 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
                               workspace_declared=getattr(ctx, "workspace_declared", "") or getattr(ctx, "workspace", ""),
                               provider=provider, perm=permission.PermissionState(),
                               progress_reporting_disabled=True)
-        sub_ctx.ops_bridge = dict(ctx.ops_bridge or {})
-        sub_ctx.ops_context = dict(ctx.ops_context or {})
+        sub_ctx.ops_bridge = dict(getattr(ctx, "ops_bridge", None) or {})
+        sub_ctx.ops_context = dict(getattr(ctx, "ops_context", None) or {})
         sub_ctx.ops_readonly = True              # 板块能力只许读，写的带回主线由主线弹卡
         if coder:
             sub_ctx.workspace = sub_ctx.workspace_declared = sub_ctx.write_root = job.clone
             sub_ctx.plan_mode, sub_ctx.perm.accept_edits = False, True
             sub_ctx.sandbox = "strict"           # 命令一律进沙箱；没有沙箱就跑不了命令
             sub_ctx.ops_bridge = {}              # 写代码用不上板块数据，少一个面
-        sub_messages = [{"role": "system", "content": role.system},
+        sub_messages = [{"role": "system", "content": role.system + "\n\n" + output_hint},
                         {"role": "user", "content": task}]
     job.ctx, job.messages = sub_ctx, sub_messages
     if prev is not None and not coder:
         sub_ctx.ops_bridge = dict(getattr(ctx, "ops_bridge", None) or {})
         sub_ctx.ops_context = dict(getattr(ctx, "ops_context", None) or {})
         sub_ctx.ops_readonly = True              # 续问按当前父级刷新只读桥上下文
-    parent_cancel = getattr(ctx, "cancel_check", None) or (lambda: False)
-    sub_ctx.cancel_check = lambda: bool(job.stop or parent_cancel())
+    sub_ctx.subagent_budget = child_budget
+
+    def _cancel_check(_job=job, _ctx=ctx, _auth=auth) -> bool:
+        if _job.stop or _job.cancelled:
+            return True
+        if bg_agents.parent_cancelled(_ctx):
+            return True
+        if bg_agents.parent_budget_blocked(_ctx):
+            return True
+        return not bg_agents.auth_still_valid(_ctx, _auth)
+
+    sub_ctx.cancel_check = _cancel_check
     # 仅未指定 role 且非续问，并满足无桥/父限/请求/默认覆盖的旧 CLI 路径保留只读全集。
     legacy = (not role_present and prev is None and not getattr(ctx, "ops_bridge", None)
               and parent_scope is None and not tools_present
@@ -1757,14 +1873,18 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
         sub_ctx.legacy_allow_undeclared_root = bool(legacy)
 
     def go() -> str:
-        out = agent_loop.run_turn(provider, sub_ctx, sub_messages, max_steps=max_steps,
+        out = agent_loop.run_turn(provider, sub_ctx, sub_messages, max_steps=final_steps,
                                   narrate=lambda s: None, tools=schemas)
         # 子 agent 读过的外部内容同样算主线读过：结论里可能就带着夹带的指令
         if sub_ctx.tainted:
             ctx.tainted = ctx.tainted or sub_ctx.tainted
         if coder:
-            out = (f"{out}\n\n{coder_agent.summary(job.clone)}\n"
-                   f"（改动在独立克隆里，还没进真仓库。要合并调 apply_agent_changes(agent_id='{job.id}')。）")
+            suffix = (f"\n\n{coder_agent.summary(job.clone)}\n"
+                      f"（改动在独立克隆里，还没进真仓库。要合并调 apply_agent_changes(agent_id='{job.id}')。）")
+            if len(suffix) >= bg_agents.RESULT_MAX:
+                return bg_agents.shorten_result(suffix, bg_agents.RESULT_MAX)
+            text_out = out if isinstance(out, str) else str(out)
+            return bg_agents.shorten_result(text_out, bg_agents.RESULT_MAX - len(suffix)) + suffix
         return out
 
     if hooks.enabled():
@@ -1782,12 +1902,16 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
         return (f"已在后台派出 {job.id}（{role.name}）。你可以继续做别的，跑完会自动把结论送回来；"
                 f"要看进度用 dispatch_subagent(check_id='{job.id}')。")
     try:
-        job.result = go()
+        result = go()
+    except KeyboardInterrupt:
+        bg_agents.finish_cancelled(job)
+        return bg_agents.text(job)
     except Exception as e:  # noqa: BLE001
-        job.error = str(e)
+        if not bg_agents.finish_error(job, str(e)):
+            return bg_agents.text(job)
         return f"子 agent 执行出错：{e}"
-    finally:
-        job.done.set()
+    if not bg_agents.finish_result(job, result):
+        return bg_agents.text(job)
     head = "【子 agent 结论】" if role.name == subagents.DEFAULT_ROLE else f"【子 agent · {role.name}】"
     return f"{head}（{job.id}，接着追问传 continue_id）\n" + (job.result or "（无结论）")
 

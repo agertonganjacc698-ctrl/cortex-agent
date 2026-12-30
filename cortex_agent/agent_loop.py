@@ -601,6 +601,40 @@ def _record_tool_result(ctx: ToolContext, messages: list, tc: dict, res, duratio
     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
 
 
+def _ctx_is_subagent(ctx: ToolContext) -> bool:
+    return bool(getattr(ctx, "ops_readonly", False)
+                or getattr(ctx, "subagent_budget", None) is not None)
+
+
+def _turn_cancel_pending(ctx: ToolContext, *, check_ctx: bool = True) -> bool:
+    if check_ctx:
+        cb = getattr(ctx, "cancel_check", None)
+        if cb is not None and cb():
+            return True
+    cb = getattr(ctx, "turn_cancel_check", None)
+    return bool(cb is not None and cb())
+
+
+def _abort_turn_cancel(ctx: ToolContext) -> None:
+    from . import bg_agents
+    session = getattr(ctx, "session_id", "") or ""
+    bg_agents.stop_all(session, ctx=ctx)
+    raise KeyboardInterrupt
+
+
+_SUBAGENT_BUDGET_BLOCKED = "子任务预算不足，本批工具未执行。"
+
+
+def _subagent_batch_blocked(ctx: ToolContext, turn_budget, tool_calls: list) -> bool:
+    if getattr(ctx, "subagent_budget", None) is None or not tool_calls:
+        return False
+    steps = sum(tc["name"] not in budget_mod.REFUNDED_TOOLS for tc in tool_calls)
+    if turn_budget.cost_exhausted() or steps > turn_budget.steps_remaining:
+        turn_budget.batch_blocked = True
+        return True
+    return False
+
+
 def _run_one(tc: dict, ctx: ToolContext, guard: "loop_guard.LoopGuard | None" = None):
     """执行一个工具调用，返回 (结果, 耗时ms, 是否被前置护栏拦下)。
 
@@ -608,8 +642,13 @@ def _run_one(tc: dict, ctx: ToolContext, guard: "loop_guard.LoopGuard | None" = 
     前者是流程纠偏（先列计划再动手），后者才是出错。分开标出来，UI 才不会把
     一次正常的流程纠偏画成红叉。
     """
+    check_ctx = _ctx_is_subagent(ctx) or tc.get("name") == "dispatch_subagent"
+    if _turn_cancel_pending(ctx, check_ctx=check_ctx):
+        _abort_turn_cancel(ctx)
     started = time.time()
     guarded = _guard_tool_call(ctx, tc, guard)
+    if _turn_cancel_pending(ctx, check_ctx=check_ctx):
+        _abort_turn_cancel(ctx)
     res = guarded or dispatch_result(tc["name"], tc["arguments"], ctx)
     return res, int((time.time() - started) * 1000), guarded is not None
 
@@ -1347,6 +1386,7 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
     """跑一轮对话（messages 含 system+历史+本次 user）。就地追加消息，返回最终回答。
     tools 可传受限工具子集（如只读子 agent）；传 [] = 不挂工具（纯文本生成）；
     None = 全量 TOOL_SCHEMAS。"""
+    ctx.turn_cancel_check = None
     task_scope.prepare_messages(ctx, messages)
     _adopt_task_plan(ctx)
     _inject_plan_note(ctx, messages)
@@ -1355,7 +1395,10 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
     tool_schemas = list(TOOL_SCHEMAS if tools is None else tools)
     ctx.live_tools = tool_schemas
     max_steps = _turn_max_steps(ctx, max_steps)
-    turn_budget = budget_mod.from_settings(max_steps)
+    turn_budget = getattr(ctx, "subagent_budget", None)
+    if turn_budget is None:
+        turn_budget = budget_mod.from_settings(max_steps)
+    ctx.turn_budget = turn_budget
     status = TurnStatus(max_steps=max_steps, budget=turn_budget,
                         behavioral_task=bool(getattr(ctx, "behavioral_task", False)))
     # 立约要在第一次模型调用之前：及格线是这一轮的输入，不是收尾时才补的说明。
@@ -1373,8 +1416,8 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
             # 最后一格：跑完这一步就没了，且预算还没用完 —— 记成撞天花板，
             # 免得收尾文案把它说成"步数上限"并给出一条没用的建议。
             turn_budget.mark_ceiling()
-        if (getattr(ctx, "cancel_check", None) or (lambda: False))():
-            raise KeyboardInterrupt
+        if _turn_cancel_pending(ctx):
+            _abort_turn_cancel(ctx)
         if status is not None and not status.compact_warned:
             warn = context.compact_unfit_warning(messages, getattr(ctx, "live_tools", None))
             if warn:
@@ -1384,6 +1427,8 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
             ctx, messages, getattr(ctx, "live_tools", None) or [], step_idx=step_idx,
             anchor=turn_anchor, prev_state=request_state)
         status.before_model_step(step_idx, narrate)
+        if _ctx_is_subagent(ctx) and _turn_cancel_pending(ctx):
+            _abort_turn_cancel(ctx)
         msg = provider.chat(request_messages, tools=request_tools)
         turn_budget.add_cost(_step_cost(provider, msg.get("usage") or {}))
         tool_calls = msg.get("tool_calls") or []
@@ -1394,10 +1439,10 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
             if _drain_background(ctx, messages, narrate, guard, wait=True):
                 continue
             if ctx.cancel_check and ctx.cancel_check():
-                raise KeyboardInterrupt
+                _abort_turn_cancel(ctx)
             fb = _verify_gate_feedback(ctx, status, narrate, guard)
             if status.wrote_code and ctx.cancel_check and ctx.cancel_check():
-                raise KeyboardInterrupt
+                _abort_turn_cancel(ctx)
             if fb is None:
                 fb = _progress_gate_feedback(ctx, narrate)
             if fb is None:
@@ -1412,11 +1457,15 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
             content = status.verify_note or _finalize_citations(ctx, content)
             if status.wrote_code:
                 if ctx.cancel_check and ctx.cancel_check():
-                    raise KeyboardInterrupt
+                    _abort_turn_cancel(ctx)
                 messages.append({"role": "assistant", "content": content})
             else:
                 messages[-1]["content"] = content
             return content
+        if _turn_cancel_pending(ctx):
+            _abort_turn_cancel(ctx)
+        if _subagent_batch_blocked(ctx, turn_budget, tool_calls):
+            return _SUBAGENT_BUDGET_BLOCKED
         context.guard_step_dispatch(ctx, request_state, tool_calls, defer_unallowed=True)
         _append_tool_call_msg(messages, None if status.wrote_code else msg.get("content"), tool_calls)
         _dispatch_tool_calls(ctx, messages, status, tool_calls, step_idx, max_steps, narrate,
@@ -1436,12 +1485,14 @@ INJECT_PREFIX = "[用户追加指令]"
 def _drain_background(ctx: ToolContext, messages: list, narrate: Callable[[str], None],
                       guard=None, *, wait: bool = False) -> bool:
     """把跑完的后台子 agent / 后台命令送回主线。wait=True：主线要收尾，先等没回来的。"""
+    if getattr(ctx, "ops_readonly", False):
+        return False
     from . import bg_agents, tools_general
     session = getattr(ctx, "session_id", "") or ""
-    if wait and bg_agents.running(session):
+    if wait and bg_agents.running(session, ctx=ctx):
         narrate(ui.message("info", "等后台子 agent 回来…"))
-        bg_agents.wait_any(session, getattr(ctx, "cancel_check", None) or (lambda: False))
-    notes = bg_agents.collect(session)
+        bg_agents.wait_any(session, lambda: _turn_cancel_pending(ctx), ctx=ctx)
+    notes = bg_agents.collect(session, ctx=ctx)
     notes += tools_general.finished_background(ctx)
     if not notes:
         return False
@@ -1524,6 +1575,8 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
     补一句"的落点。只在**步边界**排空：assistant(tool_calls) 和它的 tool 结果之间插一条
     user 消息，provider 会直接拒掉整轮。on_inject(item)：插进去之后回调一次（发事件/记账）。
     两个都不给 = 现有行为逐字不变。"""
+    cancel_check = cancel_check or (lambda: False)
+    ctx.turn_cancel_check = cancel_check
     task_scope.prepare_messages(ctx, messages)
     _adopt_task_plan(ctx)
     _inject_plan_note(ctx, messages)
@@ -1533,7 +1586,6 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
     ctx.live_tools = tool_schemas
     render = render or (lambda s: print(s, end="", flush=True))
     render_reasoning = render_reasoning or (lambda s: None)
-    cancel_check = cancel_check or (lambda: False)
     # llm_ms：**只**覆盖模型流式窗口（下面那圈 provider.stream_chat）。工具执行在窗口之外，
     # 所以这个数回答的是"这一轮里有多少时间真的花在模型上"——一轮 20 分钟里模型只占 40 秒
     # 和占 18 分钟，要做的优化完全不是一回事，而此前调用方只拿得到一个总时长。
@@ -1567,7 +1619,10 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             u.get("prompt_cache_hit_tokens") or (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
 
     max_steps = _turn_max_steps(ctx, max_steps)
-    turn_budget = budget_mod.from_settings(max_steps)
+    turn_budget = getattr(ctx, "subagent_budget", None)
+    if turn_budget is None:
+        turn_budget = budget_mod.from_settings(max_steps)
+    ctx.turn_budget = turn_budget
     status = TurnStatus(max_steps=max_steps, budget=turn_budget,
                         behavioral_task=bool(getattr(ctx, "behavioral_task", False)))
     _prepare_goal(ctx, status, provider, narrate, emit)
@@ -1587,8 +1642,11 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             # 最后一格：跑完这一步就没了，且预算还没用完 —— 记成撞天花板，
             # 免得收尾文案把它说成"步数上限"并给出一条没用的建议。
             turn_budget.mark_ceiling()
-        if cancel_check() or (status.wrote_code and ctx.cancel_check and ctx.cancel_check()):
-            raise KeyboardInterrupt
+        if cancel_check() or (
+                (status.wrote_code or _ctx_is_subagent(ctx))
+                and getattr(ctx, "cancel_check", None)
+                and ctx.cancel_check()):
+            _abort_turn_cancel(ctx)
         if status is not None and not status.compact_warned:
             warn = context.compact_unfit_warning(messages, getattr(ctx, "live_tools", None))
             if warn:
@@ -1611,9 +1669,14 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             or (defer_citation_text and bool(getattr(ctx, "knowledge_citations", [])))
         )
         llm_started = time.monotonic()
+        if _ctx_is_subagent(ctx) and _turn_cancel_pending(ctx):
+            _abort_turn_cancel(ctx)
         for ev in provider.stream_chat(request_messages, tools=request_tools):
-            if cancel_check():
-                raise KeyboardInterrupt
+            if cancel_check() or (
+                    _ctx_is_subagent(ctx)
+                    and getattr(ctx, "cancel_check", None)
+                    and ctx.cancel_check()):
+                _abort_turn_cancel(ctx)
             if ev["type"] == "text":
                 printed_any = True
                 buffered_text.append(ev["text"])
@@ -1639,8 +1702,9 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             if _drain_background(ctx, messages, narrate, guard, wait=True):
                 superseded_by = "background"
                 continue
-            if (ctx.cancel_check and ctx.cancel_check()) or (status.wrote_code and cancel_check()):
-                raise KeyboardInterrupt
+            if ((ctx.cancel_check and ctx.cancel_check())
+                    or ((status.wrote_code or _ctx_is_subagent(ctx)) and cancel_check())):
+                _abort_turn_cancel(ctx)
             fb = _verify_gate_feedback(ctx, status, narrate, guard)
             if fb is not None:
                 gate = "verify"
@@ -1650,8 +1714,9 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
                     except Exception:
                         pass
                 rendered_any = False
-            if status.wrote_code and (cancel_check() or (ctx.cancel_check and ctx.cancel_check())):
-                raise KeyboardInterrupt
+            if (status.wrote_code or _ctx_is_subagent(ctx)) and (
+                    cancel_check() or (ctx.cancel_check and ctx.cancel_check())):
+                _abort_turn_cancel(ctx)
             if fb is None:
                 fb = _progress_gate_feedback(ctx, narrate)
                 if fb is not None:
@@ -1676,7 +1741,7 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             content = status.verify_note or _finalize_citations(ctx, content)
             if status.wrote_code:
                 if cancel_check() or (ctx.cancel_check and ctx.cancel_check()):
-                    raise KeyboardInterrupt
+                    _abort_turn_cancel(ctx)
                 messages.append({"role": "assistant", "content": content})
             else:
                 messages[-1]["content"] = content
@@ -1697,8 +1762,12 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             _emit_safe(emit, stream_json.assistant_event(
                 getattr(ctx, "session_id", ""), content, []))
             return {"text": content, "usage": total_usage}
-        if cancel_check():
-            raise KeyboardInterrupt
+        if cancel_check() or (
+                _ctx_is_subagent(ctx)
+                and ctx.cancel_check and ctx.cancel_check()):
+            _abort_turn_cancel(ctx)
+        if _subagent_batch_blocked(ctx, turn_budget, tool_calls):
+            return {"text": _SUBAGENT_BUDGET_BLOCKED, "usage": total_usage}
         preamble = "" if status.wrote_code else final.get("content") or ""
         _emit_safe(emit, stream_json.assistant_event(
             getattr(ctx, "session_id", ""), preamble, tool_calls))
