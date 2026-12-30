@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import csv
+import io
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -198,7 +199,7 @@ def load_search_term_csv(path: str | Path, *, today: Optional[date] = None) -> d
     read = _read_text(source)
     if not read["ok"]:
         return read
-    reader = csv.DictReader(read["text"].splitlines())
+    reader = csv.DictReader(io.StringIO(read["text"], newline=""))
     raw_headers = [header for header in (reader.fieldnames or []) if header is not None]
     if not raw_headers:
         return _fail("CSV 为空或缺少表头", "确认导出的是带表头的亚马逊搜索词报表。")

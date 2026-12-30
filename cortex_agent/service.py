@@ -3158,6 +3158,9 @@ class _Handler(BaseHTTPRequestHandler):
                     self._json(200, task_detail(task_id))
             except FileNotFoundError as exc:
                 self._json(404, {"ok": False, "error": str(exc)})
+            except ValueError as exc:
+                # 非法 task id：结构化 400，绝不让 ValueError 穿透成原始 Traceback。
+                self._json(400, {"ok": False, "error": str(exc)})
             return
         self._json(404, {"ok": False, "error": "not_found", "path": parsed.path})
 

@@ -8,12 +8,16 @@ approach c：写操作也由 mcp.json 的 writeActions 映射驱动，不绑死�
     "bid_rollback":      {"tool":"update_bid",              "args":{"keyword":"{search_term}","bid":"{current_bid}"}}
   }
 {search_term}/{new_bid}/{current_bid}/{negate_match} 等用动作字段替换。
+
+一次真实写操作固定五步：复核 → 幂等 → intent 落账 → 写入 → 结果落账。
+任何一步失败都按事实返回：写成功了但审计失败，绝不报成“没写”。
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import time
+import math
 from contextlib import contextmanager, suppress
 from typing import Any
 
@@ -21,7 +25,11 @@ import httpx
 
 from . import audit, config, locking, mcp_client, memory_lock, security
 from .actions import Action
+from .guardrails import MAX_BID_CHANGE
 from .mcp_client import MCPError
+
+#: 执行层不信任上游标记，自己再复核一遍；常量与 guardrails 共用同一来源。
+_EPS = 1e-9
 
 
 def _fill(args: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
@@ -265,15 +273,74 @@ def _perform_write(spec: dict, tool: str, args: dict[str, Any], idem: str,
             "idempotency_key": idem, "result": result}
 
 
+def _effective_change_pct(a: Action) -> float | None:
+    """调价幅度：显式 change_pct 与 current/new 反算值都算，取绝对幅度最大的那个。
+
+    任一来源为非有限值（NaN/±inf）时原样返回该非有限值，由调用方 fail-closed 拒绝：
+    否则 NaN 参与 max(..., key=abs) 会毒化比较，绕过 ±20% 幅度闸。
+    bid 动作还必须有可信基线（current_bid 有限且 > 0、new_bid 有限），
+    缺失/不可解析/<= 0 一律返回 NaN 哨兵，不得跳过反算或只凭自报 change_pct 放行。
+    """
+    pcts: list[float] = []
+
+    def _as_float(v: Any) -> float:
+        # bool 是 int 子类：float(True)=1.0 会被当成合法基线，必须显式拒绝。
+        if v is None or isinstance(v, bool):
+            return float("nan")
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return float("nan")
+
+    if a.change_pct is not None:
+        pct = _as_float(a.change_pct)
+        if not math.isfinite(pct):
+            return pct
+        pcts.append(pct)
+    cur = _as_float(a.current_bid)
+    new = _as_float(a.new_bid)
+    if not (math.isfinite(cur) and math.isfinite(new)):
+        return cur if not math.isfinite(cur) else new
+    if cur <= 0:
+        return float("nan")
+    back = (new - cur) / cur
+    if not math.isfinite(back):
+        return back
+    pcts.append(back)
+    return max(pcts, key=abs)
+
+
+def _precheck(a: Action) -> dict[str, Any] | None:
+    """执行前独立复核：护栏标记、字段完整性、单次调价 ≤±20%。"""
+    def fail(reason: str, detail: str) -> dict[str, Any]:
+        return {"ok": False, "dry_run": False, "reason": reason, "detail": detail}
+
+    if a.blocked:
+        return fail("blocked", f"动作已被护栏拦截：{a.block_reason or '未给出原因'}")
+    if not a.executable:
+        return fail("not_executable", f"动作字段不完整，无法安全执行：{a.summary()}")
+    if a.kind != "negative":
+        pct = _effective_change_pct(a)
+        if pct is not None:
+            if not math.isfinite(pct):
+                return fail("magnitude",
+                            f"单次调 bid 幅度非有限值或基线不可信（{pct}），"
+                            f"无法复核 ±{MAX_BID_CHANGE:.0%} 上限，拒绝写入")
+            if abs(pct) > MAX_BID_CHANGE + _EPS:
+                return fail("magnitude",
+                            f"单次调 bid 幅度 {pct:+.0%} 超过 ±{MAX_BID_CHANGE:.0%} 上限，拒绝写入")
+    return None
+
+
 def execute(action: Action, server_name: str, dry_run: bool = True) -> dict[str, Any]:
     """执行单个动作。dry_run=True 仅预览不写。返回 {ok, dry_run, detail, ...}。"""
     key = "negative" if action.kind == "negative" else "bid"
     if dry_run:
         return {"ok": True, "dry_run": True, "detail": f"[DRY-RUN] 将执行：{action.summary()}"}
 
-    if not action.executable:
-        return {"ok": False, "dry_run": False, "reason": "blocked",
-                "detail": action.block_reason or "动作未获准或字段不完整"}
+    gate = _precheck(action)
+    if gate is not None:
+        return gate
 
     try:
         spec, wa = _write_spec(server_name, key)

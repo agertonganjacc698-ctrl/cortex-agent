@@ -14,10 +14,14 @@
 jsonl 的读-改-写做不到。
 
 状态机（只允许这些跃迁）：
-    pending ──approve──> approved ──执行成功──> executed ──回滚──> rolled_back
+    pending ──approve──> approved ──认领──> executing ──执行成功──> executed ──回滚──> rolled_back
+       │                     │                └────执行失败────> failed
        │                     └────执行失败────> failed
        ├──deny────> denied
        └──超时────> expired
+
+``executing`` 是真实写入前的原子认领态：并发/重放只有一个调用者能从 approved 抢到它。
+认领后进程崩溃就停在 executing，**不自动重放**，等人工核对。
 """
 from __future__ import annotations
 
@@ -35,6 +39,7 @@ _DB = config.CORTEX_DIR / "approvals.db"
 
 PENDING = "pending"
 APPROVED = "approved"
+EXECUTING = "executing"
 DENIED = "denied"
 EXECUTED = "executed"
 FAILED = "failed"
@@ -231,14 +236,33 @@ def _force_state(approval_id: str, state: str, *, audit_id: str = "",
     return n > 0
 
 
+def claim_execution(approval_id: str) -> bool:
+    """原子认领执行权：approved → executing，并发/重放只有一个调用者能赢。
+
+    认领成功才允许真实写入；认领后进程崩溃的记录停在 executing，
+    不自动重放（宁可待人工核对，也绝不重复写一次）。
+    """
+    conn = _conn()
+    try:
+        n = conn.execute(
+            "UPDATE approvals SET state=? WHERE id=? AND state=?",
+            (EXECUTING, approval_id, APPROVED)).rowcount
+    finally:
+        conn.close()
+    return n == 1
+
+
 def mark_executed(approval_id: str, *, audit_id: str = "", detail: str = "") -> bool:
-    """只允许从 approved 跃迁到 executed —— 没批准过的不可能"执行成功"。"""
+    """approved（老记录）或 executing（已认领）→ executed。
+
+    没批准过的不可能"执行成功"；老记录直接调用的兼容路径保留。
+    """
     conn = _conn()
     try:
         n = conn.execute(
             """UPDATE approvals SET state=?, audit_id=?, detail=?
-               WHERE id=? AND state=?""",
-            (EXECUTED, audit_id, detail, approval_id, APPROVED)).rowcount
+               WHERE id=? AND state IN (?,?)""",
+            (EXECUTED, audit_id, detail, approval_id, APPROVED, EXECUTING)).rowcount
     finally:
         conn.close()
     return n == 1
@@ -248,8 +272,8 @@ def mark_failed(approval_id: str, detail: str = "") -> bool:
     conn = _conn()
     try:
         n = conn.execute(
-            """UPDATE approvals SET state=?, detail=? WHERE id=? AND state=?""",
-            (FAILED, detail, approval_id, APPROVED)).rowcount
+            """UPDATE approvals SET state=?, detail=? WHERE id=? AND state IN (?,?)""",
+            (FAILED, detail, approval_id, APPROVED, EXECUTING)).rowcount
     finally:
         conn.close()
     return n == 1

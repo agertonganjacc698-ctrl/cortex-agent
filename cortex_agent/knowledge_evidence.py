@@ -434,11 +434,45 @@ def prepare(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "evidence": record, "draft": draft, "raw_preserved": False}
 
 
+def _read_ledger_rows(strict: bool = False) -> list[dict[str, Any]]:
+    """Read every ledger row in file order; display limits must never bound a rewrite.
+
+    ``strict`` is for the append path: any read failure other than a fresh,
+    missing ledger must abort the rewrite instead of looking like an empty
+    ledger and truncating existing evidence. Corrupt/non-object lines are also
+    refused in strict mode: rewriting from a lossy parse would silently drop
+    them for good. Display readers stay tolerant.
+    """
+    try:
+        lines = _ledger_file().read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        if strict:
+            raise
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            if strict:
+                raise ValueError(f"证据台账含无法解析的行：{exc}") from exc
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+        elif strict:
+            raise ValueError(f"证据台账含非对象行：{type(row).__name__}")
+    return rows
+
+
 def _append_record(record: dict[str, Any]) -> None:
     with locking.exclusive_file_lock(_ledger_lock_file()):
         path = _ledger_file()
         path.parent.mkdir(parents=True, exist_ok=True)
-        rows = [row for row in list_evidence(limit=1000)["evidence"] if row.get("id") != record.get("id")]
+        rows = [row for row in _read_ledger_rows(strict=True) if row.get("id") != record.get("id")]
         rows.append(record)
         rows.sort(key=lambda row: str(row.get("captured_at") or ""), reverse=True)
         temp = path.with_name(path.name + f".{time.time_ns()}.tmp")
@@ -458,6 +492,12 @@ def apply(prepared: dict[str, Any], *, confirm: bool = False, rebuild_indexes: b
         or actual_body_hash != draft.get("new_hash")
     ):
         return {"ok": False, "applied": False, "error": "evidence_integrity_check_failed"}
+    # 先确认台账可无损重写，再改知识卡：否则知识卡已改、台账追加失败会留下半成品。
+    try:
+        _read_ledger_rows(strict=True)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "applied": False, "error": "evidence_ledger_unreadable",
+                "detail": security.redact_text(str(exc))}
     result = knowledge.apply_update(draft, confirm=confirm, rebuild_indexes=False)
     if result.get("ok") and result.get("applied"):
         knowledge.annotate_user_card(str(record.get("card_id") or ""), {
@@ -485,23 +525,17 @@ def apply(prepared: dict[str, Any], *, confirm: bool = False, rebuild_indexes: b
             "applied_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "status": "active",
         }
-        _append_record(stored)
+        try:
+            _append_record(stored)
+        except Exception as exc:  # noqa: BLE001 - 如实上报，不丢“知识卡已改”的事实
+            return {"ok": False, "applied": True, "error": "evidence_ledger_write_failed",
+                    "detail": security.redact_text(str(exc)), "evidence": record,
+                    "draft": draft, "result": result, "raw_preserved": False}
     return {"ok": bool(result.get("ok")), "evidence": record, "draft": draft, "result": result, "raw_preserved": False}
 
 
 def list_evidence(limit: int = 100) -> dict[str, Any]:
-    rows: list[dict[str, Any]] = []
-    try:
-        lines = _ledger_file().read_text(encoding="utf-8").splitlines()
-    except OSError:
-        lines = []
-    for line in lines:
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
+    rows = _read_ledger_rows()
     rows = rows[:max(1, min(int(limit or 100), 1000))]
     return {
         "summary": {

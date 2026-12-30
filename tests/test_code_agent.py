@@ -153,14 +153,14 @@ def test_patch_apply_loop_dry_run_and_execute(tmp_path, monkeypatch):
         }]
     }
 
-    dry = code_agent.patch_apply_loop(spec, root=root, test_command="python -m pytest tests/test_calc.py", execute=False)
+    dry = code_agent.patch_apply_loop(spec, root=root, test_command=f"{sys.executable} -m pytest tests/test_calc.py", execute=False)
     assert dry["mode"] == "dry-run"
     assert dry["patch"]["status"] == "valid"
     assert dry["patch"]["apply"]["applied"] is False
     assert dry["test_result"] is None
     assert (root / "pkg" / "calc.py").read_text(encoding="utf-8").endswith("return left + right\n")
 
-    run = code_agent.patch_apply_loop(spec, root=root, test_command="python -m pytest tests/test_calc.py", execute=True)
+    run = code_agent.patch_apply_loop(spec, root=root, test_command=f"{sys.executable} -m pytest tests/test_calc.py", execute=True)
     assert run["mode"] == "execute"
     assert run["patch"]["status"] == "applied"
     assert run["test_result"]["ok"] is True

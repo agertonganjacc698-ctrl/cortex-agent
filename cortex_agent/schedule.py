@@ -6,7 +6,9 @@ call ``cortex schedule run-due`` periodically.
 from __future__ import annotations
 
 import json
+import os
 import time
+import warnings
 from typing import Any
 
 from . import alerts, config, evals, knowledge_quality, knowledge_sync, notify, weekly_review
@@ -37,20 +39,123 @@ def _empty() -> dict[str, Any]:
     return {"jobs": []}
 
 
+#: 坏文件隔离失败时置位：原 schedule.json 还在原地且读不出来，这时 save 一律拒绝，
+#: 否则一次空表落盘就把全部计划任务覆盖没了。下一次 load 成功后自动解除。
+_QUARANTINE_FAILED = False
+
+
+def _quarantine_corrupt(exc: Exception) -> bool:
+    """把读不出来的 schedule.json 改名保留，返回是否已安全保留。
+
+    绝不删除、绝不覆盖已有备份：目标名被占（同一秒内两次隔离、多进程同时隔离）
+    就顺延序号。返回 False 意味着原文件既没保留也没移走，调用方必须拒绝后续 save。
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stem, suffix = SCHEDULE_FILE.stem, SCHEDULE_FILE.suffix
+    for n in range(1000):
+        target = SCHEDULE_FILE.with_name(
+            f"{stem}.corrupt-{stamp}" + (f"-{n}" if n else "") + suffix)
+        try:
+            # O_EXCL 先占住名字：裸 rename 在 POSIX 上会覆盖同名备份。
+            os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            continue
+        except OSError as err:
+            warnings.warn(
+                f"schedule.json 读取失败（{exc}），且无法创建备份（{err}）；"
+                f"为避免覆盖原内容，后续保存将被拒绝。", RuntimeWarning, stacklevel=3)
+            return False
+        try:
+            os.replace(SCHEDULE_FILE, target)
+        except OSError as err:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+            if not SCHEDULE_FILE.exists():      # 并发下已被别处隔离/移走
+                return True
+            warnings.warn(
+                f"schedule.json 读取失败（{exc}），且无法改名保留（{err}）；"
+                f"为避免覆盖原内容，后续保存将被拒绝。", RuntimeWarning, stacklevel=3)
+            return False
+        warnings.warn(
+            f"schedule.json 读取失败（{exc}），原文件已保留为 {target.name}，"
+            f"本次按空表继续；请检查后手工恢复。", RuntimeWarning, stacklevel=3)
+        return True
+    warnings.warn(
+        "schedule.json 读取失败，且备份名已用尽；为避免覆盖原内容，后续保存将被拒绝。",
+        RuntimeWarning, stacklevel=3)
+    return False
+
+
 def load() -> dict[str, Any]:
-    if not SCHEDULE_FILE.exists():
+    global _QUARANTINE_FAILED
+    try:
+        raw = SCHEDULE_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        # 文件确认不存在（从没写过，或用户按报错提示把坏文件移走了）：解除隔离锁。
+        # 否则只读目录里隔离失败一次之后，即便原文件已经不在了，save 也拒绝到重启。
+        _QUARANTINE_FAILED = False
+        return _empty()                        # 没有就是没有（含 exists 之后被删的竞态）
+    except UnicodeDecodeError as exc:
+        # 写到一半被杀把多字节 UTF-8 字符截断（save 用 ensure_ascii=False，中文就是
+        # 原始 UTF-8，这是头号坏法）：与 JSON 解析失败同等处理，先改名保留再降级。
+        _QUARANTINE_FAILED = not _quarantine_corrupt(exc)
+        return _empty()
+    except OSError as exc:
+        # 权限/占用等 IO 失败未必是内容损坏：绝不能把一份可能完好的文件改名隔离；
+        # 但也绝不把「读不到」当「没有」——锁住 save，等文件可读或用户移走它。
+        _QUARANTINE_FAILED = True
+        warnings.warn(
+            f"schedule.json 读取失败（{exc}），无法确认内容；为避免覆盖，后续保存将被拒绝。",
+            RuntimeWarning, stacklevel=2)
         return _empty()
     try:
-        data = json.loads(SCHEDULE_FILE.read_text(encoding="utf-8"))
-    except Exception:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError(f"顶层应为 JSON 对象，实际是 {type(data).__name__}")
+        jobs = data.get("jobs", [])
+        if not isinstance(jobs, list):
+            raise ValueError("jobs 字段应为数组")
+        if not all(isinstance(job, dict) for job in jobs):
+            raise ValueError("jobs 数组元素应为对象")
+    except Exception as exc:                   # noqa: BLE001 —— 坏文件不能拖死整个进程
+        # 绝不能把「坏了」静默当成「没有」：先改名保留（见 _quarantine_corrupt），
+        # 隔离不掉就锁住 save，宁可报错也不让空表覆盖原内容。
+        _QUARANTINE_FAILED = not _quarantine_corrupt(exc)
         return _empty()
+    _QUARANTINE_FAILED = False
     data.setdefault("jobs", [])
     return data
 
 
 def save(data: dict[str, Any]) -> None:
+    global _QUARANTINE_FAILED
+    if _QUARANTINE_FAILED:
+        # 锁的本意是「坏文件还在原地，空表落盘会覆盖它」。用户按提示把文件移走后，
+        # 即便中间没再调过 load，也不能继续拒绝保存直到重启。
+        if SCHEDULE_FILE.exists():
+            raise RuntimeError(
+                f"{SCHEDULE_FILE} 损坏且无法备份保留，拒绝覆盖原文件；"
+                f"请先手工修复或移走它（移走后自动解除）。")
+        _QUARANTINE_FAILED = False
     config.ensure_dirs()
-    SCHEDULE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    # 原子写：同目录临时文件 + os.replace。读者只会看到旧的完整文件或新的完整
+    # 文件，永远看不到半个。直接 write_text 的话，写到一半被 Ctrl-C / systemd
+    # 超时杀掉就留下半截 JSON；下一次 load() 当空表、save() 再落盘，全部计划
+    # 任务静默消失。临时文件必须同目录：跨文件系统的 replace 不原子。
+    tmp = SCHEDULE_FILE.with_name(
+        f".{SCHEDULE_FILE.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, SCHEDULE_FILE)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def set_job(name: str, task: str, every_hours: float = 24.0,

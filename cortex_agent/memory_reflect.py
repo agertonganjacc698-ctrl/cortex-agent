@@ -235,12 +235,25 @@ def reflect(provider, *, force: bool = False, limit: int = MAX_EPISODES) -> Dict
 
     data = _extract_json(raw)
     if not isinstance(data, dict):
+        # 模型答了，只是答得不可解析：这同样是一次已经花掉的调用，节流水位线必须推进，
+        # 否则下一轮会把同一批经历再喂一遍模型（结果不会更好，只会更贵）。
+        # 经历水位线不动：这批经历没被处理过，节流窗口过后还要重试。
+        config.set_setting(_LAST_RUN_KEY, time.time())
         return {"ok": False, "applied": [], "skipped": [], "message": "反思返回的不是可解析的 JSON。"}
 
-    # 时间水位线推进到本批最后一条：即便这次一条都没落盘，也不该下次再嚼同一批经历。
+    try:
+        res = _apply_ops(data.get("operations"), rows)
+    except Exception as e:  # noqa: BLE001
+        # 落盘失败**不**推进经历水位线：推了这批经历就被永久跳过（丢批）。
+        # 也不推进节流水位线：下一轮应该能立刻重试同一批。
+        return {"ok": False, "applied": [], "skipped": [],
+                "message": f"反思落盘失败：{e}"}
+
+    # 落盘成功之后才推进时间水位线到本批最后一条：即便一条都没落盘（空操作），
+    # 也不该下次再嚼同一批经历。
     config.set_setting(_LAST_TS_KEY, float(rows[-1].get("ts") or time.time()))
     config.set_setting(_LAST_RUN_KEY, time.time())        # 节流用的墙钟时间
-    return _apply_ops(data.get("operations"), rows)
+    return res
 
 def _apply_ops(ops: Any, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     """把模型给的操作列表落盘。reflect()（情景经历）和 reflect_on_text()

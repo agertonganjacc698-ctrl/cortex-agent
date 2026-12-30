@@ -10,13 +10,14 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import time
 from contextlib import closing
 from typing import Any, Optional
 
-from . import config, memory_store, textseg
+from . import config, locking, memory_store, textseg
 from ._sqlite import connect_initialized
 
 DB_PATH = config.CORTEX_DIR / "memory.db"
@@ -283,16 +284,41 @@ def _backup_db_once() -> str:
 
     这是整套记忆方案里**唯一不可逆**的一步。备份只做一次（认 .bak 存在就跳过）：
     目的是"改错了能回去"，不是留一串历史版本。
+
+    必须用 SQLite 在线备份（`Connection.backup`）而不是 `shutil.copy2`：库已切 WAL，
+    最新提交还躺在 `memory.db-wal` 里、没有回写主文件，只拷主文件得到的是一份缺表少行的
+    旧快照（实测备份库里连 search_fts 表都没有）。在线备份读的是数据库的一致视图，
+    天然包含 WAL 里已提交的数据，整个过程源库仍可继续读写，产出的是页一致的快照。
     """
     src = DB_PATH
     dst = src.with_name(src.name + ".bak")
     if dst.exists() or not src.exists():
         return str(dst) if dst.exists() else ""
+    tmp = dst.with_name(dst.name + ".tmp")
     try:
-        import shutil
-        shutil.copy2(str(src), str(dst))
-        return str(dst)
-    except OSError:
+        # 跨进程锁：两个进程同时启动时只能有一个在写备份；后到者看到成品直接返回。
+        with locking.exclusive_file_lock(src.with_name(src.name + ".backup.lock")):
+            if dst.exists() or not src.exists():
+                return str(dst) if dst.exists() else ""
+            # 先备份到临时文件，成功后再原子发布成 .bak：进程中途被杀只会留下 .tmp，
+            # 不会留下一个被 dst.exists() 当成"已备份"的半截 .bak。
+            tmp.unlink(missing_ok=True)
+            src_conn = sqlite3.connect(str(src))
+            try:
+                dst_conn = sqlite3.connect(str(tmp))
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+            finally:
+                src_conn.close()
+            os.replace(tmp, dst)
+            return str(dst)
+    except Exception:  # noqa: BLE001 - 备份失败一律返回空，由调用方中止删除
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
         return ""
 
 
@@ -323,6 +349,10 @@ def prune_episodes(days: int = 0, *, dry_run: bool = False) -> dict[str, Any]:
                     "message": (f"{len(ids)} 条对话行超过 {days} 天"
                                 + ("（dry-run，未删）" if dry_run else "，无需清理"))}
         backup = _backup_db_once()
+        if not backup:
+            # 备份失败时绝不继续删除：这是唯一不可逆的一步，宁可这次不清。
+            return {"ok": False, "deleted": 0, "candidates": len(ids), "backup": "",
+                    "message": "备份失败，已中止清理（未删除任何记录）。"}
         marks = ",".join("?" * len(ids))
         if _TOK_OK:
             conn.execute(f"DELETE FROM search_tok WHERE src IN ({marks})", ids)
@@ -359,16 +389,39 @@ def stats() -> dict[str, Any]:
             "indexed": rows, "tokenized": toks, "segmented_search": bool(_TOK_OK)}
 
 
+# 账户记忆文件名只允许这些字符：真实 ASIN 是 10 位大写字母+数字，天然满足。
+# 白名单而不是黑名单——`.` `/` `\` 以及 Windows 的保留字符一次挡完。
+_ASIN_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
 def note_path(asin: str = ""):
-    if asin:
-        d = config.CORTEX_DIR / "account"
-        d.mkdir(parents=True, exist_ok=True)
-        return d / f"{asin}.md"
-    return config.CORTEX_DIR / "MEMORY.md"
+    """账户记忆 markdown 的路径。非空 asin 必须是合法 ASIN，否则抛 ValueError。
+
+    旧的 `d / f"{asin}.md"` 对 asin 不做任何校验：asin="../USER" 就能落到
+    ~/.cortex/USER.md，把全局画像覆盖掉，也能读到 account 目录之外的文件。
+    """
+    if asin is None:
+        return config.CORTEX_DIR / "MEMORY.md"
+    if not isinstance(asin, str):
+        raise ValueError(f"非法 ASIN：{asin!r}（只允许字符串）")
+    if not asin:
+        return config.CORTEX_DIR / "MEMORY.md"
+    if not _ASIN_SAFE_RE.fullmatch(asin):
+        raise ValueError(f"非法 ASIN：{asin!r}（只允许 1-32 位字母/数字/下划线/连字符）")
+    d = config.CORTEX_DIR / "account"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{asin}.md"
+    # 第二道闸：即使白名单以后被放宽，解析后的真实路径也必须仍在该账户目录内。
+    if not p.resolve().is_relative_to(d.resolve()):
+        raise ValueError(f"非法 ASIN：{asin!r}（路径越界）")
+    return p
 
 
 def read_note(asin: str = "") -> str:
-    p = note_path(asin)
+    try:
+        p = note_path(asin)
+    except ValueError:
+        return ""    # 非法 asin 一律当没有，绝不读到 account/ 之外的文件
     return p.read_text(encoding="utf-8") if p.exists() else ""
 
 
@@ -377,7 +430,10 @@ def remember(text: str, asin: str = "") -> str:
     text = (text or "").strip()
     if not text:
         return "（空，未记）"
-    p = note_path(asin)
+    try:
+        p = note_path(asin)
+    except ValueError as e:
+        return f"（未记：{e}）"
     ts = time.strftime("%Y-%m-%d %H:%M")
     head = "" if p.exists() else (f"# {asin} 运营记忆\n\n" if asin else "# cortex 记忆\n\n")
     with p.open("a", encoding="utf-8") as fh:

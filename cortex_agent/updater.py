@@ -87,11 +87,67 @@ def check_now(timeout: float = 5.0) -> dict:
     return {"current": current, "latest": latest, "has_update": has_update(current, latest)}
 
 
-def _source_repo() -> Path | None:
-    """本包若在 git 源码仓里(源码安装)→返回仓根；否则 None。"""
+def _remote_repo(url: str) -> str:
+    """git remote URL 归一成小写 'host/owner/repo'；无法识别返回空串。
+
+    https://github.com/o/r.git、git@github.com:o/r.git、ssh://git@github.com/o/r
+    都是同一个仓的写法。**必须保留 host**：只比最后两段的话，gitlab 或本地
+    同名路径也会被认成官方仓库。
+    """
+    u = (url or "").strip().rstrip("/")
+    if not u:
+        return ""
+    host, path = "", ""
+    if "://" in u:
+        rest = u.split("://", 1)[1]
+        authority, _, path = rest.partition("/")
+        authority = authority.rsplit("@", 1)[-1]
+        host = authority.split(":", 1)[0]
+    elif "@" in u and ":" in u.split("@", 1)[1]:
+        authority, _, path = u.split("@", 1)[1].partition(":")
+        host = authority
+    if not host:
+        return ""
+    if path.endswith(".git"):
+        path = path[:-4]
+    parts = [p for p in path.split("/") if p]
+    if len(parts) < 2:
+        return ""
+    return f"{host}/{'/'.join(parts[-2:])}".lower()
+
+
+def _git(root: Path, *args: str) -> tuple[int, str]:
+    """在 root 里跑一条只读 git 命令；失败/超时返回 (1, "")。"""
     try:
-        from . import git_workflow
-        return git_workflow.repo_root(Path(__file__).resolve().parent)
+        p = subprocess.run(["git", "-C", str(root), *args], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+    return p.returncode, (p.stdout or "").strip()
+
+
+def _source_repo() -> Path | None:
+    """本包若在 **cortex 自己的** git 源码仓里(源码安装)→返回仓根；否则 None。
+
+    光"在某个 git 仓里"不够：cortex 被 pip 装进用户项目的 venv 时，
+    `git rev-parse --show-toplevel` 会返回**用户自己的仓**，`cortex update`
+    就会在别人的仓里跑 `git pull --ff-only`。所以必须同时确证：
+    仓根含 cortex_agent/__init__.py 与 pyproject.toml，且 origin 指向官方仓库。
+    这里自己跑 git，不依赖待清理的 git_workflow 私有函数。
+    """
+    try:
+        code, out = _git(Path(__file__).resolve().parent, "rev-parse", "--show-toplevel")
+        if code != 0 or not out:
+            return None
+        root = Path(out)
+        if not (root / "cortex_agent" / "__init__.py").is_file():
+            return None
+        if not (root / "pyproject.toml").is_file():
+            return None
+        code, out = _git(root, "remote", "get-url", "origin")
+        if code != 0 or _remote_repo(out) != f"github.com/{_REPO}".lower():
+            return None
+        return root
     except Exception:
         return None
 
