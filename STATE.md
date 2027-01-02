@@ -2,24 +2,22 @@
 
 从 [TASK.md](TASK.md) 查看唯一执行队列、授权与状态。接手先核对当前版本、工作树差异及最近一片的证据。遇到不一致先记录缺口，不覆盖其他工作。
 
-## 2027-01-02 收尾记录（方案 A · 本地阶段已闭环，待批 S4 推送 CI）
+## 2027-01-02 收尾记录（方案 A · 已签发，Draft PR #1 保留未合并）
 
-- **统一主线**　`refactor/stage-a`，合并基点 `83017f2`（双线合并 `6364535`，双亲 `d5f2901` + `b44664d`）。工作区仅保留主仓 1 个 worktree、`main` / `refactor/stage-a` 2 个本地分支；历史 `tmp/`（17G）与 `build/`（27M）已清理。本地领先 `origin/refactor/stage-a` **66 个提交**（未推送）。
+- **统一主线**　`refactor/stage-a`（合并基点 `83017f2`，双亲 `d5f2901` + `b44664d`）。工作区仅保留主仓 1 个 worktree、`main` / `refactor/stage-a` 2 个本地分支；历史 `tmp/`（17G）与 `build/`（27M）已清理。已推送至 `origin/refactor/stage-a`（`6ce590b`），创建 Draft PR **#1**（`https://github.com/agertonganjacc698-ctrl/cortex-agent/pull/1`，**暂不合并**）。
 - **本轮新增修复与规划**
   - `b44664d`：固定知识新鲜度时钟，MCP stdio 桩改用 `sys.executable`（修复 9 项失败）。
   - `6364535`：登记 `cortex_agent/_sqlite.py`（`LEGACY_LAYOUT_UPPER_BOUND` 188→189，同步双摘要），移除 9 处未启用的 `# noqa: BLE001`；原工作树门禁放宽已撤回。
   - `2896256`、`88bfa32`、`83017f2`：合入员工版在途取消、运行时来源核对脚本与 `site/` 版本号（`v1.16.13`）。
-  - `15befb6`（S2 `SC28` 修复）：`lingxing_write.execute()` POST 抛 `LingXingError` 时返回 `reason="unsettled"`、`written="unknown"` 并关 `operate` 开关；`approval_flow.execute_approved()` 捕获异常不再标成 `FAILED`，改判 `unsettled`/`EXECUTING` 并关写开关；收紧 `tests/test_approval_flow.py` 断言并移除 2 处冗余 `# noqa: BLE001`（豁免总数 326→325）。
+  - `15befb6`（S2 `SC28` 修复）：`lingxing_write.execute()` POST 抛 `LingXingError` 时返回 `reason="unsettled"`、`written="unknown"` 并关 `operate` 开关；`approval_flow.execute_approved()` 捕获异常不再标成 `FAILED`，改判 `unsettled`/`EXECUTING` 并关写开关；收紧 `tests/test_approval_flow.py` 断言并移除 2 处冗余 `# noqa: BLE001`。
   - `4b65a4c`（规划）：在 [TASK.md](TASK.md) 登记独立里程碑 `F05`（多 ERP 扩展，**待批**，优先 MCP Server，不作 Stage A 收尾前置）。
   - `272ee2e`（S3 打包修复）：`pyproject.toml` 补齐 `config/*.json`、`config/**/*.json`、`config/**/*.md`，修复 `cortex_agent/config/policy.json` 等运行资源漏进 wheel。
-- **已实跑验证（macOS 本机离线）**
-  - 基线全量 `pytest`（`83017f2`）：**3888 passed, 50 skipped, 53 subtests passed**（rc=0）。
-  - S2 安全组 `bash scripts/verify.sh --only-groups --group g3-g6`（`83017f2`）：**10/10 步骤 PASS**，证据 `tmp/20270102T164514-verify.Hnp37Ocp/summary.md`。
-  - S2 `SC28` 专项（`15befb6`）：`test_approval_flow` / `test_approval_claim` / `test_lingxing_write_magnitude` / `test_executor_safety` / `test_mcp_write` **125 passed**（rc=0）。
-  - S3 wheel 构建与来源核对（`272ee2e`）：隔离临时构建 `cortex_agent-1.16.13-py3-none-any.whl`（15M，未改 `.venv`），干净 venv 安装后 `verify_employee_runtime.py --commit 272ee2ef2981af00005e9cd02871a5c2e4eecd8c` **退出 0**（`python_files=204`, `assets=110`, `sha256=2becd2286cd91ce8c5f2738b44a5a7de07f52885b42a02cf692f43af92c9f001`）。`test_packaging_builtin_model.py` **3 passed**。
-  - 静态门禁：`verify_core.py --static`、`check_suppressions.py`（违规 0，豁免 325 行）、`check_constitution.py`（Eval 381 passed）均 **PASS**。
-- **未验 / 冻结 / 待批项**
-  - S4：推送 `origin/refactor/stage-a` 与 GitHub Actions 三平台 CI 矩阵（覆盖本机跳过的 Linux / `bwrap` 50 项用例）**待批准推送**。
+  - `6ce590b`（S4 CI 修复）：`tests/test_parity_rest.py` 4 处 `os.uname().sysname != "Darwin"` 改为 `sys.platform != "darwin"`；按 CI 历史基线 `49322c6e45cf` 清理 67 处未审批/无效行内豁免（64 处 `BLE001`、1 处 `SLF001`、2 处 `F401`/`F811`），总豁免降至 **258 行**、违规 **0 行**。
+- **已实跑验证**
+  - 本机离线（macOS py3.12）：全量 `pytest`（`83017f2`）**3888 passed, 50 skipped, 53 subtests passed**；S2 `verify.sh --only-groups --group g3-g6` **10/10 PASS**（`tmp/20270102T164514-verify.Hnp37Ocp/summary.md`）；S2 `SC28` 专项 **125 passed**；S3 wheel 隔离构建 + `verify_employee_runtime.py --commit 272ee2ef2981af00005e9cd02871a5c2e4eecd8c` **退出 0**（`python_files=204`, `assets=110`, `sha256=2becd2286cd91ce8c5f2738b44a5a7de07f52885b42a02cf692f43af92c9f001`）；`test_packaging_builtin_model.py` **3 passed**；`check_suppressions.py --base 49322c6e45cfa7c86a9cad6e6ae1be75c23cc0c0` 违规 **0**；`ruff check .`、`verify_core.py --static`、`check_constitution.py`（Eval 381 passed）均 **PASS**。
+  - 远端 CI（S4，[run/53276014567](https://github.com/agertonganjacc698-ctrl/cortex-agent/actions/runs/53276014567) @ `6ce590b`）：`lint` **PASS**；`ubuntu-24.04`（py3.9 / 3.11 / 3.12，含 Linux `bwrap` 与豁免基线）**3/3 PASS**；`macos-latest` `py3.9` / `py3.11` **PASS**，`py3.12` 被取消（上轮 `53275111121` @ `ae9988b` 为 3/3 PASS，且本机 macOS py3.12 已过受影响专项 252 passed）。
+- **已知缺口 / 冻结 / 待批项**
+  - **Windows 未适配（已知缺口）**：`windows-latest` py3.9 / 3.11 / 3.12 均为 FAIL（py3.12：**73 failed / 3743 passed / 123 skipped**），集中在既有仅签 macOS 的 `A01-E/F` 路径（`tests/test_parity_rest.py` 的 `interpreter_identity_changed` 与 `os.killpg`，`tests/test_reasoning_and_verify.py` 的清单核验），以及 `tests/test_service_readiness.py` 2 项与 `tests/test_reliability.py` 1 项时序断言。按需另开 Windows 适配卡处理。
   - 未实测真实模型、真实领星 / 飞书 / MCP 凭据与 KLIEOP 宿主实机运行包。
   - `读取前门禁第一片`（阻断）、`K01/F04b/F04c/F01–F03/F05`（待批）及未列入方案 A 的低风险兼容卡维持冻结。
 
