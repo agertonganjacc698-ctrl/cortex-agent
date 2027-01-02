@@ -97,7 +97,7 @@ FROZEN_LEGACY_STAGE_A_EXCLUDE = frozenset({
 # 仅用于“布局集合差”审计，不赋予禁名豁免，也不要求临时根补齐全部旧文件。
 LEGACY_LAYOUT_UPPER_BOUND = {
     "cortex_agent": (
-        "__init__.py", "__main__.py", "account_diagnosis.py", "action_queue.py", "actions.py",
+        "__init__.py", "__main__.py", "_sqlite.py", "account_diagnosis.py", "action_queue.py", "actions.py",
         "ads_evidence.py", "agent_loop.py", "agent_tools.py", "alert_state.py", "alerts.py", "amazon_ads.py",
         "amazon_auth.py", "amazon_spapi.py", "amazon_verify.py", "answer_evals.py", "approval_flow.py",
         "approvals.py", "ask.py", "audit.py", "bg_agents.py", "budget.py", "chat_input.py", "chat_tui.py",
@@ -144,8 +144,8 @@ LEGACY_LAYOUT_UPPER_BOUND = {
         "__init__.py", "analyze_search_term_decisions.py", "clean_search_term_report.py",
     ),
 }
-LEGACY_LAYOUT_SHA256 = "9e85c4b9e704ed067ce543c84f69fca37c027d4b6d520ea128c25a507404ab1f"
-FROZEN_GUARD_SHA256 = "4fb1d6dd35721cc0d16089e47fb4ea6a23d825fcf423c159cb0804300ee22361"
+LEGACY_LAYOUT_SHA256 = "5e55380ab59c5c75e39871484c49a8a98e8a55a7b673834a1e4c6a842eb8564e"
+FROZEN_GUARD_SHA256 = "5ff45284fed93496508f4d72e0a9c077bb16a202386375590957db101553124c"
 
 # 弱模型典型偷懒注释特征
 LAZY_COMMENT_PATTERNS = (

@@ -23,7 +23,7 @@ cortex_cases() (
 
 在原工作树只读记录 `git rev-parse HEAD`、`git status --short`、`git diff --stat` 和 `git diff --cached --stat`。区分提交基线和另获授权的含差异副本，记录未跟踪文件范围、环境、解释器、pytest 版本、依赖、平台和收集配置。不得把本地修订带入干净基线。各副本独立初始化以上 Bash 环境，并为每组输出分配独立目录。D01 不改产品。版本和差异不可分辨时停止相应比较。
 
-在获准的隔离副本中用同一 Bash 会话按块执行，每次新建独立输出目录。每块立即核对退出码，非零就停止，不复用旧结果。默认范围以 `pyproject.toml` 的 `tests/` 为准，规约脚本的测试环节只覆盖 `cortex_agent/evals/`。下列函数保存收集退出码并提取带参数的完整节点 ID，每组提取行数必须等于 pytest 报告的收集数（如 `2828 tests collected in 2.34s`）。命令失败、空收集、意外目录或未知摘要格式均停止比较。
+在获准的隔离副本中用同一 Bash 会话按块执行，每次新建独立输出目录。每块立即核对退出码，非零就停止，不复用旧结果。下列函数保存收集退出码并提取带参数的完整节点 ID，每组提取行数必须等于 pytest 报告的收集数（如 `2828 tests collected in 2.34s`）。命令失败、空收集、意外目录或未知摘要格式均停止比较。
 
 ```bash
 OUT="$(mktemp -d "$PYTEST_DEBUG_TEMPROOT/collection.XXXXXXXX")" || exit 1
@@ -48,15 +48,13 @@ collect_nodes forward tests cortex_agent/evals &&
 collect_nodes reverse cortex_agent/evals tests
 ```
 
-上述整组成功后比较节点。保留重复次数。默认与 legacy、两序与独立并集的差集均应为空。默认与 forward 的差异应恰为 layered。跨版本另列新增、消失与改名节点，逐项解释，不能只比总数。
+上述整组成功后比较节点。保留重复次数。默认与两种显式顺序都应等于两套独立收集的并集。跨版本另列新增、消失与改名节点，逐项解释，不能只比总数。
 
 ```bash
 LC_ALL=C sort "$OUT/legacy.ids" "$OUT/layered.ids" >"$OUT/union.ids" &&
-diff -u "$OUT/default.ids" "$OUT/legacy.ids" &&
+diff -u "$OUT/union.ids" "$OUT/default.ids" &&
 diff -u "$OUT/union.ids" "$OUT/forward.ids" &&
-diff -u "$OUT/union.ids" "$OUT/reverse.ids" &&
-LC_ALL=C comm -13 "$OUT/default.ids" "$OUT/forward.ids" >"$OUT/extra.ids" &&
-diff -u "$OUT/layered.ids" "$OUT/extra.ids"
+diff -u "$OUT/union.ids" "$OUT/reverse.ids"
 ```
 
 收集不代表执行。D01 记录已有执行证据与缺口，实际双序运行按 G8 或已批准的全量验证范围进行。记录每条命令退出码、通过、失败、跳过与节点差集，差异未解释不合并结论。只保存脱敏摘要。
@@ -71,7 +69,7 @@ diff -u "$OUT/layered.ids" "$OUT/extra.ids"
 (cd "$C" && "$CPY" -B scripts/check_constitution.py && git diff --check)
 ```
 
-现有脚本跑新分层结构与 `cortex_agent/evals/`，旧文件扫描仍有过渡豁免。默认模式、`--new-only` 或 `--skip-tests` 都不能独立签发终验结果。
+旧文件扫描仍有过渡豁免。默认模式、`--new-only` 或 `--skip-tests` 都不能独立签发终验结果。
 
 ### A01 自验专项
 
@@ -93,6 +91,8 @@ cortex_cases tests/test_parity_rest.py tests/test_exec_sandbox.py tests/test_too
 # F
 cortex_cases tests/test_reasoning_and_verify.py tests/test_agent_discipline.py tests/test_answer_draft_reset.py tests/test_streaming.py tests/test_stream_json.py tests/test_use_tools_off.py
 ```
+
+用 `--group g0` 复测已有断言。M01 冻结输入与判据，M02–M04 补对应断言。通过离线测试不能代替同题实验。
 
 ### G0 同题验证运行时干预
 
@@ -216,7 +216,7 @@ A03–A06 用同一合成问题“德国站这款商品会断货吗，替代品�
 - **执行与取消。** 明确指定外部操作可用临时命令和脚本。验证非预置 CLI、回环 API、后台读停、超时、隔离不足和拒绝后零换路。授权成功与禁止路径都要断言真实的请求计数、退出状态及产物。
 - **任务与资金。** 同一动作最多一次有效提交，失败、取消或超时都检查账本与外部模拟器。区分待核验、失败和成功。双击、旧凭据、线上值未知或已拒绝时不得旁路重发。
 - **交付。** 逐项区分本端运行、模拟共享请求和独立 CLI。对照可读历史、知识引用、审批返回、技能来源、媒体下载与用量。以合成 CSV 验证端到端提案。
-- **记录格式。** 每片交付卡号、本仓版本与夹具版本、影响文件、调用证据、复现和修复后结果、命令与退出码、失败与跳过、未测项、上个兼容版本及回退结果。保留旧 `tests/`，变更断言须保留旧版正例，验证获准路径与越权拒绝。
+- **证据留档。** 交接只引用证据。实跑记录保留卡号、本仓版本与夹具版本、影响文件、调用证据、复现和修复后结果、命令与退出码、失败与跳过、未测项、上个兼容版本及回退结果。保留旧 `tests/`，变更断言须保留旧版正例，验证获准路径与越权拒绝。
 
 ### 轨迹质量
 

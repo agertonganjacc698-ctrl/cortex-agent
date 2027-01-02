@@ -12,19 +12,21 @@ from .. import (
     offer_audit, policy, review_audit, rule_engine, schedule, security, skills, vision, weekly_review,
 )
 
+# 2026-06 固定样例的预期结果，独立于规则引擎的计算。
+SAMPLE_DECISIONS = {
+    "asin": "B0PUBLIC01",
+    "negative_candidate_count": 1,
+    "scale_up_count": 1,
+    "reduce_bid_count": 1,
+}
+
 
 def run() -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
 
-    out = rule_engine.run(str(rule_engine.SAMPLE_CSV), site="US", output_dir=tempfile.mkdtemp())
-    summary = out["summary"]
-    golden = {
-        "asin": "B0PUBLIC01",
-        "negative_candidate_count": 1,
-        "scale_up_count": 1,
-        "reduce_bid_count": 1,
-    }
-    for key, expected in golden.items():
+    with tempfile.TemporaryDirectory() as report_dir:
+        summary = rule_engine.run(str(rule_engine.SAMPLE_CSV), site="US", output_dir=report_dir)["summary"]
+    for key, expected in SAMPLE_DECISIONS.items():
         actual = summary.get(key)
         checks.append({
             "name": f"rule_engine.{key}",

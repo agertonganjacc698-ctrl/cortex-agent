@@ -5,10 +5,11 @@ import json
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
-PathLike = str | Path
+from .._sqlite import connect_initialized
 
+PathLike = Union[str, Path]
 DAY = 86400
 DEFAULT_COOLDOWN_SECONDS = 30 * DAY
 DEFAULT_CHECK_DELAY_SECONDS = 7 * DAY
@@ -49,9 +50,7 @@ CREATE INDEX IF NOT EXISTS idx_reject_lookup ON rejection_guard(sid, campaign_id
 
 # CAS 更新允许的列白名单：列名会拼进 SQL，绝不能由调用方随意指定。
 _APPROVAL_CAS_FIELDS = frozenset({"snapshot", "audit_id", "detail", "expires_at", "idempotency_key"})
-_LEDGER_CAS_FIELDS = frozenset(
-    {"actual_result", "net_saved_amount", "missed_orders", "eval_exported", "check_due_at"}
-)
+_LEDGER_CAS_FIELDS = frozenset({"actual_result", "net_saved_amount", "missed_orders", "eval_exported", "check_due_at"})
 _JSON_FIELDS = frozenset({"snapshot", "actual_result"})
 
 
@@ -65,16 +64,19 @@ def _as_json(value: Any) -> Optional[str]:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _init_db(conn: sqlite3.Connection) -> None:
+    conn.row_factory = sqlite3.Row
+    conn.executescript(_SCHEMA)
+    conn.commit()
+
+
 class Store:
     def __init__(self, db_path: PathLike = ":memory:") -> None:
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             self.db_path = str(Path(self.db_path).expanduser())
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.executescript(_SCHEMA)
-        self.conn.commit()
+        self.conn = connect_initialized(self.db_path, _init_db)
 
     def close(self) -> None:
         self.conn.close()

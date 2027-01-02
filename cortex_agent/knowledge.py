@@ -15,6 +15,7 @@ import difflib
 import html
 import io
 import zipfile
+from contextlib import closing
 from importlib import resources
 from pathlib import Path
 import time
@@ -22,6 +23,10 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import config, locking, security
+from ._sqlite import connect_initialized
+
+
+_clock = time.time  # 新鲜度判定用的时钟，测试可替换
 
 
 class KnowledgeConflictError(RuntimeError):
@@ -644,7 +649,7 @@ def _freshness(card: dict[str, Any]) -> str:
             continue
     if parsed is None:
         return "reviewed"
-    now = datetime.fromtimestamp(time.time())
+    now = datetime.fromtimestamp(_clock())
     months = (now.year - parsed.year) * 12 + (now.month - parsed.month)
     if months <= 6:
         return "current"
@@ -2867,7 +2872,10 @@ def rebuild() -> dict[str, Any]:
 def _conn() -> sqlite3.Connection:
     p = _index_file()
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p))
+    return connect_initialized(str(p), _init_db)
+
+
+def _init_db(conn: sqlite3.Connection) -> None:
     conn.row_factory = sqlite3.Row
     conn.execute("""CREATE TABLE IF NOT EXISTS cards (
         id TEXT PRIMARY KEY,
@@ -2888,7 +2896,6 @@ def _conn() -> sqlite3.Connection:
     _ensure_column(conn, "cards", "category", "TEXT")
     _ensure_column(conn, "cards", "freshness", "TEXT")
     _ensure_column(conn, "cards", "source_quality", "TEXT")
-    return conn
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
@@ -2906,63 +2913,61 @@ def _fts_ok(conn: sqlite3.Connection) -> bool:
 
 
 def rebuild_index() -> dict[str, Any]:
-    conn = _conn()
-    fts = _fts_ok(conn)
-    conn.execute("DELETE FROM cards")
-    if fts:
-        conn.execute("DELETE FROM cards_fts")
-    count = 0
-    for card in list_cards():
-        body = _read_body(card)
-        body_hash = card.get("body_hash") or _hash(body)
-        tags = ",".join(card.get("tags") or [])
-        conn.execute(
-            "INSERT OR REPLACE INTO cards "
-            "(id,title,category,scope,source_type,confidence,freshness,source_quality,retrieved_at,license,body_hash,tags,source_url,body) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                card["id"], card.get("title", ""), card.get("category", ""),
-                card.get("scope", "builtin"),
-                card.get("source_type", ""), card.get("confidence", ""),
-                card.get("freshness", ""), card.get("source_quality", ""),
-                card.get("retrieved_at", ""), card.get("license", ""),
-                body_hash, tags, card.get("source_url", ""), body,
-            ),
-        )
+    with closing(_conn()) as conn:
+        fts = _fts_ok(conn)
+        conn.execute("DELETE FROM cards")
         if fts:
-            conn.execute("INSERT INTO cards_fts (id, title, tags, body) VALUES (?,?,?,?)",
-                         (card["id"], card.get("title", ""), tags, body))
-        count += 1
-    conn.commit()
-    conn.close()
+            conn.execute("DELETE FROM cards_fts")
+        count = 0
+        for card in list_cards():
+            body = _read_body(card)
+            body_hash = card.get("body_hash") or _hash(body)
+            tags = ",".join(card.get("tags") or [])
+            conn.execute(
+                "INSERT OR REPLACE INTO cards "
+                "(id,title,category,scope,source_type,confidence,freshness,source_quality,retrieved_at,license,body_hash,tags,source_url,body) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    card["id"], card.get("title", ""), card.get("category", ""),
+                    card.get("scope", "builtin"),
+                    card.get("source_type", ""), card.get("confidence", ""),
+                    card.get("freshness", ""), card.get("source_quality", ""),
+                    card.get("retrieved_at", ""), card.get("license", ""),
+                    body_hash, tags, card.get("source_url", ""), body,
+                ),
+            )
+            if fts:
+                conn.execute("INSERT INTO cards_fts (id, title, tags, body) VALUES (?,?,?,?)",
+                             (card["id"], card.get("title", ""), tags, body))
+            count += 1
+        conn.commit()
     return {"cards": count, "fts": fts, "db": str(_index_file()), "source_registry": source_registry()["summary"]}
 
 
 def search_index(query: str, limit: int = 5) -> list[dict[str, Any]]:
     if not _index_file().exists():
         rebuild_index()
-    conn = _conn()
-    rows = []
-    try:
-        if _fts_ok(conn):
-            rows = conn.execute(
-                "SELECT c.* FROM cards_fts f JOIN cards c ON c.id=f.id "
-                "WHERE cards_fts MATCH ? LIMIT ?",
-                (query, limit),
-            ).fetchall()
-        if not rows:
+    with closing(_conn()) as conn:
+        rows = []
+        try:
+            if _fts_ok(conn):
+                rows = conn.execute(
+                    "SELECT c.* FROM cards_fts f JOIN cards c ON c.id=f.id "
+                    "WHERE cards_fts MATCH ? LIMIT ?",
+                    (query, limit),
+                ).fetchall()
+            if not rows:
+                like = f"%{query}%"
+                rows = conn.execute(
+                    "SELECT * FROM cards WHERE id LIKE ? OR title LIKE ? OR tags LIKE ? OR body LIKE ? LIMIT ?",
+                    (like, like, like, like, limit),
+                ).fetchall()
+        except Exception:
             like = f"%{query}%"
             rows = conn.execute(
                 "SELECT * FROM cards WHERE id LIKE ? OR title LIKE ? OR tags LIKE ? OR body LIKE ? LIMIT ?",
                 (like, like, like, like, limit),
             ).fetchall()
-    except Exception:
-        like = f"%{query}%"
-        rows = conn.execute(
-            "SELECT * FROM cards WHERE id LIKE ? OR title LIKE ? OR tags LIKE ? OR body LIKE ? LIMIT ?",
-            (like, like, like, like, limit),
-        ).fetchall()
-    conn.close()
     out = []
     for row in rows:
         d = dict(row)

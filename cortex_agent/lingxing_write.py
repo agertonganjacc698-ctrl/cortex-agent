@@ -10,6 +10,7 @@ OP_TYPES / build_body / 路由 / 回滚 逐字段对齐 klieop `lingxing_operate
 """
 from __future__ import annotations
 
+import math
 import time
 from typing import Any, Optional
 
@@ -105,18 +106,70 @@ def build_body(intent: dict[str, Any]) -> dict[str, Any]:
 
 
 # ── 幅度硬闸 ─────────────────────────────────────────────────────────────────
+def _finite_number(v: Any) -> Optional[float]:
+    """把值规整成有限浮点数；缺失/不可解析/NaN/inf 一律返回 None（fail-closed 的信号）。"""
+    if v is None or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def magnitude_ok(intent: dict[str, Any]) -> tuple[bool, str]:
     op = OP_TYPES.get(intent.get("op_type") or "")
     if not op or op["category"] == "add":
         return True, ""
     nf = op["num_field"]
-    new = (intent.get("change") or {}).get(nf)
+    change = intent.get("change") or {}
+    new = change.get(nf)
     old = (intent.get("before") or {}).get(nf)
-    if new is None or not old:
-        return True, ""
-    pct = abs(float(new) - float(old)) / float(old)
+    if new is None:
+        # 纯状态类变更（如 state）不涉及数值幅度；既没数值也没状态的是空写，拒绝。
+        if change.get("state"):
+            return True, ""
+        return False, "缺少目标值（数值与状态都为空），拒绝写入"
+    oldf = _finite_number(old)
+    if oldf is None or oldf <= 0:
+        return False, "缺少可用基线（before 缺失/非正/非有限值），无法核算幅度，拒绝写入"
+    newf = _finite_number(new)
+    if newf is None:
+        return False, "目标值非有限数值（NaN/inf），拒绝写入"
+    pct = abs(newf - oldf) / oldf
     if pct > MAX_CHANGE_PCT + 1e-9:
         return False, f"调整幅度 {pct:+.0%} 超过 ±{int(MAX_CHANGE_PCT*100)}% 上限"
+    return True, ""
+
+
+def _magnitude_against_live(intent: dict[str, Any], live: Optional[dict[str, Any]]) -> tuple[bool, str]:
+    """写前用线上实时值复检：线上值与审批基线不一致 → 拒绝并要求重新审批。
+
+    不是只在「按线上值重算超 ±20%」时才拒绝：审批的语义是 before → after，
+    线上值一旦漂移，这次批准的幅度/落点就变了，必须让人重新看过再批。
+    """
+    op = OP_TYPES.get(intent.get("op_type") or "")
+    if not op or op["category"] == "add":
+        return True, ""
+    nf = op["num_field"]
+    if live is None or nf not in live:  # 线上值不可得 → fail-closed，绝不拿审批基线冒充线上值
+        return False, "无法获取线上实时值，拒绝写入（请稍后重试或重新审批）"
+    live_val = live[nf]
+    livef = _finite_number(live_val)
+    if livef is None or livef <= 0:
+        return False, f"线上实时值不可用（{live_val!r}），拒绝写入（请稍后重试或重新审批）"
+    if (intent.get("change") or {}).get(nf) is not None:
+        oldf = _finite_number((intent.get("before") or {}).get(nf))
+        if oldf is None or oldf <= 0:
+            return False, "缺少可用审批基线（before 缺失/非正/非有限值），拒绝写入"
+        if not math.isclose(livef, oldf, rel_tol=1e-9, abs_tol=1e-12):
+            return False, (f"线上实时值 {live_val} 与审批基线 {oldf} 不一致，"
+                           f"实际调整语义已变化，请重新审批")
+    recheck = dict(intent)
+    recheck["before"] = {**dict(intent.get("before") or {}), nf: live_val}
+    ok, why = magnitude_ok(recheck)
+    if not ok:
+        return False, f"{why}（线上实时值 {live_val}，请重新审批）"
     return True, ""
 
 
@@ -133,10 +186,18 @@ def preview(intent: dict[str, Any]) -> str:
 
 
 # ── 写前快照（用于回滚）──────────────────────────────────────────────────────
-def _current_value(intent: dict[str, Any]) -> dict[str, Any]:
+def _current_value(intent: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """取线上实时值（写前复检 + 回滚快照）。
+
+    返回 None 明确表示「线上实时值不可得」（接口失败或找不到目标行），
+    调用方必须据此拒绝真实写入；绝不回退到审批基线冒充线上值。
+    """
     op = OP_TYPES.get(intent.get("op_type") or "", {})
-    if op.get("category") == "add" or not op.get("snapshot_dataset"):
+    if op.get("category") == "add":
         return dict(intent.get("before") or {})
+    if not op.get("snapshot_dataset"):
+        # modify 类却查不到线上值的映射：绝不能拿审批基线冒充线上值。
+        return None
     ds, idf, vf = op["snapshot_dataset"], op["snapshot_id"], op["snapshot_value"]
     tid = str(intent.get("target_id"))
     try:
@@ -148,8 +209,8 @@ def _current_value(intent: dict[str, Any]) -> dict[str, Any]:
             if len(rows) < 300:
                 break
     except LingXingError:
-        pass
-    return dict(intent.get("before") or {})
+        return None
+    return None  # 翻页完仍找不到目标行：线上值不可得
 
 
 def _extract_target_ids(res: Any) -> list[str]:
@@ -185,6 +246,12 @@ def execute(intent: dict[str, Any], dry_run: bool = True) -> dict[str, Any]:
         return {"ok": False, "dry_run": False,
                 "detail": "operate 开关未开启（cortex lingxing operate on）——拒绝真实写入"}
     snapshot = _current_value(intent)
+    if snapshot is None:
+        return {"ok": False, "dry_run": False,
+                "detail": "无法获取线上实时值，拒绝写入（请稍后重试或重新审批）"}
+    live_ok, live_why = _magnitude_against_live(intent, snapshot)
+    if not live_ok:
+        return {"ok": False, "dry_run": False, "detail": f"硬闸拦截：{live_why}"}
     try:
         res = call(route, body, method="POST")
     except LingXingError as e:
@@ -192,9 +259,13 @@ def execute(intent: dict[str, Any], dry_run: bool = True) -> dict[str, Any]:
         return {"ok": False, "dry_run": False, "detail": f"写入失败已熔断（已关 operate 开关）：{e}"}
     if op["category"] == "add":
         snapshot = {"target_ids": _extract_target_ids(res), "add": True}
-    aid = audit.record({"source": "lingxing", "op_type": intent["op_type"], "sid": intent.get("sid"),
-                        "kind": op["label"], "search_term": intent.get("keyword_text") or intent.get("target_name"),
-                        "intent": intent, "snapshot": snapshot, "route": route, "result": res})
+    try:
+        aid = audit.record({"source": "lingxing", "op_type": intent["op_type"], "sid": intent.get("sid"),
+                            "kind": op["label"], "search_term": intent.get("keyword_text") or intent.get("target_name"),
+                            "intent": intent, "snapshot": snapshot, "route": route, "result": res})
+    except Exception as exc:  # 已写的事实不能丢，绝不报成“没写”
+        return {"ok": False, "dry_run": False, "reason": "unsettled", "written": True,
+                "detail": f"写入已发出但审计落账失败：{exc}；请人工核对领星后台，勿直接重试"}
     # 记忆：本店该目标已批准执行（支撑冷却/历史）
     try:
         from . import memory

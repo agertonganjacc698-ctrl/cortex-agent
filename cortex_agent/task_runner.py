@@ -6,6 +6,7 @@ import re
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from . import config, security, session_store
 
@@ -18,12 +19,54 @@ _now = session_store.now
 
 
 def _slug(text: str) -> str:
-    s = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "-", text.strip()).strip("-").lower()
+    # 自动生成的任务 ID 保持 ASCII：只留字母数字，其余折叠成 `-`。
+    # `_task_path` 现在按路径安全校验（历史中文 ID 也要能 load），但新 ID 没理由用非 ASCII。
+    s = re.sub(r"[^A-Za-z0-9]+", "-", text.strip()).strip("-").lower()
     return s[:40] or "task"
 
 
+#: 任务 ID 里绝不能出现的字符：路径分隔符、Windows 非法字符与 NUL。
+_ID_FORBIDDEN = ("/", "\\", "\x00", ":", "*", "?", '"', "<", ">", "|")
+_WIN_RESERVED = {"CON", "PRN", "AUX", "NUL",
+                 *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+
+
+def _bad_id_text(s: str) -> bool:
+    """控制字符/空白/跨平台非法字符/Windows 保留设备名：既无兼容必要也不安全。"""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in _ID_FORBIDDEN for ch in s):
+        return True
+    return s.split(".", 1)[0].upper() in _WIN_RESERVED
+
+
+def _unsafe_id(tid: str) -> bool:
+    """ID 是否含有能逃出任务目录的成分（含一次百分号解码后的形态）。
+
+    上游 HTTP 路由常会先解码一次：`..%2Fauth` 到我们手里可能是 `../auth`，
+    也可能原样送达。两种都算非法，旧用例 `..%2Fauth` 因此仍然被拒绝。
+    """
+    if not tid or tid in {".", ".."} or _bad_id_text(tid):
+        return True
+    decoded = unquote(tid)
+    return decoded != tid and (decoded in {".", ".."} or _bad_id_text(decoded))
+
+
 def _task_path(task_id: str) -> Path:
-    return TASK_DIR / f"{task_id}.json"
+    """任务 ID → 任务文件路径。**所有入口唯一的路径构造点**，在这里一次校验到底。
+
+    口径是「路径安全」而不是 ASCII 白名单：升级前 `_slug` 允许中文，用户机器上已有
+    `20261201-发布-v2.json` 这类任务文件，它们必须还能被 load / 更新。
+    只拒绝真正危险的 ID：
+    - 空 ID、`.`、`..`；
+    - 含 `/`、`\\`、NUL（或一次百分号解码后含这些）的 ID；
+    - `resolve()` 之后父目录不再是 `TASK_DIR` 的 ID（`../auth`、指向外部的符号链接）。
+    """
+    tid = str(task_id or "")
+    if _unsafe_id(tid):
+        raise ValueError(f"非法任务 ID：{task_id!r}")
+    base = TASK_DIR.resolve()
+    if (base / f"{tid}.json").resolve().parent != base:
+        raise ValueError(f"非法任务 ID：{task_id!r}（越出任务目录）")
+    return TASK_DIR / f"{tid}.json"
 
 
 def _ensure() -> None:
@@ -43,7 +86,10 @@ def create(title: str, steps: list[str] | None = None, notes: str = "", workspac
     if not title:
         raise ValueError("title 不能为空")
     ts = time.strftime("%Y%m%d%H%M%S", time.localtime())
-    task_id = f"{ts}-{_slug(title)}"
+    base_id = f"{ts}-{_slug(title)}"
+    task_id, n = base_id, 2
+    while _task_path(task_id).exists():   # 同秒同标题不能互相覆盖
+        task_id, n = f"{base_id}-{n}", n + 1
     task = {
         "id": task_id,
         "title": title,

@@ -1108,6 +1108,20 @@ def _record_change(ctx, path, action: str, old: str, new: str, scope: str = "fil
         return
 
 
+def _preview_old_text(p: Path) -> str | None:
+    """给 diff 预览用的旧内容；凭据文件返回 None（绝不读原文）。
+
+    check_path 已经把凭据路径挡在门外，这里是第二道闸：预览会原样进对话和
+    file_change 事件流，就算以后有人放宽 policy，密钥也不能从这条路出去。
+    """
+    if policy.is_secret_path(p):
+        return None
+    try:
+        return p.read_text(encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def t_write_file(args: dict, ctx) -> str:
     path = str(args.get("path", "") or "")
     content = args.get("content", "")
@@ -1120,22 +1134,17 @@ def t_write_file(args: dict, ctx) -> str:
     exists = p.exists()
     preview = f"写文件 {_disp(p)}（{'覆盖' if exists else '新建'}，{len(content)} 字）"
     if exists:
-        try:
-            preview += "\n" + panels.render_diff(p.read_text(encoding="utf-8"), content, p.name)
-        except Exception:
-            pass
+        old = _preview_old_text(p)
+        if old is not None:
+            preview += "\n" + panels.render_diff(old, content, p.name)
     ok, msg = _gate(ctx, "write_file", preview, detail={"path": str(p)})
     if not ok:
         return msg
     from . import checkpoints
     checkpoints.capture(ctx, p)
     try:
-        before = ""
-        if exists:
-            try:
-                before = p.read_text(encoding="utf-8")
-            except Exception:  # noqa: BLE001 — 读不到就当新建，diff 退化成全量新增
-                before = ""
+        # 凭据文件不读旧内容：file_change 事件里的 diff 也是预览，同样不能带出密钥原文。
+        before = (_preview_old_text(p) or "") if exists else ""
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
         checkpoints.committed(ctx, p)
@@ -1147,6 +1156,7 @@ def t_write_file(args: dict, ctx) -> str:
 
 def t_edit_file(args: dict, ctx) -> str:
     p = _ws_path(ctx, args.get("path", ""))
+    # 凭据路径在这里就被拒绝（与读同一个判定），一定发生在下面 read_text 之前。
     ok, msg = policy.check_path(p, "write")
     if not ok:
         return msg
@@ -4471,7 +4481,7 @@ def host_execute_verified_tests(ctx, *, root, interpreter, argv, timeout, deadli
                      interp_text=interp_info["path"])
     try:
         argv_tuple = tuple(argv)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return early("rejected", "argv_invalid", root_text=root_real,
                      interp_text=interp_info["path"])
     if not argv_tuple:

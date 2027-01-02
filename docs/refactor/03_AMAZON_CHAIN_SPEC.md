@@ -26,34 +26,9 @@
 
 ---
 
-## 二、标准内置 Skill 卡模板（每张 ≤30 行）
+## 二、内置运营卡
 
-`cortex_agent/config/skills/` 中的新内置运营卡沿用 `negative_keyword_guard` 的触发头、Workflow、Hard Stops 和 Output。以下示例中的工具名须按实际注册和权限核验，缺少证据或工具时说明缺口。
-
-此模板和行数仅约束新内置卡。独立用户技能与 KLIEOP 挂载技能保留原格式、来源及版本。手选优先，宿主已给出同一来源、ID 和版本的正文时不重复加载。发布仍走原有审批。
-
-```markdown
----
-id: amazon.search_term_neg
-title: 亚马逊搜索词否词防护
-triggers: ["否词", "否定", "negative", "搜索词", "烧钱词", "误伤"]
-required_tools: ["run_ads_rules", "check_history_rejections", "submit_proposal"]
----
-
-## Workflow
-1. 先调用 `run_ads_rules` 获取确定性规则引擎算出的候选清单，严禁跳过工具直接看原表。
-2. 逐条核对 `negative_candidate` 与 `reduce_bid` 词，检查是否命中保护词、品牌词、历史人工否决记录。
-3. 区分根因。流量完全不相关时建议精准否定，词相关但转化差时建议降竞价或转 Listing 诊断。
-4. 对孤立长尾词，优先建议 `NEGATIVE_EXACT`，避免短语否定误伤相关高转化词。
-
-## Hard Stops
-- 绝不否定 `protected_terms` 与品牌词。
-- 缺少 14 天以上样本或未触及动态花费红线时，只给 `observe`，不给否词提案。
-- 库存天数 <14 天时，禁止同步推荐任何放量或提价动作。
-
-## Output
-每条建议必须包含 `搜索词`、`活动 ID`、`30d 点击/花费/订单`、`判定标签`、`证据与根因`、`替代安全方案（若被拦截）`。
-```
+按[现有卡](../../cortex_agent/config/skills/negative_keyword_guard.md)核对实际工具与权限，缺证时说明缺口。用户和宿主技能保留原格式、来源与版本。手选优先，同一来源、ID 和版本的正文只加载一次。发布另批。
 
 ## 三、Workflow 样例 · 搜索词复核到提案
 

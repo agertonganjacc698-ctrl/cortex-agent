@@ -21,6 +21,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import config, retrieval_embeddings
+from ._sqlite import connect_initialized
 
 # RRF 的平滑常数。文献里的通用默认是 60，但那是为 TREC 那种**上千条**结果的榜单调的：
 # 1/(60+1) 和 1/(60+3) 只差 3%，在我们这种几十条的候选池上，融合会被压得几乎不起作用。
@@ -47,7 +48,10 @@ def db_path():
 
 def _conn() -> sqlite3.Connection:
     config.ensure_dirs()
-    conn = sqlite3.connect(str(db_path()))
+    return connect_initialized(str(db_path()), _init_db)
+
+
+def _init_db(conn: sqlite3.Connection) -> None:
     conn.row_factory = sqlite3.Row
     from . import memory_lock
     memory_lock.tune(conn)
@@ -58,7 +62,6 @@ def _conn() -> sqlite3.Connection:
         payload   TEXT NOT NULL,
         ts        REAL,
         PRIMARY KEY (text_hash, backend, model))""")
-    return conn
 
 
 def _hash(text: str) -> str:

@@ -14,6 +14,7 @@ M1 只读：产出候选清单 + 报告，不写入。每个杠杆独立 try/exc
 """
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
@@ -323,19 +324,22 @@ def run_store(sid: int, days: Optional[int] = None, progress: Optional[Callable]
             T, B = tgt(), brk()
             if m["acos"] is not None and m["acos"] > T and cur:
                 ideal = (m["rpc"] or 0) * T
-                new_bid = max(floor, min(ideal, cur * (1 - step)))
+                # 单步封顶：降幅不得超过 step，且不越过 ideal（ideal 高于步长上限时
+                # 直接落到 ideal，不做无谓的深降）。floor 只会抬高结果、收紧降幅。
+                # 四舍五入到分后不得击穿 step/floor（小 bid 时 0.005 的舍入就能超 step）。
+                new_bid = _round_bid_cap(max(floor, max(ideal, cur * (1 - step))), cur, step, floor)
                 if new_bid < cur * 0.98:
                     ok, why = guard(name, "reduce_bid")
-                    cands.append(_bid_cand("降bid", sid, kid, name, cur, round(new_bid, 2), m, T, B, ok, why,
+                    cands.append(_bid_cand("降bid", sid, kid, name, cur, new_bid, m, T, B, ok, why,
                         f"ACOS {m['acos']:.0%} > 目标 {T:.0%}（{m['clicks']}点击≥{bid_clicks}）→ 降bid至 RPC×目标，单步≤{int(step*100)}%",
-                        f"高ACOS控本：{cur}→{round(new_bid,2)}"))
+                        f"高ACOS控本：{cur}→{new_bid}"))
             elif m["orders"] == 0 and cur:
-                new_bid = max(floor, cur * (1 - step))
+                new_bid = _round_bid_cap(max(floor, cur * (1 - step)), cur, step, floor)
                 if new_bid < cur * 0.98:
                     ok, why = guard(name, "reduce_bid")
-                    cands.append(_bid_cand("降bid", sid, kid, name, cur, round(new_bid, 2), m, T, B, ok, why,
+                    cands.append(_bid_cand("降bid", sid, kid, name, cur, new_bid, m, T, B, ok, why,
                         f"{m['clicks']}点击 0单（花费{m['spend']}）→ 降bid {int(step*100)}%",
-                        f"高点击0单：{cur}→{round(new_bid,2)}（持续无效可考虑暂停）"))
+                        f"高点击0单：{cur}→{new_bid}（持续无效可考虑暂停）"))
             elif m["orders"] >= scale_orders and m["acos"] is not None and m["acos"] <= 0.8 * T and cur:
                 ideal = (m["rpc"] or 0) * T
                 new_bid = min(cur * (1 + step), ideal)
@@ -381,6 +385,15 @@ def run_store(sid: int, days: Optional[int] = None, progress: Optional[Callable]
     return {"sid": sid, "window_days": win, "margin": margin, "target_acos": target,
             "breakeven_acos": breakeven, "note": note, "count": len(cands), "candidates": cands,
             "uncovered_guards": list(term_taxonomy.UNCOVERED_GUARDS)}
+
+
+def _round_bid_cap(value: float, cur: float, step: float, floor: float) -> float:
+    """舍入到分后不得击穿单步封顶与 floor 下限（必要时向上取到分）。"""
+    rounded = round(value, 2)
+    min_keep = max(floor, cur * (1 - step))
+    if rounded < min_keep - 1e-9:
+        rounded = math.ceil(min_keep * 100 - 1e-9) / 100
+    return round(rounded, 2)
 
 
 def _bid_cand(lever, sid, kid, name, cur, new_bid, m, target, breakeven, ok, why, rule, rationale):

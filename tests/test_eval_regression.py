@@ -5,27 +5,37 @@
 """
 from __future__ import annotations
 
-from cortex_agent import rule_engine
+import re
 
-# 样例 search-term-report 的冻结决策快照（实现退化即变红）
-GOLDEN = {
-    "asin": "B0PUBLIC01",
-    "negative_candidate_count": 1,
-    "scale_up_count": 1,
-    "reduce_bid_count": 1,
-}
+from cortex_agent import rule_engine
+from cortex_agent.evals.product import SAMPLE_DECISIONS
 
 
 def test_vendored_engine_decisions_stable(tmp_path):
-    # 用 pytest 的 tmp_path 而不是 tempfile.mkdtemp()：后者没人删，每跑一次往 /tmp 漏一个
     out = rule_engine.run(str(rule_engine.SAMPLE_CSV), site="US", output_dir=str(tmp_path))
     s = out["summary"]
-    for k, v in GOLDEN.items():
+    for k, v in SAMPLE_DECISIONS.items():
         assert s.get(k) == v, f"决策回归：{k} 期望 {v}，实际 {s.get(k)}"
 
 
 def test_report_has_required_sections(tmp_path):
     out = rule_engine.run(str(rule_engine.SAMPLE_CSV), site="US", output_dir=str(tmp_path))
-    md = out["report_md"]
-    # 报告分区不应丢失（否词/放量/降bid 任一分区缺失即退化）
-    assert "否" in md and ("放量" in md or "加" in md or "bid" in md.lower())
+    expected = {
+        "否词候选": ["karaoke machine remote replacement"],
+        "控成本候选": ["jbl karaoke machine with screen"],
+        "放量候选": ["karaoke machine with lyrics display"],
+    }
+    # 只看各候选区的搜索词列，不能把摘要或其他区重复出现的同一词当成证据。
+    actual = {section: [] for section in expected}
+    section = column = None
+    for line in out["report_md"].splitlines():
+        heading = re.match(r"^\s*#{1,6}\s+(.+?)\s*#*\s*$", line)
+        if heading:
+            section, column = heading[1], None
+        elif section in actual and "|" in line:
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if "搜索词" in cells:
+                column = cells.index("搜索词")
+            elif column is not None and not re.fullmatch(r":?-+:?", cells[column]):
+                actual[section].append(cells[column])
+    assert actual == expected

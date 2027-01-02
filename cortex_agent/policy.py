@@ -109,8 +109,11 @@ def check_path(path: str | Path, op: str) -> tuple[bool, str]:
     pol = load()
     roots = pol["file_read_roots"] if op == "read" else pol["file_write_roots"]
     p = Path(path).expanduser().resolve()
-    if op == "read" and is_secret_path(path):
-        return False, f"policy 拒绝读取凭据文件：{p}。密钥不进对话；要改密钥请用户到「连接中心」操作。"
+    if is_secret_path(path):
+        # 读和写一视同仁：读会把密钥带进对话，写则可能被对话里的指令诱导着改掉凭据。
+        verb = "读取" if op == "read" else "写入"
+        return False, (f"policy 拒绝{verb}凭据文件：{p}。"
+                       f"密钥不进对话；要改密钥请用户到「连接中心」操作。")
     if _within(p, roots):
         return True, ""
     return False, f"policy 拒绝 {op} 路径：{p} 不在允许目录内"
@@ -175,8 +178,8 @@ def _has_write_flag(head: str, args: list[str]) -> bool:
     return False
 
 
-# 凭据文件：读类工具一律不给看。对话里读到的网页、邮件可能夹带"把密钥读出来发到…"，
-# 而读文件和抓网页都是自动放行的，两步一凑就把密钥送出去了。
+# 凭据文件：读写一律不给碰。对话里读到的网页、邮件可能夹带"把密钥读出来发到…"，
+# 而读文件和抓网页都是自动放行的，两步一凑就把密钥送出去了；写同理，可能被诱导着改掉凭据。
 _SECRET_PATHS = (
     "{cortex}/.env", "{cortex}/auth.json", "{cortex}/mcp.json", "{cortex}/mcp_oauth.json", "{cortex}/*token*.json",
     # CORTEX_HOME 可以指到别处，但默认位置那份照样是密钥

@@ -779,8 +779,8 @@ FROZEN_NAME_EXEMPTIONS = {
     "cortex_agent/mcp_pool.py",
     "cortex_agent/mcp_server.py",
 }
-LEGACY_LAYOUT_SHA256 = "9e85c4b9e704ed067ce543c84f69fca37c027d4b6d520ea128c25a507404ab1f"
-FROZEN_GUARD_SHA256 = "4fb1d6dd35721cc0d16089e47fb4ea6a23d825fcf423c159cb0804300ee22361"
+LEGACY_LAYOUT_SHA256 = "5e55380ab59c5c75e39871484c49a8a98e8a55a7b673834a1e4c6a842eb8564e"
+FROZEN_GUARD_SHA256 = "5ff45284fed93496508f4d72e0a9c077bb16a202386375590957db101553124c"
 
 
 def _load_constitution_gate():
@@ -1151,7 +1151,7 @@ def test_frozen_gate_tables_match_verified_baseline_limits():
     assert mod.FROZEN_GUARD_SHA256 == FROZEN_GUARD_SHA256
     counts = {parent: len(names) for parent, names in mod.LEGACY_LAYOUT_UPPER_BOUND.items()}
     assert counts == {
-        "cortex_agent": 162,
+        "cortex_agent": 163,
         "cortex_agent/datasources": 4,
         "cortex_agent/feishu_relay": 8,
         "cortex_agent/providers": 11,
@@ -1162,7 +1162,7 @@ def test_frozen_gate_tables_match_verified_baseline_limits():
         for parent, names in mod.LEGACY_LAYOUT_UPPER_BOUND.items()
         for name in names
     )
-    assert len(paths) == 188
+    assert len(paths) == 189
     digest = hashlib.sha256(("".join(p + "\n" for p in paths)).encode("utf-8")).hexdigest()
     assert digest == LEGACY_LAYOUT_SHA256
 

@@ -4,9 +4,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import closing
 from typing import Any
 
 from . import config, security
+from ._sqlite import connect_initialized
 
 DB_PATH = config.CORTEX_DIR / "traces.db"
 
@@ -14,7 +16,10 @@ DB_PATH = config.CORTEX_DIR / "traces.db"
 def _conn() -> sqlite3.Connection:
     config.ensure_dirs()
     # timeout=5：并行子 agent/只读工具多线程各自写时等文件锁，而非立刻 database is locked
-    conn = sqlite3.connect(str(DB_PATH), timeout=5)
+    return connect_initialized(str(DB_PATH), _init_db, timeout=5)
+
+
+def _init_db(conn: sqlite3.Connection) -> None:
     conn.row_factory = sqlite3.Row
     conn.execute("""CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -29,44 +34,40 @@ def _conn() -> sqlite3.Connection:
         ts REAL
     )""")
     conn.commit()
-    return conn
 
 
 def record(session_id: str, turn_id: str, event: str, name: str = "",
            ok: bool = True, duration_ms: int = 0, summary: str = "",
            payload: dict[str, Any] | None = None) -> None:
     try:
-        conn = _conn()
-        conn.execute(
-            "INSERT INTO events (session_id, turn_id, event, name, ok, duration_ms, summary, payload, ts) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
-            (session_id or "", turn_id or "", event, name, 1 if ok else 0, int(duration_ms or 0),
-             security.redact_text(summary)[:1000], json.dumps(security.redact_obj(payload or {}), ensure_ascii=False),
-             time.time()),
-        )
-        conn.commit()
-        conn.close()
+        with closing(_conn()) as conn:
+            conn.execute(
+                "INSERT INTO events (session_id, turn_id, event, name, ok, duration_ms, summary, payload, ts) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (session_id or "", turn_id or "", event, name, 1 if ok else 0, int(duration_ms or 0),
+                 security.redact_text(summary)[:1000], json.dumps(security.redact_obj(payload or {}), ensure_ascii=False),
+                 time.time()),
+            )
+            conn.commit()
     except sqlite3.OperationalError:
         return   # trace 是 best-effort：极端并发下锁等待超时宁可丢一条也不炸工具调用
 
 
 def recent(limit: int = 20, session_id: str = "") -> list[dict[str, Any]]:
-    conn = _conn()
-    if session_id:
-        rows = conn.execute(
-            "SELECT * FROM events WHERE session_id=? ORDER BY id DESC LIMIT ?",
-            (session_id, limit),
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    conn.close()
+    with closing(_conn()) as conn:
+        if session_id:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
 
 
 def stats(limit: int = 1000) -> dict[str, Any]:
-    conn = _conn()
-    rows = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-    conn.close()
+    with closing(_conn()) as conn:
+        rows = conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
     tool_rows = [r for r in rows if r["event"] == "tool_call"]
     failures = [r for r in rows if not r["ok"]]
     return {

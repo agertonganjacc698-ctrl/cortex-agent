@@ -78,7 +78,7 @@ anthropic = ["anthropic>=0.69"]
 semantic = ["sentence-transformers>=3.0"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "cortex_agent/evals"]
 markers = ["slow: 真跑构建/模型的重测试，默认可用 -m 'not slow' 跳过"]
 
 [tool.ruff]

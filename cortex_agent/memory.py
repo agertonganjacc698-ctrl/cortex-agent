@@ -10,12 +10,15 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from typing import Any, Optional
 
-from . import config, memory_store, textseg
+from . import config, locking, memory_store, textseg
+from ._sqlite import connect_initialized
 
 DB_PATH = config.CORTEX_DIR / "memory.db"
 _FTS_OK: Optional[bool] = None
@@ -107,7 +110,10 @@ def _detect_tok(conn: sqlite3.Connection) -> bool:
 
 def _conn() -> sqlite3.Connection:
     config.ensure_dirs()
-    conn = sqlite3.connect(str(DB_PATH))
+    return connect_initialized(str(DB_PATH), _init_db)
+
+
+def _init_db(conn: sqlite3.Connection) -> None:
     conn.row_factory = sqlite3.Row
     from . import memory_lock
     memory_lock.tune(conn)   # WAL + busy_timeout：多端同时用时不再 'database is locked'
@@ -120,7 +126,6 @@ def _conn() -> sqlite3.Connection:
     _detect_fts(conn)
     _detect_tok(conn)
     conn.commit()
-    return conn
 
 
 def _index(conn: sqlite3.Connection, text: str, asin: str, ts: float) -> None:
@@ -141,50 +146,47 @@ def _index(conn: sqlite3.Connection, text: str, asin: str, ts: float) -> None:
 def record_decision(asin: str, term: str, kind: str, decision: str, note: str = "") -> None:
     """decision: approve | reject。"""
     ts = time.time()
-    conn = _conn()
-    conn.execute("INSERT INTO decisions (asin, term, kind, decision, ts, note) VALUES (?,?,?,?,?,?)",
-                 (asin or "", term, kind, decision, ts, note))
-    _index(conn, f"[决策] {decision} {kind} “{term}” {note}", asin or "", ts)
-    conn.commit(); conn.close()
+    with closing(_conn()) as conn:
+        conn.execute("INSERT INTO decisions (asin, term, kind, decision, ts, note) VALUES (?,?,?,?,?,?)",
+                     (asin or "", term, kind, decision, ts, note))
+        _index(conn, f"[决策] {decision} {kind} “{term}” {note}", asin or "", ts)
+        conn.commit()
 
 
 def record_run(asin: str, negatives: int = 0, scale: int = 0, reduce: int = 0, note: str = "") -> None:
     ts = time.time()
-    conn = _conn()
-    conn.execute("INSERT INTO runs (asin, ts, negatives, scale, reduce, note) VALUES (?,?,?,?,?,?)",
-                 (asin or "", ts, negatives, scale, reduce, note))
-    _index(conn, f"[巡检] {asin} 否词{negatives}/放量{scale}/降bid{reduce} {note}", asin or "", ts)
-    conn.commit(); conn.close()
+    with closing(_conn()) as conn:
+        conn.execute("INSERT INTO runs (asin, ts, negatives, scale, reduce, note) VALUES (?,?,?,?,?,?)",
+                     (asin or "", ts, negatives, scale, reduce, note))
+        _index(conn, f"[巡检] {asin} 否词{negatives}/放量{scale}/降bid{reduce} {note}", asin or "", ts)
+        conn.commit()
 
 
 def was_rejected(asin: str, term: str, kind: str) -> bool:
     """该 ASIN+词+动作 最近一次人工裁决是否为 reject。"""
-    conn = _conn()
-    row = conn.execute(
-        "SELECT decision FROM decisions WHERE asin=? AND term=? AND kind=? ORDER BY ts DESC LIMIT 1",
-        (asin or "", term, kind)).fetchone()
-    conn.close()
+    with closing(_conn()) as conn:
+        row = conn.execute(
+            "SELECT decision FROM decisions WHERE asin=? AND term=? AND kind=? ORDER BY ts DESC LIMIT 1",
+            (asin or "", term, kind)).fetchone()
     return bool(row and row["decision"] == "reject")
 
 
 def days_since_last_approve(asin: str, term: str, kinds: tuple = ("reduce_bid", "scale_up")) -> Optional[float]:
     """该 ASIN+词 最近一次被批准执行(调价类)距今天数；无则 None。"""
-    conn = _conn()
-    qs = ",".join("?" * len(kinds))
-    row = conn.execute(
-        f"SELECT ts FROM decisions WHERE asin=? AND term=? AND decision='approve' AND kind IN ({qs}) "
-        "ORDER BY ts DESC LIMIT 1", (asin or "", term, *kinds)).fetchone()
-    conn.close()
+    with closing(_conn()) as conn:
+        qs = ",".join("?" * len(kinds))
+        row = conn.execute(
+            f"SELECT ts FROM decisions WHERE asin=? AND term=? AND decision='approve' AND kind IN ({qs}) "
+            "ORDER BY ts DESC LIMIT 1", (asin or "", term, *kinds)).fetchone()
     return (time.time() - row["ts"]) / 86400.0 if row else None
 
 
 def recent_runs(asin: str = "", limit: int = 5) -> list[dict[str, Any]]:
-    conn = _conn()
-    if asin:
-        rows = conn.execute("SELECT * FROM runs WHERE asin=? ORDER BY ts DESC LIMIT ?", (asin, limit)).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM runs ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
-    conn.close()
+    with closing(_conn()) as conn:
+        if asin:
+            rows = conn.execute("SELECT * FROM runs WHERE asin=? ORDER BY ts DESC LIMIT ?", (asin, limit)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM runs ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -225,22 +227,21 @@ def search(query: str, limit: int = 10) -> list[dict[str, Any]]:
     # 池子等于 limit 的话重排就只能在已选中的几条里换顺序，等于没重排。
     # 没有 dense 后端时 hybrid_rank 原样截前 limit 条，结果与扩池前**逐条相同**（顺序未变）。
     pool = max(limit * 4, 24)
-    conn = _conn()
-    rows = []
-    try:
-        if _TOK_OK:
-            rows = _tok_search(conn, query, pool)
-        if not rows and _FTS_OK:
-            rows = conn.execute("SELECT rowid, text, asin, ts FROM search_fts WHERE search_fts MATCH ? "
-                                "ORDER BY rank LIMIT ?", (query, pool)).fetchall()
-        if not rows:
-            rows = _like_search(conn, query, pool)
-    except Exception:
+    with closing(_conn()) as conn:
+        rows = []
         try:
-            rows = _like_search(conn, query, pool)
+            if _TOK_OK:
+                rows = _tok_search(conn, query, pool)
+            if not rows and _FTS_OK:
+                rows = conn.execute("SELECT rowid, text, asin, ts FROM search_fts WHERE search_fts MATCH ? "
+                                    "ORDER BY rank LIMIT ?", (query, pool)).fetchall()
+            if not rows:
+                rows = _like_search(conn, query, pool)
         except Exception:
-            rows = []
-    conn.close()
+            try:
+                rows = _like_search(conn, query, pool)
+            except Exception:
+                rows = []
     # score 只是内部排序用，不进对外结果（调用方按 text/asin/ts 消费，多一个键会污染 JSON 输出）
     out = [{k: r[k] for k in ("rowid", "text", "asin", "ts")} for r in rows]
     # 语义重排：没配 dense 后端时 hybrid_rank 原样返回，行为与纯词法完全一致
@@ -254,12 +255,11 @@ def search(query: str, limit: int = 10) -> list[dict[str, Any]]:
 def index_rows(limit: int = 5000) -> list[dict[str, Any]]:
     """Return memory search rows for the persistent retrieval index."""
     lim = max(1, min(int(limit or 5000), 50000))
-    conn = _conn()
-    rows = conn.execute(
-        "SELECT rowid, text, asin, ts FROM search_fts ORDER BY ts DESC LIMIT ?",
-        (lim,),
-    ).fetchall()
-    conn.close()
+    with closing(_conn()) as conn:
+        rows = conn.execute(
+            "SELECT rowid, text, asin, ts FROM search_fts ORDER BY ts DESC LIMIT ?",
+            (lim,),
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -311,13 +311,12 @@ EPISODE_PREFIXES = ("[对话:", "[会话摘要]", "[记忆]", "[决策]", "[巡�
 
 def episodes_since(ts: float = 0.0, limit: int = 200) -> list[dict[str, Any]]:
     """取某时刻之后的情景记忆，按时间正序（反思要按事情发生顺序读才看得出规律）。"""
-    conn = _conn()
-    like = " OR ".join("text LIKE ?" for _ in EPISODE_PREFIXES)
-    params: list[Any] = [f"{p}%" for p in EPISODE_PREFIXES]
-    rows = conn.execute(
-        f"SELECT rowid, text, asin, ts FROM search_fts WHERE ts > ? AND ({like}) "
-        "ORDER BY ts ASC LIMIT ?", [float(ts or 0.0), *params, int(limit)]).fetchall()
-    conn.close()
+    with closing(_conn()) as conn:
+        like = " OR ".join("text LIKE ?" for _ in EPISODE_PREFIXES)
+        params: list[Any] = [f"{p}%" for p in EPISODE_PREFIXES]
+        rows = conn.execute(
+            f"SELECT rowid, text, asin, ts FROM search_fts WHERE ts > ? AND ({like}) "
+            "ORDER BY ts ASC LIMIT ?", [float(ts or 0.0), *params, int(limit)]).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -339,16 +338,41 @@ def _backup_db_once() -> str:
 
     这是整套记忆方案里**唯一不可逆**的一步。备份只做一次（认 .bak 存在就跳过）：
     目的是"改错了能回去"，不是留一串历史版本。
+
+    必须用 SQLite 在线备份（`Connection.backup`）而不是 `shutil.copy2`：库已切 WAL，
+    最新提交还躺在 `memory.db-wal` 里、没有回写主文件，只拷主文件得到的是一份缺表少行的
+    旧快照（实测备份库里连 search_fts 表都没有）。在线备份读的是数据库的一致视图，
+    天然包含 WAL 里已提交的数据，整个过程源库仍可继续读写，产出的是页一致的快照。
     """
     src = DB_PATH
     dst = src.with_name(src.name + ".bak")
     if dst.exists() or not src.exists():
         return str(dst) if dst.exists() else ""
+    tmp = dst.with_name(dst.name + ".tmp")
     try:
-        import shutil
-        shutil.copy2(str(src), str(dst))
-        return str(dst)
-    except OSError:
+        # 跨进程锁：两个进程同时启动时只能有一个在写备份；后到者看到成品直接返回。
+        with locking.exclusive_file_lock(src.with_name(src.name + ".backup.lock")):
+            if dst.exists() or not src.exists():
+                return str(dst) if dst.exists() else ""
+            # 先备份到临时文件，成功后再原子发布成 .bak：进程中途被杀只会留下 .tmp，
+            # 不会留下一个被 dst.exists() 当成"已备份"的半截 .bak。
+            tmp.unlink(missing_ok=True)
+            src_conn = sqlite3.connect(str(src))
+            try:
+                dst_conn = sqlite3.connect(str(tmp))
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+            finally:
+                src_conn.close()
+            os.replace(tmp, dst)
+            return str(dst)
+    except Exception:  # 备份失败一律返回空，由调用方中止删除
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
         return ""
 
 
@@ -379,6 +403,10 @@ def prune_episodes(days: int = 0, *, dry_run: bool = False) -> dict[str, Any]:
                     "message": (f"{len(ids)} 条对话行超过 {days} 天"
                                 + ("（dry-run，未删）" if dry_run else "，无需清理"))}
         backup = _backup_db_once()
+        if not backup:
+            # 备份失败时绝不继续删除：这是唯一不可逆的一步，宁可这次不清。
+            return {"ok": False, "deleted": 0, "candidates": len(ids), "backup": "",
+                    "message": "备份失败，已中止清理（未删除任何记录）。"}
         marks = ",".join("?" * len(ids))
         if _TOK_OK:
             conn.execute(f"DELETE FROM search_tok WHERE src IN ({marks})", ids)
@@ -404,28 +432,50 @@ def maybe_prune_episodes() -> dict[str, Any]:
 
 
 def stats() -> dict[str, Any]:
-    conn = _conn()
-    d = conn.execute("SELECT COUNT(*) c, SUM(decision='approve') a, SUM(decision='reject') r FROM decisions").fetchone()
-    n = conn.execute("SELECT COUNT(*) c FROM runs").fetchone()["c"]
-    rows = conn.execute("SELECT COUNT(*) c FROM search_fts").fetchone()["c"]
-    toks = conn.execute("SELECT COUNT(*) c FROM search_tok").fetchone()["c"] if _TOK_OK else 0
-    conn.close()
+    with closing(_conn()) as conn:
+        d = conn.execute("SELECT COUNT(*) c, SUM(decision='approve') a, SUM(decision='reject') r FROM decisions").fetchone()
+        n = conn.execute("SELECT COUNT(*) c FROM runs").fetchone()["c"]
+        rows = conn.execute("SELECT COUNT(*) c FROM search_fts").fetchone()["c"]
+        toks = conn.execute("SELECT COUNT(*) c FROM search_tok").fetchone()["c"] if _TOK_OK else 0
     return {"decisions": d["c"] or 0, "approved": d["a"] or 0, "rejected": d["r"] or 0,
             "runs": n, "fts": _FTS_OK, "db": str(DB_PATH),
             # indexed/tokenized 不等时说明分词索引漂移了，rebuild_token_index() 可修
             "indexed": rows, "tokenized": toks, "segmented_search": bool(_TOK_OK)}
 
 
+# 账户记忆文件名只允许这些字符：真实 ASIN 是 10 位大写字母+数字，天然满足。
+# 白名单而不是黑名单——`.` `/` `\` 以及 Windows 的保留字符一次挡完。
+_ASIN_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
 def note_path(asin: str = ""):
-    if asin:
-        d = config.CORTEX_DIR / "account"
-        d.mkdir(parents=True, exist_ok=True)
-        return d / f"{asin}.md"
-    return config.CORTEX_DIR / "MEMORY.md"
+    """账户记忆 markdown 的路径。非空 asin 必须是合法 ASIN，否则抛 ValueError。
+
+    旧的 `d / f"{asin}.md"` 对 asin 不做任何校验：asin="../USER" 就能落到
+    ~/.cortex/USER.md，把全局画像覆盖掉，也能读到 account 目录之外的文件。
+    """
+    if asin is None:
+        return config.CORTEX_DIR / "MEMORY.md"
+    if not isinstance(asin, str):
+        raise ValueError(f"非法 ASIN：{asin!r}（只允许字符串）")
+    if not asin:
+        return config.CORTEX_DIR / "MEMORY.md"
+    if not _ASIN_SAFE_RE.fullmatch(asin):
+        raise ValueError(f"非法 ASIN：{asin!r}（只允许 1-32 位字母/数字/下划线/连字符）")
+    d = config.CORTEX_DIR / "account"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{asin}.md"
+    # 第二道闸：即使白名单以后被放宽，解析后的真实路径也必须仍在该账户目录内。
+    if not p.resolve().is_relative_to(d.resolve()):
+        raise ValueError(f"非法 ASIN：{asin!r}（路径越界）")
+    return p
 
 
 def read_note(asin: str = "") -> str:
-    p = note_path(asin)
+    try:
+        p = note_path(asin)
+    except ValueError:
+        return ""    # 非法 asin 一律当没有，绝不读到 account/ 之外的文件
     return p.read_text(encoding="utf-8") if p.exists() else ""
 
 
@@ -434,14 +484,17 @@ def remember(text: str, asin: str = "") -> str:
     text = (text or "").strip()
     if not text:
         return "（空，未记）"
-    p = note_path(asin)
+    try:
+        p = note_path(asin)
+    except ValueError as e:
+        return f"（未记：{e}）"
     ts = time.strftime("%Y-%m-%d %H:%M")
     head = "" if p.exists() else (f"# {asin} 运营记忆\n\n" if asin else "# cortex 记忆\n\n")
     with p.open("a", encoding="utf-8") as fh:
         fh.write(f"{head}- [{ts}] {text}\n")
-    conn = _conn()
-    _index(conn, f"[记忆] {asin} {text}", asin or "", time.time())
-    conn.commit(); conn.close()
+    with closing(_conn()) as conn:
+        _index(conn, f"[记忆] {asin} {text}", asin or "", time.time())
+        conn.commit()
     return f"已记到 {p.name}"
 
 
@@ -466,18 +519,17 @@ def sync_markdown_index() -> None:
         acc = config.CORTEX_DIR / "account"
         if acc.exists():
             paths.extend(sorted(acc.glob("*.md")))
-        conn = _conn()
-        conn.execute("DELETE FROM search_fts WHERE text LIKE '[档]%'")
-        for p in paths:
-            try:
-                text = p.read_text(encoding="utf-8")
-            except Exception:
-                continue
-            asin = p.stem if p.parent.name == "account" else ""
-            for block in (b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()):
-                _index(conn, (f"[档] {asin} {block}")[:4000], asin, time.time())
-        conn.commit()
-        conn.close()
+        with closing(_conn()) as conn:
+            conn.execute("DELETE FROM search_fts WHERE text LIKE '[档]%'")
+            for p in paths:
+                try:
+                    text = p.read_text(encoding="utf-8")
+                except Exception:
+                    continue
+                asin = p.stem if p.parent.name == "account" else ""
+                for block in (b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()):
+                    _index(conn, (f"[档] {asin} {block}")[:4000], asin, time.time())
+            conn.commit()
     except Exception:
         pass
     # 上面刚删掉一批 [档] 源行，会在分词旁路索引里留下孤儿；顺手把索引对齐。
@@ -591,9 +643,9 @@ def index_turn(role: str, text: str, session_id: str = "") -> None:
     text = (text or "").strip()
     if not text:
         return
-    conn = _conn()
-    _index(conn, f"[对话:{role}] {text[:1000]}", "", time.time())
-    conn.commit(); conn.close()
+    with closing(_conn()) as conn:
+        _index(conn, f"[对话:{role}] {text[:1000]}", "", time.time())
+        conn.commit()
 
 
 _NUDGE_KEYS = ("否词", "否决", "降bid", "加bid", "调价", "收割", "加预算", "放量")
@@ -612,9 +664,9 @@ def remember_summary(text: str, session_id: str = "") -> None:
     text = (text or "").strip()
     if not text:
         return
-    conn = _conn()
-    _index(conn, f"[会话摘要] {text[:2000]}", "", time.time())
-    conn.commit(); conn.close()
+    with closing(_conn()) as conn:
+        _index(conn, f"[会话摘要] {text[:2000]}", "", time.time())
+        conn.commit()
 
 
 def annotate(actions: list, asin: str, stability_days: int = 5) -> list:

@@ -27,8 +27,8 @@ def repo(tmp_path):
     return tmp_path
 
 
-def test_checkpoint_none_outside_git(tmp_path):
-    assert gw.checkpoint(str(tmp_path)) is None                 # 非 git 仓 → None
+def test_checkpoint_none_outside_git(outside_git):
+    assert gw.checkpoint(str(outside_git)) is None              # 非 git 仓 → None
 
 
 def test_checkpoint_and_restore_roundtrip(repo):
@@ -49,6 +49,6 @@ def test_checkpoint_captures_dirty_state(repo):
     assert ok and (repo / "a.py").read_text() == "v2\n"          # 恢复到快照时的 v2
 
 
-def test_restore_outside_git_only_conversation(tmp_path):
-    ok, msg = gw.restore_checkpoint({"head": "x"}, str(tmp_path))
+def test_restore_outside_git_only_conversation(outside_git):
+    ok, msg = gw.restore_checkpoint({"head": "x"}, str(outside_git))
     assert ok is False and "仅回退" in msg                       # 非 git 仓：只回退对话
