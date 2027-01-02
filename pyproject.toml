@@ -113,4 +113,4 @@ namespaces = true
 "cortex_agent.rule_engine_scripts" = ["*.csv"]
 # data/embedding_int8.onnx + 词表是"装完就有语义检索"的全部依赖（约 24MB）。
 # 漏进 wheel 的话不会报错，只会静默退回词法检索——tests/test_packaging_builtin_model.py 盯着这件事。
-"cortex_agent" = ["knowledge_base/*.json", "knowledge_base/**/*.md", "skills_builtin/**/*.json", "skills_builtin/**/*.md", "data/*.onnx", "data/*.json", "data/*.txt"]
+"cortex_agent" = ["config/*.json", "config/**/*.json", "config/**/*.md", "knowledge_base/*.json", "knowledge_base/**/*.md", "skills_builtin/**/*.json", "skills_builtin/**/*.md", "data/*.onnx", "data/*.json", "data/*.txt"]
