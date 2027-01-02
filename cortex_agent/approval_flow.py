@@ -167,14 +167,17 @@ def execute_approved(approval_id: str, *, operator: str = "",
     started = time.time()
     try:
         result = lingxing_write.execute(intent, dry_run=False)
-    except Exception as exc:                       # noqa: BLE001
-        approvals.mark_failed(approval_id, f"执行异常：{exc}")
-        card = feishu_card.build_failed_card(preview=appr.preview,
-                                             reason=f"执行异常：{exc}", operator=operator)
+    except Exception as exc:                       # 无法证明未发出，保留原单待核对
+        try:
+            lingxing_write.set_operate(False)
+        except Exception:                          # 关开关失败不掩盖 unsettled 结论
+            pass
+        detail = f"执行异常，写入结果未知：{exc}；请先人工核对领星后台，禁止直接重试"
+        card = feishu_card.build_text_card("⚠️ 待人工核对", detail, template="orange")
         if update_card:
             _update_card(appr, card)
-        return {"ok": False, "reason": "exception", "detail": str(exc),
-                "state": approvals.FAILED, "card": card}
+        return {"ok": False, "reason": "unsettled", "state": approvals.EXECUTING,
+                "detail": detail, "card": card}
 
     if not result.get("ok") and result.get("reason") == "unsettled":
         # 写入已发出但审计落账失败：事实是「可能已写」，绝不能标成 failed 诱导重试。

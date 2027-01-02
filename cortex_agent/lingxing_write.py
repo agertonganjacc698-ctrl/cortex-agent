@@ -256,7 +256,8 @@ def execute(intent: dict[str, Any], dry_run: bool = True) -> dict[str, Any]:
         res = call(route, body, method="POST")
     except LingXingError as e:
         set_operate(False)  # 熔断：写失败自动关开关
-        return {"ok": False, "dry_run": False, "detail": f"写入失败已熔断（已关 operate 开关）：{e}"}
+        return {"ok": False, "dry_run": False, "reason": "unsettled", "written": "unknown",
+                "detail": f"写入结果未知并已熔断（已关 operate 开关）：{e}；请先人工核对领星后台，禁止直接重试"}
     if op["category"] == "add":
         snapshot = {"target_ids": _extract_target_ids(res), "add": True}
     try:
