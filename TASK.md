@@ -95,5 +95,6 @@
 | F01 | F04c 已定路线（含留 Python），再评估成熟 Workflow 复用和回放，单独申请 | 待批 |
 | F02 | F04c 已定路线，再按可观察收益和风险分级评估进化。涉及流程的候选另须 F01 对应验证，发布、自动化独立审批 | 待批 |
 | F03 | 独立可选。G7 脱敏交接通过后另批外部 Agent 验证，不作主表前置 | 待批 |
+| F05 | 多 ERP 扩展（独立可选，**不作 Stage A 收尾前置**）。触发条件：明确选定第二家 ERP 并具备真实接口文档与测试凭据。选型顺序：**优先走 MCP Server**（复用现有 ERP 无关的 `executor.py` + `mcp_write.py` 幂等与 `unsettled` 链路）；原生 OpenAPI 按三片推进：**(1) 读侧**在 `cortex_agent/datasources/` 实现 `metrics.DataSource` 并注册（不改上层分析）；**(2) 写侧**从 `approval_flow.py` 抽出极薄 `WriteAdapter` 协议，将 `lingxing_write` 纳入其中，强制保留默认预演、±20% 硬闸先于写开关、原子认领与 `unsettled`/禁重放；**(3) 隔离验收**验证多 ERP/多店铺账号、缓存与幂等键互不串用，且未知供应商拒绝写入。**Non-goal**：未定第二家 ERP 前不预建抽象层、不批量重命名现有 `lingxing_*.py` | 待批 |
 
 **K01** 按 [七类契约](docs/tasks/F04.md)取关联项并集。模型 M01/M03/M04，输入 M01/A03–05/M02/T14/SC14，工具 SC16/A07–09/SC23–26，子任务 SC17–18/A06/SC19，事件 SC02/A02 及子片/SC11/18/22/25，审批 SC09/26/28 及止重发，交接 SC28/35。
