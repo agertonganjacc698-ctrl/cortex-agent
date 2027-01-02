@@ -2039,6 +2039,9 @@ def chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | No
         live = holder.get("live")
         if live is not None:
             live.end()
+        isolated_cancel = holder.get("isolated_cancel")
+        if isolated_cancel is not None:
+            live_turn.end_isolated(*isolated_cancel)
         if step_context is None:
             ops_bridge.release((payload or {}).get("ops_bridge"))
         isolated_sid = holder.get("isolated_sid")
@@ -2215,9 +2218,24 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     persisted_user = getattr(ctx, "persisted_user_message", None)
     # 会话 id 到手就开活轮日志 —— 从 start 这条事件起，所有事件都同时记一份，
     # 别的连接（切回来的页面、刷新后的页面、另一台机器）据此把进度接上。
+    public_sid = _public_session_id(ctx)
+    isolated_cancel = None
     if payload.get("persist", True) and not _session_persist_blocked(payload, ctx):
-        holder["live"] = live_turn.begin(_public_session_id(ctx))
-    send("start", {"ok": True, "session_id": _public_session_id(ctx), "read_only": bool(plan_mode),
+        live = live_turn.begin(public_sid)
+        if live is None:
+            busy = {"ok": False, "error": "busy", "session_id": public_sid}
+            send("error", busy)
+            return busy
+        holder["live"] = live
+    elif (payload.get("persist", True) and not getattr(ctx, "step_mode", False)
+          and not _scheduled_turn(payload, ctx) and _memory_mode(payload, ctx) == "isolated"):
+        isolated_cancel = live_turn.begin_isolated(public_sid)
+        if isolated_cancel is None:
+            busy = {"ok": False, "error": "busy", "session_id": public_sid}
+            send("error", busy)
+            return busy
+        holder["isolated_cancel"] = (public_sid, isolated_cancel)
+    send("start", {"ok": True, "session_id": public_sid, "read_only": bool(plan_mode),
                    "goal_mode": bool(getattr(ctx, "goal_mode", False)),
                    "approval": approval_mode,
                    "lane": route.lane, "lane_reason": route.reason,
@@ -2335,7 +2353,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
     consumed_injects: list[dict[str, Any]] = []
 
     def _inject_check() -> list[dict[str, Any]]:
-        if getattr(ctx, "step_mode", False):
+        if getattr(ctx, "step_mode", False) or isolated_cancel is not None:
             return []
         return turn_inbox.drain(ctx.session_id)
 
@@ -2444,7 +2462,8 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         ctx.provider = provider
         agent_provider = _NoToolCallProvider(provider) if no_tool_proxy else provider
         # 长任务（板块报告、后台命令）等结果的时候也要能被叫停，所以挂到 ctx 上
-        ctx.cancel_check = lambda: bool(getattr(holder.get("live"), "cancel_requested", False))
+        ctx.cancel_check = (isolated_cancel.is_set if isolated_cancel is not None
+                            else lambda: bool(getattr(holder.get("live"), "cancel_requested", False)))
         out = agent_loop.run_turn_stream(
             agent_provider,
             ctx,
@@ -2504,7 +2523,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
         # 不发 error：界面会把它画成红色的失败，而这不是失败，是用户改主意了。
         _persist(None)
         _finish_turn_times()
-        leftover_on_cancel = ([] if getattr(ctx, "step_mode", False)
+        leftover_on_cancel = ([] if (getattr(ctx, "step_mode", False) or isolated_cancel is not None)
                               else turn_inbox.drain_remaining(ctx.session_id))
         data = {
             "ok": True, "cancelled": True, "session_id": _public_session_id(ctx),
@@ -2579,7 +2598,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
                             for i in consumed_injects]
     # 收件箱里还剩下的：模型已经收工，这几句话这一轮读不到了。**不能无声吞掉** ——
     # 端给前端，由它当成下一轮发出去。
-    leftover = ([] if getattr(ctx, "step_mode", False)
+    leftover = ([] if (getattr(ctx, "step_mode", False) or isolated_cancel is not None)
                 else turn_inbox.drain_remaining(ctx.session_id))
     if leftover:
         data["injected_pending"] = [{"id": str(i.get("id") or ""),

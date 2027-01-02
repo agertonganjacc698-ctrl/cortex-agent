@@ -170,6 +170,7 @@ class LiveTurn:
 
 
 _LIVE: dict[str, LiveTurn] = {}
+_ISOLATED: dict[str, threading.Event] = {}
 _LOCK = threading.Lock()
 
 
@@ -180,11 +181,13 @@ def _sweep(now: float) -> None:
             _LIVE.pop(sid, None)
 
 
-def begin(session_id: str) -> LiveTurn:
+def begin(session_id: str) -> Optional[LiveTurn]:
     """开一轮。同一条会话再开一轮时，旧日志直接让位（一条会话同时只跑一轮）。"""
     now = time.time()
     with _LOCK:
         _sweep(now)
+        if session_id in _ISOLATED:
+            return None
         old = _LIVE.get(session_id)
         if old is not None and old.running:
             old.end()          # 让上一轮的跟随者收摊，别永远挂着
@@ -194,6 +197,24 @@ def begin(session_id: str) -> LiveTurn:
     # 而调用方在上一轮收尾时已经把它端走另做安排了（final 的 injected_pending）。
     turn_inbox.clear(session_id)
     return live
+
+
+def begin_isolated(session_id: str) -> Optional[threading.Event]:
+    """隔离业务轮只登记独立取消标志，不进入个人活轮表；同号有活动轮即拒绝。"""
+    event = threading.Event()
+    with _LOCK:
+        _sweep(time.time())
+        live = _LIVE.get(session_id)
+        if (live is not None and live.running) or session_id in _ISOLATED:
+            return None
+        _ISOLATED[session_id] = event
+    return event
+
+
+def end_isolated(session_id: str, event: threading.Event) -> None:
+    with _LOCK:
+        if _ISOLATED.get(session_id) is event:
+            _ISOLATED.pop(session_id, None)
 
 
 def get(session_id: str) -> Optional[LiveTurn]:
@@ -209,7 +230,13 @@ def request_cancel(session_id: str) -> bool:
     或下一个工具步边界）。**不去杀线程** —— 那会把正在写的文件、正在收尾的落盘
     停在半路上，而"停止"不该是"把现场砸烂"。
     """
-    live = get(session_id)
+    with _LOCK:
+        _sweep(time.time())
+        event = _ISOLATED.get(session_id)
+        if event is not None:
+            event.set()
+            return True
+        live = _LIVE.get(session_id)
     if live is None or not live.running:
         return False
     with live.cond:
@@ -251,3 +278,4 @@ def status(session_id: str) -> dict[str, Any]:
 def reset_for_tests() -> None:
     with _LOCK:
         _LIVE.clear()
+        _ISOLATED.clear()
