@@ -2,6 +2,27 @@
 
 从 [TASK.md](TASK.md) 查看唯一执行队列、授权与状态。接手先核对当前版本、工作树差异及最近一片的证据。遇到不一致先记录缺口，不覆盖其他工作。
 
+## 2027-01-02 收尾记录（方案 A · 本地阶段已闭环，待批 S4 推送 CI）
+
+- **统一主线**　`refactor/stage-a`，合并基点 `83017f2`（双线合并 `6364535`，双亲 `d5f2901` + `b44664d`）。工作区仅保留主仓 1 个 worktree、`main` / `refactor/stage-a` 2 个本地分支；历史 `tmp/`（17G）与 `build/`（27M）已清理。本地领先 `origin/refactor/stage-a` **66 个提交**（未推送）。
+- **本轮新增修复与规划**
+  - `b44664d`：固定知识新鲜度时钟，MCP stdio 桩改用 `sys.executable`（修复 9 项失败）。
+  - `6364535`：登记 `cortex_agent/_sqlite.py`（`LEGACY_LAYOUT_UPPER_BOUND` 188→189，同步双摘要），移除 9 处未启用的 `# noqa: BLE001`；原工作树门禁放宽已撤回。
+  - `2896256`、`88bfa32`、`83017f2`：合入员工版在途取消、运行时来源核对脚本与 `site/` 版本号（`v1.16.13`）。
+  - `15befb6`（S2 `SC28` 修复）：`lingxing_write.execute()` POST 抛 `LingXingError` 时返回 `reason="unsettled"`、`written="unknown"` 并关 `operate` 开关；`approval_flow.execute_approved()` 捕获异常不再标成 `FAILED`，改判 `unsettled`/`EXECUTING` 并关写开关；收紧 `tests/test_approval_flow.py` 断言并移除 2 处冗余 `# noqa: BLE001`（豁免总数 326→325）。
+  - `4b65a4c`（规划）：在 [TASK.md](TASK.md) 登记独立里程碑 `F05`（多 ERP 扩展，**待批**，优先 MCP Server，不作 Stage A 收尾前置）。
+  - `272ee2e`（S3 打包修复）：`pyproject.toml` 补齐 `config/*.json`、`config/**/*.json`、`config/**/*.md`，修复 `cortex_agent/config/policy.json` 等运行资源漏进 wheel。
+- **已实跑验证（macOS 本机离线）**
+  - 基线全量 `pytest`（`83017f2`）：**3888 passed, 50 skipped, 53 subtests passed**（rc=0）。
+  - S2 安全组 `bash scripts/verify.sh --only-groups --group g3-g6`（`83017f2`）：**10/10 步骤 PASS**，证据 `tmp/20270102T164514-verify.Hnp37Ocp/summary.md`。
+  - S2 `SC28` 专项（`15befb6`）：`test_approval_flow` / `test_approval_claim` / `test_lingxing_write_magnitude` / `test_executor_safety` / `test_mcp_write` **125 passed**（rc=0）。
+  - S3 wheel 构建与来源核对（`272ee2e`）：隔离临时构建 `cortex_agent-1.16.13-py3-none-any.whl`（15M，未改 `.venv`），干净 venv 安装后 `verify_employee_runtime.py --commit 272ee2ef2981af00005e9cd02871a5c2e4eecd8c` **退出 0**（`python_files=204`, `assets=110`, `sha256=2becd2286cd91ce8c5f2738b44a5a7de07f52885b42a02cf692f43af92c9f001`）。`test_packaging_builtin_model.py` **3 passed**。
+  - 静态门禁：`verify_core.py --static`、`check_suppressions.py`（违规 0，豁免 325 行）、`check_constitution.py`（Eval 381 passed）均 **PASS**。
+- **未验 / 冻结 / 待批项**
+  - S4：推送 `origin/refactor/stage-a` 与 GitHub Actions 三平台 CI 矩阵（覆盖本机跳过的 Linux / `bwrap` 50 项用例）**待批准推送**。
+  - 未实测真实模型、真实领星 / 飞书 / MCP 凭据与 KLIEOP 宿主实机运行包。
+  - `读取前门禁第一片`（阻断）、`K01/F04b/F04c/F01–F03/F05`（待批）及未列入方案 A 的低风险兼容卡维持冻结。
+
 ## 仓库维护与回归
 
 - **目标**　修正漏跑、临时文件残留、豁免扩大和断言失真。独立维护基点与回退点 `49322c6`。
