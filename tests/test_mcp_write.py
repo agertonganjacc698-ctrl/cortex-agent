@@ -5,6 +5,7 @@ import io
 import json
 import multiprocessing
 import os
+import sys
 
 import pytest
 
@@ -137,7 +138,7 @@ def test_mcp_stdio_client(tmp_path):
         "    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)\n",
         encoding="utf-8",
     )
-    client = MCPClient({"transport": "stdio", "command": "python", "args": [str(server)]})
+    client = MCPClient({"transport": "stdio", "command": sys.executable, "args": [str(server)]})
     try:
         assert client.initialize()["serverInfo"]["name"] == "fake"
         assert client.list_tools()[0]["name"] == "echo"
@@ -150,7 +151,7 @@ def test_mcp_doctor(cortex_home, capsys):
     from cortex_agent import config, mcp_status, mcp_write
     from cortex_agent.cli import build_parser
 
-    config.mcp_set_server("stdio", {"transport": "stdio", "command": "python", **mcp_write.WRITE_ACTIONS_TEMPLATE})
+    config.mcp_set_server("stdio", {"transport": "stdio", "command": sys.executable, **mcp_write.WRITE_ACTIONS_TEMPLATE})
     config.mcp_set_server("broken", {"transport": "http"})
 
     rows = mcp_status.status()

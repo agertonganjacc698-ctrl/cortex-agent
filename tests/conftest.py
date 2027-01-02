@@ -34,6 +34,18 @@ _REBIND_MODULES = ("cortex_agent.memory", "cortex_agent.memory_core", "cortex_ag
                 "cortex_agent.traces", "cortex_agent.policy")
 
 
+@pytest.fixture(autouse=True)
+def _fixed_knowledge_clock(monkeypatch):
+    """固定知识卡新鲜度时钟，避免内置卡随真实日期过期导致断言漂移。"""
+    from datetime import datetime
+
+    try:
+        from cortex_agent import knowledge
+    except ImportError:  # test_pytest_collection 会把本文件复制到不含产品包的合成项目
+        return
+    monkeypatch.setattr(knowledge, "_clock", lambda: datetime(2026, 9, 1).timestamp())
+
+
 @pytest.fixture
 def outside_git(tmp_path, monkeypatch):
     """空工作目录。上级 gitfile 指向不存在的仓库，阻止 Git 向上发现宿主仓库。"""

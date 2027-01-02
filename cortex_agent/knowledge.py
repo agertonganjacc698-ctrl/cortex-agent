@@ -26,6 +26,9 @@ from . import config, locking, security
 from ._sqlite import connect_initialized
 
 
+_clock = time.time  # 新鲜度判定用的时钟，测试可替换
+
+
 class KnowledgeConflictError(RuntimeError):
     """Raised when a reviewed draft no longer matches the current card."""
 
@@ -646,7 +649,7 @@ def _freshness(card: dict[str, Any]) -> str:
             continue
     if parsed is None:
         return "reviewed"
-    now = datetime.fromtimestamp(time.time())
+    now = datetime.fromtimestamp(_clock())
     months = (now.year - parsed.year) * 12 + (now.month - parsed.month)
     if months <= 6:
         return "current"
