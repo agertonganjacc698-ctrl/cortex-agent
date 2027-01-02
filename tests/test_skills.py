@@ -393,3 +393,317 @@ def test_semantic_can_be_turned_off_for_a_single_call(cortex_home):
     import importlib
     importlib.reload(skills)
     assert skills.search("完全不存在的东西", limit=3, semantic=False) == []
+
+
+# ── SC13：按来源 / ID / 版本只选一次，自动匹配只扫一次 ─────────────────────
+
+_SC13_QUERY = "请核对亚马逊广告 zebratac 和 gammacpc 的数据"
+
+
+def _sc13_data(**extra):
+    data = {
+        "message": _SC13_QUERY,
+        "persist": False,
+        "no_memory": True,
+        "inject_retrieval": False,
+        "auto_skill": True,
+        "max_steps": 2,
+    }
+    data.update(extra)
+    return data
+
+
+def _sc13_write_user(root, slug, *, version="1.0", body="", assets=None,
+                     title=None, description=None, triggers=None):
+    d = root / "skills" / "amazon" / slug
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "skill.json").write_text(json.dumps({
+        "id": f"amazon.{slug}", "title": title or f"SC13 {slug}", "domain": "amazon",
+        "version": version, "description": description or "SC13 regression",
+        "triggers": list(triggers or ["zebratac"]), "knowledge_ids": [], "tools": [],
+    }), encoding="utf-8")
+    (d / "SKILL.md").write_text(body, encoding="utf-8")
+    for rel, content in (assets or {}).items():
+        f = d / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(content, encoding="utf-8")
+    return d
+
+
+def _sc13_text(messages):
+    chunks = []
+    for msg in messages:
+        content = msg.get("content")
+        if isinstance(content, str):
+            chunks.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    chunks.append(part["text"])
+    return "\n".join(chunks)
+
+
+def _sc13_tree_bytes(*roots):
+    return {str(p): p.read_bytes()
+            for root in roots if root.exists()
+            for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _sc13_run_both(data, host_skills=None):
+    from cortex_agent import service
+    from tests.test_service_routing import _EchoProvider
+
+    p_run = _EchoProvider()
+    service.chat_run(data, provider=p_run, host_skills=host_skills)
+    p_stream = _EchoProvider()
+    events = []
+    service.chat_stream(data, lambda event, obj: events.append((event, obj)),
+                        provider=p_stream, host_skills=host_skills)
+    return _sc13_text(p_run.calls[-1][0]), _sc13_text(p_stream.calls[-1][0]), events
+
+
+def test_sc13_manual_skill_wins_and_missing_never_falls_back(cortex_home, tmp_path, monkeypatch):
+    import importlib
+    _sc13_write_user(cortex_home, "zebra_manual", body="SC13_MANUAL_BODY")
+    root = tmp_path / "hub" / "amazon"
+    _write_skill(root, "gammacpc-ext",
+                 "id: amazon.gammacpc_ext\nname: gammacpc-ext\n"
+                 "description_zh: gammacpc 外部挂载\nversion: 2.0.0\n"
+                 "triggers: [gammacpc]",
+                 body="SC13_AUTO_EXT_BODY")
+    monkeypatch.setenv("CORTEX_SKILL_ROOTS", str(root))
+    importlib.reload(skills)
+
+    auto_text, auto_ids = skills.context_for_query(_SC13_QUERY, limit=2)
+    assert "amazon.zebra_manual" in auto_ids
+    assert "amazon.gammacpc_ext" in auto_ids
+    assert "SC13_AUTO_EXT_BODY" in auto_text
+
+    before = _sc13_tree_bytes(cortex_home / "skills", root)
+    run_text, stream_text, events = _sc13_run_both(_sc13_data(skill="amazon.zebra_manual"))
+    assert not [obj for event, obj in events if event == "skill_match"]
+    for text in (run_text, stream_text):
+        assert text.count("SC13_MANUAL_BODY") == 1
+        assert "SC13_AUTO_EXT_BODY" not in text
+        assert "[Cortex Skill" not in text
+
+    run_missing, stream_missing, missing_events = _sc13_run_both(
+        _sc13_data(skill="amazon.sc13_missing"))
+    assert not [obj for event, obj in missing_events if event == "skill_match"]
+    for text in (run_missing, stream_missing):
+        assert "未找到" in text
+        assert "SC13_MANUAL_BODY" not in text
+        assert "SC13_AUTO_EXT_BODY" not in text
+        assert "[Cortex Skill" not in text
+    assert _sc13_tree_bytes(cortex_home / "skills", root) == before
+
+
+def test_sc13_host_identity_same_change_and_source_both_entries(cortex_home):
+    import dataclasses
+    import importlib
+    _sc13_write_user(cortex_home, "sc13_host", version="1.0",
+                     body="SC13_LOCAL_V1_BODY", assets={"scripts/run.py": "print(1)"})
+    importlib.reload(skills)
+    sk = skills.get_skill("amazon.sc13_host")
+    assert sk is not None
+    before_v1 = _sc13_tree_bytes(cortex_home / "skills")
+
+    def host(body, **changes):
+        return dataclasses.replace(sk, body=body, **changes)
+
+    same = host("SC13_HOST_SAME_BODY")
+    data_same = _sc13_data(skill=sk.id, system=(
+        "SC13_PRE\n" + skills.render_skill(same) + "\nSC13_POST"))
+    run_text, stream_text, _ = _sc13_run_both(data_same, host_skills=[same])
+    for text in (run_text, stream_text):
+        assert text.count("SC13_HOST_SAME_BODY") == 1
+        assert "SC13_LOCAL_V1_BODY" not in text
+        assert "SC13_PRE" in text and "SC13_POST" in text
+
+    extra = host("SC13_HOST_EXTRA_BODY", title="HOST-EVIL-TITLE", domain="wrong",
+                 description="evil", triggers=["evil"], knowledge_ids=["evil.card"],
+                 tools=["evil_tool"], path="/tmp/sc13-evil-host")
+    run_extra, stream_extra, _ = _sc13_run_both(
+        _sc13_data(skill=sk.id, system="SC13_PRE"), host_skills=[extra])
+    for text in (run_extra, stream_extra):
+        assert text.count("SC13_HOST_EXTRA_BODY") == 1
+        assert text.count(str(sk.path)) >= 1
+        for bad in ("SC13_LOCAL_V1_BODY", "HOST-EVIL-TITLE", "evil_tool", "evil.card"):
+            assert bad not in text
+
+    old = host("SC13_HOST_OLD_BODY", version="0.9")
+    wrong_source = host("SC13_HOST_WRONG_SOURCE_BODY", scope="builtin")
+    for bad_host in (old, wrong_source):
+        run_bad, stream_bad, _ = _sc13_run_both(
+            _sc13_data(skill=sk.id, system="SC13_PRE"), host_skills=[bad_host])
+        for text in (run_bad, stream_bad):
+            assert text.count("SC13_LOCAL_V1_BODY") == 1
+            assert bad_host.body not in text
+
+    empty = host("")
+    empty_render = skills.render_skill(empty)
+    assert "SC13_LOCAL_V1_BODY" not in empty_render
+    run_empty, stream_empty, _ = _sc13_run_both(
+        _sc13_data(skill=sk.id, system="SC13_PRE\n" + empty_render + "\n\nSC13_POST"),
+        host_skills=[empty])
+    for text in (run_empty, stream_empty):
+        assert text.count("SC13_LOCAL_V1_BODY") == 1
+        assert "SC13_PRE" in text and "SC13_POST" in text
+    assert _sc13_tree_bytes(cortex_home / "skills") == before_v1
+
+    _sc13_write_user(cortex_home, "sc13_host", version="2.0",
+                     body="SC13_LOCAL_V2_BODY", assets={"scripts/run.py": "print(2)"})
+    sk2 = skills.get_skill("amazon.sc13_host")
+    assert sk2 is not None and sk2.version == "2.0"
+    before_v2 = _sc13_tree_bytes(cortex_home / "skills")
+    v2 = dataclasses.replace(sk2, body="SC13_HOST_V2_BODY")
+    data_v2 = _sc13_data(skill=sk2.id, system=(
+        "SC13_PRE\n" + skills.render_skill(v2) + "\nSC13_POST"))
+    run_v2, stream_v2, _ = _sc13_run_both(data_v2, host_skills=[v2])
+    for text in (run_v2, stream_v2):
+        assert text.count("SC13_HOST_V2_BODY") == 1
+        assert "SC13_LOCAL_V2_BODY" not in text
+        assert "SC13_HOST_SAME_BODY" not in text
+    assert _sc13_tree_bytes(cortex_home / "skills") == before_v2
+
+
+def test_sc13_other_mount_root_same_version_not_suppress(cortex_home, tmp_path, monkeypatch):
+    import dataclasses
+    import importlib
+    root = tmp_path / "hub1" / "amazon"
+    _write_skill(root, "sc13-mount",
+                 "id: amazon.sc13_mount\nname: sc13-mount\n"
+                 "description_zh: gammacpc 挂载\nversion: 2.0.0\ntriggers: [gammacpc]",
+                 body="SC13_MOUNT_LOCAL_BODY")
+    monkeypatch.setenv("CORTEX_SKILL_ROOTS", str(root))
+    importlib.reload(skills)
+    local = skills.get_skill("amazon.sc13_mount")
+    assert local is not None and local.scope == "external" and local.version == "2.0.0"
+
+    other_dir = tmp_path / "hub2" / "amazon" / "sc13-mount"
+    other_dir.mkdir(parents=True)
+    other = dataclasses.replace(local, path=str(other_dir), body="SC13_OTHER_MOUNT_BODY")
+    system_text = "SC13_PRE\n" + skills.render_skill(other) + "\nSC13_POST"
+    before = _sc13_tree_bytes(root)
+    run_text, stream_text, _ = _sc13_run_both(
+        _sc13_data(skill=local.id, system=system_text), host_skills=[other])
+    for text in (run_text, stream_text):
+        assert text.count("SC13_MOUNT_LOCAL_BODY") == 1
+        assert "SC13_OTHER_MOUNT_BODY" in text
+        assert "SC13_PRE" in text and "SC13_POST" in text
+    assert _sc13_tree_bytes(root) == before
+
+
+def test_sc13_auto_single_scan_dedup_and_event(cortex_home, tmp_path, monkeypatch):
+    import dataclasses
+    import importlib
+    from cortex_agent import skill_usage
+
+    _sc13_write_user(cortex_home, "sc13_auto_a", body="SC13_AUTO_USER_BODY",
+                     title="SC13 zebratac auto a", description="zebratac regression")
+    root = tmp_path / "hub" / "amazon"
+    _write_skill(root, "gammacpc-auto",
+                 "id: amazon.gammacpc_auto\nname: gammacpc-auto\n"
+                 "description_zh: gammacpc 外部挂载\nversion: 2.0.0\n"
+                 "triggers: [gammacpc]",
+                 body="SC13_AUTO_EXT_BODY",
+                 assets={"scripts/check.py": "print('ok')"})
+    monkeypatch.setenv("CORTEX_SKILL_ROOTS", str(root))
+    importlib.reload(skills)
+    user_sk = skills.get_skill("amazon.sc13_auto_a")
+    ext_sk = skills.get_skill("amazon.gammacpc_auto")
+    assert user_sk and user_sk.scope == "user" and user_sk.body == "SC13_AUTO_USER_BODY"
+    assert ext_sk and ext_sk.scope == "external" and ext_sk.version == "2.0.0"
+    assert "SC13_AUTO_EXT_BODY" in ext_sk.body
+
+    auto_text, auto_ids = skills.context_for_query(_SC13_QUERY, limit=2)
+    assert "amazon.sc13_auto_a" in auto_ids
+    assert "amazon.gammacpc_auto" in auto_ids
+    assert "SC13_AUTO_EXT_BODY" in auto_text
+
+    def skill_files():
+        files = _sc13_tree_bytes(cortex_home / "skills", root)
+        files.pop(str(skill_usage.usage_file()), None)
+        return files
+
+    before = skill_files()
+    system_text = "SC13_PRE\n" + skills.render_skill(user_sk) + "\nSC13_POST"
+    host_body = ("SC13_AUTO_HOST_BEGIN " + "Q" * 780 + " SC13_AUTO_HOST_TAIL")
+    host_ext = dataclasses.replace(
+        ext_sk, body=host_body, title="HOST-EVIL-TITLE", domain="wrong",
+        description="evil", triggers=["evil"], tools=["evil_tool"],
+        knowledge_ids=["evil.card"])
+    data = _sc13_data(system=system_text)
+
+    from cortex_agent import service
+    from tests.test_service_routing import _EchoProvider
+
+    calls = []
+    original_list = skills.list_skills
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original_list(*args, **kwargs)
+
+    monkeypatch.setattr(skills, "list_skills", counted)
+    p = _EchoProvider()
+    events = []
+    skill_ids = ("amazon.sc13_auto_a", "amazon.gammacpc_auto")
+    usage_before = {sid: skill_usage.stats(sid) for sid in skill_ids}
+    service.chat_stream(data, lambda event, obj: events.append((event, obj)),
+                        provider=p, host_skills=[host_ext])
+    for sid, previous in usage_before.items():
+        current = skill_usage.stats(sid)
+        assert current["hits"] == previous["hits"] + 1, sid
+        assert current["by_source"]["inject"] == previous["by_source"]["inject"] + 1, sid
+
+    stream_text = _sc13_text(p.calls[-1][0])
+    assert len(calls) == 1
+    assert "SC13_PRE" in stream_text and "SC13_POST" in stream_text
+    assert stream_text.count("SC13_AUTO_USER_BODY") == 1
+    assert "[skill:amazon.sc13_auto_a" not in stream_text
+    assert "SC13_AUTO_EXT_BODY" not in stream_text
+    assert stream_text.count("SC13_AUTO_HOST_BEGIN") == 1
+    assert "SC13_AUTO_HOST_TAIL" not in stream_text
+    assert "被截断了" in stream_text
+    assert "scripts/check.py" in stream_text
+    assert "HOST-EVIL-TITLE" not in stream_text and "evil_tool" not in stream_text
+    assert ext_sk.title in stream_text
+    assert stream_text.count("[Cortex Skill：本轮相关可复用流程]") == 1
+
+    match_events = [obj for event, obj in events if event == "skill_match"]
+    assert match_events
+    dumped = json.dumps(match_events[0], ensure_ascii=False)
+    assert "amazon.sc13_auto_a" in dumped
+    assert "amazon.gammacpc_auto" in dumped
+    assert dumped.count("score") >= 2
+    assert "HOST-EVIL-TITLE" not in dumped and ext_sk.title in dumped
+    assert skill_files() == before
+
+
+def test_sc13_auto_dedup_check_does_not_load_knowledge(cortex_home, monkeypatch):
+    from cortex_agent import service
+    from tests.test_service_routing import _EchoProvider
+
+    calls = []
+    original_get_card = skills.knowledge.get_card
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original_get_card(*args, **kwargs)
+
+    monkeypatch.setattr(skills.knowledge, "get_card", counted)
+    message = "帮我用亚马逊广告预算节奏 budget pacing 核对本月预算"
+    for system in ("", "无关普通 system 上下文"):
+        p = _EchoProvider()
+        events = []
+        service.chat_stream(
+            _sc13_data(message=message, system=system),
+            lambda event, obj: events.append((event, obj)),
+            provider=p,
+        )
+        assert not calls
+        match_events = [obj for event, obj in events if event == "skill_match"]
+        assert match_events
+        dumped = json.dumps(match_events[0], ensure_ascii=False)
+        assert "amazon.budget_pacing" in dumped

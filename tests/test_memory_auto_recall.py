@@ -146,3 +146,214 @@ def test_dedupe_does_not_backfill_with_weaker_matches(mem):
     body2, names2 = mem.auto_recall_text("领星广告怎么优化", limit=1,
                                          exclude={"domain/领星广告方法论"})
     assert (body2, names2) == ("", [])
+
+
+# ── SC10：两账号两店不串域、内部可信 scope、no_memory 手动工具零读写 ──────────
+class _CaptureProvider:
+    """只记录模型实收上下文与工具名的假 provider（不 mock agent_loop）。"""
+
+    def __init__(self):
+        self.texts = []
+        self.tools = []
+
+    def _record(self, messages, tools):
+        self.texts.append("\n".join(
+            str(m.get("content") or "") for m in (messages or []) if isinstance(m, dict)))
+        self.tools.append([t["function"]["name"] for t in (tools or [])])
+
+    def chat(self, messages, tools=None, **kw):
+        self._record(messages, tools)
+        return {"content": "完成", "tool_calls": []}
+
+    def stream_chat(self, messages, tools=None, **kw):
+        self._record(messages, tools)
+        yield {"type": "final", "content": "完成", "tool_calls": [], "usage": {}}
+
+
+class _NamedToolProvider:
+    """真点名一个工具，再正常收尾。用于验证禁手动记忆后零派发。"""
+
+    def __init__(self, tool_name):
+        self.tool_name = tool_name
+        self.n = 0
+        self.seen_tools = []
+
+    def _out(self):
+        self.n += 1
+        if self.n == 1:
+            return {"content": "", "tool_calls": [{
+                "id": "t1", "name": self.tool_name,
+                "arguments": {"name": "x", "content": "y"},
+            }]}
+        return {"content": "完成", "tool_calls": []}
+
+    def _record(self, tools):
+        self.seen_tools.append([t["function"]["name"] for t in (tools or [])])
+
+    def chat(self, messages, tools=None, **kw):
+        self._record(tools)
+        return self._out()
+
+    def stream_chat(self, messages, tools=None, **kw):
+        self._record(tools)
+        yield {"type": "final", **self._out(), "usage": {}}
+
+
+def _seed_scoped_stores(cortex_home):
+    from cortex_agent import memory, memory_store
+    memory_store.apply("add", name="甲店广告策略", content="甲店专属：只投精准长尾词。",
+                       category="domain", description="甲店广告策略正文",
+                       keywords="广告策略,甲店", scope="账号甲/店铺甲")
+    memory_store.apply("add", name="乙店广告策略", content="乙店专属：只投品牌词。",
+                       category="domain", description="乙店广告策略正文",
+                       keywords="广告策略,乙店", scope="账号乙/店铺乙")
+    memory_store.apply("add", name="个人广告策略", content="个人无店铺偏好：回答简洁。",
+                       category="domain", description="个人广告策略说明",
+                       keywords="广告策略,个人")
+    memory.remember("全局个人画像秘密", asin="")
+    return memory, memory_store
+
+
+def test_scoped_admin_list_get_and_pending_confirm_isolated(cortex_home):
+    from cortex_agent import service
+    _, memory_store = _seed_scoped_stores(cortex_home)
+    a_scope = "账号甲/店铺甲"
+    b_scope = "账号乙/店铺乙"
+
+    rows_a = service.memory_list(authorized_scope=a_scope)
+    assert rows_a["ok"] is True
+    names_a = {r["name"] for r in rows_a["entries"]}
+    assert "甲店广告策略" in names_a
+    assert "乙店广告策略" not in names_a
+    assert "个人广告策略" not in names_a
+    assert all(r.get("scope") == a_scope for r in rows_a["entries"])
+
+    rows_b = service.memory_list(authorized_scope=b_scope)
+    names_b = {r["name"] for r in rows_b["entries"]}
+    assert "乙店广告策略" in names_b
+    assert "甲店广告策略" not in names_b
+
+    own = service.memory_get("甲店广告策略", "domain", authorized_scope=a_scope)
+    assert own["ok"] is True
+    assert own["entry"]["scope"] == a_scope
+    denied_get = service.memory_get("乙店广告策略", "domain", authorized_scope=a_scope)
+    assert denied_get["ok"] is False and denied_get["error"] == "scope_denied"
+    assert "只投品牌词" not in str(denied_get)
+    denied_list = service.memory_list(scope=b_scope, authorized_scope=a_scope)
+    assert denied_list["ok"] is False and denied_list["error"] == "scope_denied"
+    # 反向：乙账号也不能读甲店
+    assert service.memory_get("甲店广告策略", "domain", authorized_scope=b_scope)["ok"] is False
+
+    memory_store.add_pending("甲店待确认", "甲店候选记忆：否定词每周清理。",
+                             category="domain", description="甲店待确认项", scope=a_scope)
+    memory_store.add_pending("乙店待确认", "乙店候选记忆：品牌词单独分组。",
+                             category="domain", description="乙店待确认项", scope=b_scope)
+    pending_a = service.memory_pending_list(authorized_scope=a_scope)
+    pending_names = {r["name"] for r in pending_a["pending"]}
+    assert "甲店待确认" in pending_names
+    assert "乙店待确认" not in pending_names
+    assert all(r.get("scope") == a_scope for r in pending_a["pending"])
+
+    wrong = service.memory_pending_decide({"name": "乙店待确认"}, "confirm",
+                                          authorized_scope=a_scope)
+    assert wrong["ok"] is False and wrong["error"] == "scope_denied"
+    assert memory_store.get_pending("乙店待确认") is not None
+    assert memory_store.get("乙店待确认", "domain") is None
+    wrong_reject = service.memory_pending_decide({"name": "乙店待确认"}, "reject",
+                                                 authorized_scope=a_scope)
+    assert wrong_reject["ok"] is False and wrong_reject["error"] == "scope_denied"
+    assert memory_store.get_pending("乙店待确认") is not None
+
+    confirmed = service.memory_pending_decide({"name": "甲店待确认"}, "confirm",
+                                              authorized_scope=a_scope)
+    assert confirmed["ok"] is True
+    assert memory_store.get_pending("甲店待确认") is None
+    promoted = memory_store.get("甲店待确认", "domain")
+    assert promoted is not None and promoted.scope == a_scope
+
+
+def test_scoped_service_entries_auto_recall_and_digest_isolated(cortex_home, monkeypatch):
+    from cortex_agent import memory, service
+    _seed_scoped_stores(cortex_home)
+    monkeypatch.setattr(service.ops_bridge, "release", lambda *a, **k: None)
+    a_scope = "账号甲/店铺甲"
+    b_scope = "账号乙/店铺乙"
+
+    def run(entry, payload, provider, scope=""):
+        if entry == "run":
+            return service.chat_run(payload, provider=provider, authorized_scope=scope)
+        return service.chat_stream(payload, lambda *_: None, provider=provider,
+                                   authorized_scope=scope)
+
+    for entry in ("run", "stream"):
+        for scope, query, own, other in (
+            (a_scope, "甲店广告策略", "甲店广告策略", "乙店广告策略"),
+            (b_scope, "乙店广告策略", "乙店广告策略", "甲店广告策略"),
+        ):
+            provider = _CaptureProvider()
+            out = run(entry, {"message": query, "persist": False, "use_tools": False,
+                              "plan_mode": True}, provider, scope=scope)
+            assert out["ok"] is True
+            text = "\n".join(provider.texts)
+            assert own in text
+            assert memory.RECALL_MARKER in text
+            assert other not in text
+            assert "个人广告策略" not in text
+            assert "全局个人画像秘密" not in text
+
+    # 无店铺线索的本机个人对话（含仅 ops_bridge token）仍用无 scope 个人资料。
+    provider = _CaptureProvider()
+    out = run("run", {"message": "个人广告策略", "persist": False, "use_tools": False,
+                      "plan_mode": True, "ops_bridge": {"token": "local-bridge-token"}},
+              provider)
+    assert out["ok"] is True
+    personal_text = "\n".join(provider.texts)
+    assert "个人广告策略" in personal_text
+    assert "全局个人画像秘密" in personal_text
+    assert "甲店广告策略" not in personal_text
+    assert "乙店广告策略" not in personal_text
+    assert memory.RECALL_MARKER in personal_text
+
+
+def test_no_memory_blocks_manual_memory_tools_both_entries(cortex_home, monkeypatch):
+    from cortex_agent import agent_tools, service
+    calls = {"memory_read": 0, "memory_write": 0, "remember": 0}
+    monkeypatch.setitem(agent_tools._DISPATCH, "memory_read",
+                        lambda args, ctx: (calls.__setitem__("memory_read", calls["memory_read"] + 1), "SECRET")[1])
+    monkeypatch.setitem(agent_tools._DISPATCH, "memory_write",
+                        lambda args, ctx: (calls.__setitem__("memory_write", calls["memory_write"] + 1), "SECRET")[1])
+    monkeypatch.setitem(agent_tools._DISPATCH, "remember",
+                        lambda args, ctx: (calls.__setitem__("remember", calls["remember"] + 1), "SECRET")[1])
+    confirm_calls = []
+    monkeypatch.setattr(service.memory_reflect, "maybe_confirm_pending",
+                        lambda *a, **k: (confirm_calls.append(1), {"asked": False})[1])
+    monkeypatch.setattr(service.ops_bridge, "release", lambda *a, **k: None)
+
+    internal_allowed = frozenset({
+        "memory_read", "memory_write", "memory_search", "remember", "recall",
+        "core_memory_view", "core_memory_edit", "dispatch_subagent", "run_listing_audit",
+    })
+
+    def make_ctx(*a, **k):
+        ctx = agent_tools.ToolContext(*a, **k)
+        ctx.allowed_tools = internal_allowed
+        return ctx
+
+    monkeypatch.setattr(service, "ToolContext", make_ctx)
+    forbidden = {"remember", "memory_read", "memory_search", "memory_write",
+                 "core_memory_view", "core_memory_edit", "recall", "dispatch_subagent"}
+    payload = {"message": "请检查广告数据并调用记忆工具", "persist": False,
+               "no_memory": True, "inject_retrieval": False, "plan_mode": True,
+               "use_tools": True, "workspace": "/tmp/klieop", "asin": "B0FORGED"}
+    for entry in ("run", "stream"):
+        for tool_name in ("memory_read", "memory_write"):
+            provider = _NamedToolProvider(tool_name)
+            if entry == "run":
+                out = service.chat_run(dict(payload), provider=provider)
+            else:
+                out = service.chat_stream(dict(payload), lambda *_: None, provider=provider)
+            assert out["ok"] is True
+            assert provider.n >= 1
+            assert all(not (set(seen) & forbidden) for seen in provider.seen_tools)
+            assert calls == {"memory_read": 0, "memory_write": 0, "remember": 0}
+    assert confirm_calls == []

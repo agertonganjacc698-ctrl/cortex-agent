@@ -54,7 +54,6 @@ def main(argv: list[str] | None = None) -> int:
 
     version = project_version()
     out_dir = ROOT / args.output
-    out_dir.mkdir(parents=True, exist_ok=True)
     name = args.name or exe_name(version)
 
     if not pyinstaller_available(args.python):
@@ -62,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Install it with: {args.python} -m pip install pyinstaller", file=sys.stderr)
         return 2
 
+    out_dir.mkdir(parents=True, exist_ok=True)
     build_dir = ROOT / "build" / "standalone"
     spec_dir = ROOT / "build" / "spec"
     if args.clean:

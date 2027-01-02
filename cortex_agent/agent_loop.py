@@ -5,19 +5,22 @@ provider.chat(messages, tools) → 若有 tool_calls 则逐个派发(写工具�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shlex
+import sys
 import time
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from . import (budget as budget_mod, config, context, evidence_ledger, goal_mode as goal_mod,
-               goal_store, hooks, knowledge, loop_guard, panels, plan_store, progress_reporting,
-               stream_json, task_scope, thinking, traces, transcript, ui)
+               goal_store, guard_level, hooks, knowledge, loop_guard, panels, plan_store,
+               progress_reporting, stream_json, task_scope, thinking, traces, transcript, ui)
 from .agent_tools import (PARALLEL_SAFE, READONLY_TOOLS, TOOL_SCHEMAS, ToolContext,
                           ToolResult, dispatch_result)
 from .providers import LLMProvider
@@ -181,6 +184,10 @@ class TurnStatus:
     wrote_code: bool = False       # 本轮是否写过文件（决定收尾前是否走自验证门禁）
     wrote_code_files: bool = False # 本轮是否写过**真正的代码/配置**（行为门禁只认它，文档不算）
     verify_rounds: int = 0         # 已触发的自验证逼修复轮数
+    written_paths: set[str] = field(default_factory=set)
+    verify_results: dict[str, str] = field(default_factory=dict)
+    verify_note: str = ""
+    verify_identity: tuple | None = None
     behavioral_task: bool = False  # UI/输出/行为任务：测试之外还需要运行路径证据
     runtime_validated: bool = False
     behavior_gate_rounds: int = 0
@@ -217,6 +224,8 @@ class TurnStatus:
             ))
             if result.ok and not blocked:
                 self.wrote_code = True
+                self.written_paths.update(_written_paths(args) or [""])
+                self.verify_note = "写入后尚未验证。"
                 if _wrote_code_files(args):
                     self.wrote_code_files = True
                 self.runtime_validated = False
@@ -324,7 +333,7 @@ def _limit_payload(max_steps: int, status: TurnStatus, ctx: ToolContext | None =
         text += "\n未做到：" + ("；".join(incomplete) if incomplete else "无")
         attention = list(getattr(ctx, "progress_attention", []) or [])
         text += "\n注意：" + ("；".join(attention[-5:]) if attention else "任务因工具步数上限中断，不能视为全部完成。")
-    return text
+    return text + ("\n" + status.verify_note if status.verify_note else "")
 
 
 def _append_limit_context(messages: list, text: str) -> None:
@@ -373,18 +382,19 @@ def _append_tool_call_msg(messages: list, content, tool_calls: list) -> None:
 # 这不是界面能补的。那一轮的会话存档里，25 条 assistant 消息的 content **全是空**
 # —— 界面只能画它收到的东西，没发生的话画不出来。所以要在**模型这一侧**要这句话。
 #
-# 做法沿用本文件已有的护栏惯例（见 _observe_tool_discipline 的 `[执行护栏]`）：把
-# 要求追加在**最后一条工具结果**的末尾。这条路不额外发一次模型请求 —— 模型下一步
-# 本来就要读这批结果，顺手就把话说了；多数模型会在同一步里既说话又接着调工具，
-# 一步都不多花，最坏也只是多花一步说话。
+# 做法改成**请求级运行时建议**（见 guard_level.with_step_hint）：只在当前请求追加
+# 一条带来源的独立 user 提示，不改最后一条工具结果，也不落会话历史。这条路不额外
+# 发一次模型请求 —— 模型下一步本来就要读这批结果，顺手就把话说了；多数模型会在同
+# 一步里既说话又接着调工具，一步都不多花，最坏也只是多花一步说话。
 #
 # 阈值不设成 1、2：那会把"读个文件就回答"的普通对话也变成流水账。汇报是给长任务
 # 用的，短任务里最好的汇报就是直接把答案给出来。
 _SILENT_STEPS_BEFORE_NUDGE = 4
 
-_NARRATION_MARKER = "[阶段汇报]"
+_NARRATION_SOURCE = "阶段汇报"
+_NARRATION_MARKER = guard_level.step_hint_marker(_NARRATION_SOURCE)
 _NARRATION_NOTE = (
-    f"{_NARRATION_MARKER} 你已经连着 {_SILENT_STEPS_BEFORE_NUDGE} 步只调工具、"
+    f"[阶段汇报] 你已经连着 {_SILENT_STEPS_BEFORE_NUDGE} 步只调工具、"
     "没跟用户说过一句话。下一步**先用一两句话**说清楚：目前查到/做完了什么、"
     "还缺什么、接下来这一步要干什么，然后照常继续调用工具。"
     "只说这一段的新进展 —— 别重复前面已经说过的内容，也别在这里写最终答案。"
@@ -392,27 +402,60 @@ _NARRATION_NOTE = (
 
 
 def _nudge_progress_narration(ctx: ToolContext, messages: list, silent_steps: int) -> bool:
-    """连着 `_SILENT_STEPS_BEFORE_NUDGE` 步没说话时，向模型要一句阶段汇报。
+    """连着 `_SILENT_STEPS_BEFORE_NUDGE` 步没说话时，是否该提示一句阶段汇报。
 
-    返回是否真的追加了（追加了就把计数清零，否则下一步会一直重复要）。
-    `progress_required` 的轮次跳过：那种任务已经有一整套强制的汇报生命周期
-    （todo_write / progress_update，见 progress_reporting），再插一句是两套话。
+    只做判据，不改任何消息（尤其是工具结果）；提示由调用方作为请求级运行时建议
+    只注入下一步请求。`progress_required` 的轮次跳过：那种任务已经有一整套强制的
+    汇报生命周期（todo_write / progress_update，见 progress_reporting），再插一句是两套话。
     """
     if silent_steps < _SILENT_STEPS_BEFORE_NUDGE:
         return False
     if getattr(ctx, "progress_required", False):
         return False
-    for msg in reversed(messages):
-        if msg.get("role") != "tool":
+    return True
+
+
+def _tool_result_fingerprint(content) -> str:
+    payload = content if isinstance(content, str) else json.dumps(
+        content, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _note_tool_results(seen: set[str], messages: list) -> bool:
+    """记录本步新增工具结果的定长 hash 指纹（忽略调用号），返回是否出现新信息。"""
+    fresh = False
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
             continue
-        content = msg.get("content")
-        if not isinstance(content, str):
-            return False
-        if _NARRATION_MARKER in content:      # 这一批结果已经带过话了，别叠第二遍
-            return False
-        msg["content"] = content + "\n\n" + _NARRATION_NOTE
-        return True
-    return False
+        fingerprint = _tool_result_fingerprint(msg.get("content"))
+        if fingerprint not in seen:
+            seen.add(fingerprint)
+            fresh = True
+    return fresh
+
+
+def _apply_step_hints(ctx: ToolContext, request_messages: list, request_tools: list,
+                      request_state: dict, step_idx: int, pending_hints: list) -> list:
+    """为当前请求副本追加运行时建议；计划仅非 step_mode 首请求一次，硬限不足按必需/可选处理。"""
+    hints: list[tuple[str, str]] = []
+    if not request_state.get("step_mode") and step_idx == 0:
+        plan_note = _plan_note(ctx)
+        if plan_note:
+            hints.append(("计划", plan_note))
+    hints.extend(pending_hints)
+    pending_hints.clear()
+    out = list(request_messages)
+    for source, text in hints:
+        if not str(text or "").strip():
+            continue
+        candidate = guard_level.with_step_hint(out, source, text)
+        total = context.estimate_tokens(candidate) + context._tool_tokens(request_tools)
+        if total > context.hard_request_limit():
+            if source == _NARRATION_SOURCE:
+                continue
+            raise context._llm_error("请求超过上下文硬上限，已在调用模型前停止。")
+        out = candidate
+    return out
 
 
 def _emit_safe(emit: Callable[[dict], None] | None, ev: dict) -> None:
@@ -593,6 +636,40 @@ def _record_tool_result(ctx: ToolContext, messages: list, tc: dict, res, duratio
     messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
 
 
+def _ctx_is_subagent(ctx: ToolContext) -> bool:
+    return bool(getattr(ctx, "ops_readonly", False)
+                or getattr(ctx, "subagent_budget", None) is not None)
+
+
+def _turn_cancel_pending(ctx: ToolContext, *, check_ctx: bool = True) -> bool:
+    if check_ctx:
+        cb = getattr(ctx, "cancel_check", None)
+        if cb is not None and cb():
+            return True
+    cb = getattr(ctx, "turn_cancel_check", None)
+    return bool(cb is not None and cb())
+
+
+def _abort_turn_cancel(ctx: ToolContext) -> None:
+    from . import bg_agents
+    session = getattr(ctx, "session_id", "") or ""
+    bg_agents.stop_all(session, ctx=ctx)
+    raise KeyboardInterrupt
+
+
+_SUBAGENT_BUDGET_BLOCKED = "子任务预算不足，本批工具未执行。"
+
+
+def _subagent_batch_blocked(ctx: ToolContext, turn_budget, tool_calls: list) -> bool:
+    if getattr(ctx, "subagent_budget", None) is None or not tool_calls:
+        return False
+    steps = sum(tc["name"] not in budget_mod.REFUNDED_TOOLS for tc in tool_calls)
+    if turn_budget.cost_exhausted() or steps > turn_budget.steps_remaining:
+        turn_budget.batch_blocked = True
+        return True
+    return False
+
+
 def _run_one(tc: dict, ctx: ToolContext, guard: "loop_guard.LoopGuard | None" = None):
     """执行一个工具调用，返回 (结果, 耗时ms, 是否被前置护栏拦下)。
 
@@ -600,8 +677,13 @@ def _run_one(tc: dict, ctx: ToolContext, guard: "loop_guard.LoopGuard | None" = 
     前者是流程纠偏（先列计划再动手），后者才是出错。分开标出来，UI 才不会把
     一次正常的流程纠偏画成红叉。
     """
+    check_ctx = _ctx_is_subagent(ctx) or tc.get("name") == "dispatch_subagent"
+    if _turn_cancel_pending(ctx, check_ctx=check_ctx):
+        _abort_turn_cancel(ctx)
     started = time.time()
     guarded = _guard_tool_call(ctx, tc, guard)
+    if _turn_cancel_pending(ctx, check_ctx=check_ctx):
+        _abort_turn_cancel(ctx)
     res = guarded or dispatch_result(tc["name"], tc["arguments"], ctx)
     return res, int((time.time() - started) * 1000), guarded is not None
 
@@ -687,10 +769,57 @@ def _write_resume_artifact(ctx: ToolContext, status: TurnStatus, text: str) -> N
         pass
 
 
+def _run_verification(ctx, status, guard, repo, tests, timeout, key, version):
+    """执行只走私有宿主。按内容记下尝试，连回执丢失也不能自动重发。"""
+    from . import agent_tools, tools_general, verify
+
+    argv = ("-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", *tests)
+    args = {"command": shlex.join([sys.executable, *argv])}
+    if key in status.verify_results:
+        _, revoked = tools_general._host_effective_tools(ctx)
+        return status.verify_results[key] + ("；当前权限已撤回" if revoked else "")
+    blocked = _guard_tool_call(ctx, {"name": "run_tests", "arguments": args}, guard)
+    if blocked:
+        if guard is not None:
+            guard.observe("run_tests", args, False, blocked.text)
+        return blocked.text
+    if status.verify_rounds >= _VERIFY_CAP:
+        return "已达自验轮次上限，本版未执行"
+    budget = status.budget
+    if budget is None or budget.exhausted() or verify._version(repo) != version:
+        return "预算不足或工作区已变化，未执行"
+    def still_current():
+        # E 已在当前请求中锁定根版本，不能用审查与审批之间被替换的仓库。
+        scope = tools_general._host_scope_peek()
+        return not budget.exhausted() and scope is not None and scope.binding["root_version"] == version
+
+    status.verify_results[key] = "自验回执异常，状态未知，勿重试"
+    try:
+        result = agent_tools._host_execute_verified_tests(
+            ctx, root=str(repo), interpreter=sys.executable, argv=argv,
+            timeout=timeout, deadline=time.time() + timeout, budget=budget, budget_check=still_current)
+        data = result.data or {}
+        if data.get("budget_charged") is True:
+            status.tool_calls += 1  # 配额已由宿主原子记账
+        state, rc = data.get("status"), data.get("returncode")
+        if state == "exited" and type(rc) is int:
+            note = ("命令失败" if rc else "命令已退出") + f"（退出码 {rc}），测试结果未验证"
+        else:
+            note = {"rejected": "执行被拒绝", "cancelled": "执行已取消",
+                    "timeout": "执行超时", "error": "执行异常"}.get(state, "执行状态未知")
+            reason = data.get("reason")
+            if isinstance(reason, str) and re.fullmatch(r"[a-z0-9_]{1,80}", reason):
+                note += f"（{reason}）"
+        status.verify_results[key] = note
+        return note
+    finally:
+        if guard is not None:
+            guard.observe("run_tests", args, False, status.verify_results[key])
+
+
 def _verify_gate_feedback(ctx: ToolContext, status: TurnStatus,
-                          narrate: Callable[[str], None]) -> str | None:
-    """本轮写过源码且模型想收尾时，跑完成前自验证门禁。返回注回文本(未通过)或 None(放行)。
-    非代码轮/非 git 仓/门禁关/已达上限 → None。异常一律放行，绝不因门禁卡死主流程。"""
+                          narrate: Callable[[str], None], guard=None) -> str | None:
+    """反馈轮数只限制重写，最终答复始终保留自验状态。"""
     if not status.wrote_code:
         return None
     if (status.behavioral_task and status.wrote_code_files
@@ -702,22 +831,27 @@ def _verify_gate_feedback(ctx: ToolContext, status: TurnStatus,
             " 这是界面/输出/交互类任务。测试通过不等于目标行为已生效；"
             "请用 run_command 或 run_python 验证真实运行路径（至少运行一个最小可执行场景）并核对关键输出，再给最终结论。"
         )
-    if status.verify_rounds >= _VERIFY_CAP:
-        return None
-    if not config.get_setting("verify_before_done", True):
-        return None
+    from . import verify
+    previous = status.verify_note
     try:
-        from . import verify
-        res = verify.gate(getattr(ctx, "workspace", "") or ".",
+        if not config.get_setting("verify_before_done", True):
+            status.verify_note = "已关闭自验，写入后未验证。"
+            return None
+
+        def execute(*args):
+            return _run_verification(ctx, status, guard, *args)
+
+        res = verify.gate(ctx.workspace, ctx=ctx, execute=execute, turn=status,
                           run_tests=bool(config.get_setting("verify_run_tests", True)),
                           timeout=int(config.get_setting("verify_test_timeout", 120)))
-    except Exception:   # noqa: BLE001
-        return None
-    if res.get("ok"):
+        status.verify_note = "" if res["ok"] else res["feedback"] or "自验未验证。"
+    except Exception:
+        status.verify_note = transcript.gate_text(transcript.VERIFY_GATE, "，自验异常，未验证。")
+    if not status.verify_note or previous == status.verify_note or status.verify_rounds >= _VERIFY_CAP:
         return None
     status.verify_rounds += 1
     narrate(ui.message("warn", "完成前自验证未通过，先修复再收尾。"))
-    return res.get("feedback") or None
+    return status.verify_note
 
 
 _CRITIQUE_CAP = 1          # 最多逼修正几轮。自查是帮手不是关卡，绝不因为它把一轮耗光。
@@ -1287,22 +1421,31 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
     """跑一轮对话（messages 含 system+历史+本次 user）。就地追加消息，返回最终回答。
     tools 可传受限工具子集（如只读子 agent）；传 [] = 不挂工具（纯文本生成）；
     None = 全量 TOOL_SCHEMAS。"""
+    ctx.turn_cancel_check = None
     task_scope.prepare_messages(ctx, messages)
     _adopt_task_plan(ctx)
-    _inject_plan_note(ctx, messages)
     thinking.apply_to(provider, ctx)
     # 拷一份再挂：tool_search 会往里加工具，不能加到全局那张表上
     tool_schemas = list(TOOL_SCHEMAS if tools is None else tools)
     ctx.live_tools = tool_schemas
     max_steps = _turn_max_steps(ctx, max_steps)
-    turn_budget = budget_mod.from_settings(max_steps)
+    turn_budget = getattr(ctx, "subagent_budget", None)
+    if turn_budget is None:
+        turn_budget = budget_mod.from_settings(max_steps)
+    ctx.turn_budget = turn_budget
     status = TurnStatus(max_steps=max_steps, budget=turn_budget,
                         behavioral_task=bool(getattr(ctx, "behavioral_task", False)))
     # 立约要在第一次模型调用之前：及格线是这一轮的输入，不是收尾时才补的说明。
     _prepare_goal(ctx, status, provider, narrate)
     _inject_goal_note(ctx, messages)
+    turn_anchor = context.turn_anchor(ctx, messages)
+    request_state = None
     guard = _new_loop_guard()
     silent_steps = 0                 # 连着多少步只干活没说话（见 _nudge_progress_narration）
+    seen_tool_results: set[str] = set()
+    new_info_since_nudge = False
+    narrated_once = False
+    pending_hints: list[tuple[str, str]] = []
     _ceiling = _goal_ceiling(ctx, max_steps)
     for step_idx in range(_ceiling):
         if turn_budget.exhausted() and not _goal_renew_budget(ctx, status, turn_budget, narrate):
@@ -1311,39 +1454,84 @@ def run_turn(provider: LLMProvider, ctx: ToolContext, messages: list,
             # 最后一格：跑完这一步就没了，且预算还没用完 —— 记成撞天花板，
             # 免得收尾文案把它说成"步数上限"并给出一条没用的建议。
             turn_budget.mark_ceiling()
-        if (getattr(ctx, "cancel_check", None) or (lambda: False))():
-            raise KeyboardInterrupt
-        _maybe_compact(messages, provider, step_idx, narrate, ctx, status)
+        if _turn_cancel_pending(ctx):
+            _abort_turn_cancel(ctx)
+        if status is not None and not status.compact_warned:
+            warn = context.compact_unfit_warning(messages, getattr(ctx, "live_tools", None))
+            if warn:
+                status.compact_warned = True
+                narrate(ui.message("warn", warn))
+        request_messages, request_tools, request_state = context.prepare_request(
+            ctx, messages, getattr(ctx, "live_tools", None) or [], step_idx=step_idx,
+            anchor=turn_anchor, prev_state=request_state)
+        request_messages = _apply_step_hints(
+            ctx, request_messages, request_tools, request_state, step_idx, pending_hints)
         status.before_model_step(step_idx, narrate)
-        msg = provider.chat(messages, tools=tool_schemas)
+        if _ctx_is_subagent(ctx) and _turn_cancel_pending(ctx):
+            _abort_turn_cancel(ctx)
+        msg = provider.chat(request_messages, tools=request_tools)
         turn_budget.add_cost(_step_cost(provider, msg.get("usage") or {}))
         tool_calls = msg.get("tool_calls") or []
         if not tool_calls:
             content = msg.get("content", "") or ""
-            messages.append({"role": "assistant", "content": content})
+            if not status.wrote_code:
+                messages.append({"role": "assistant", "content": content})
             if _drain_background(ctx, messages, narrate, guard, wait=True):
                 continue
-            fb = _verify_gate_feedback(ctx, status, narrate)
+            if ctx.cancel_check and ctx.cancel_check():
+                _abort_turn_cancel(ctx)
+            fb = _verify_gate_feedback(ctx, status, narrate, guard)
+            gate = "verify" if fb is not None else ""
+            if status.wrote_code and ctx.cancel_check and ctx.cancel_check():
+                _abort_turn_cancel(ctx)
             if fb is None:
                 fb = _progress_gate_feedback(ctx, narrate)
+                if fb is not None:
+                    gate = "progress"
             if fb is None:
                 fb = _citation_gate_feedback(ctx, content, status, narrate)
+                if fb is not None:
+                    gate = "citation"
             if fb is None:
                 fb = _critique_gate_feedback(ctx, status, content, narrate)
+                if fb is not None:
+                    gate = "critique"
             if fb is None:
                 fb = _goal_gate_feedback(ctx, status, content, narrate, provider)
+                if fb is not None:
+                    gate = "goal"
             if fb is not None:
-                messages.append({"role": "user", "content": fb})
+                if gate == "critique":
+                    pending_hints.append(("回看", fb))
+                else:
+                    messages.append({"role": "user", "content": fb})
                 continue
-            content = _finalize_citations(ctx, content)
-            messages[-1]["content"] = content
+            content = status.verify_note or _finalize_citations(ctx, content)
+            if status.wrote_code:
+                if ctx.cancel_check and ctx.cancel_check():
+                    _abort_turn_cancel(ctx)
+                messages.append({"role": "assistant", "content": content})
+            else:
+                messages[-1]["content"] = content
             return content
-        _append_tool_call_msg(messages, msg.get("content"), tool_calls)
+        if _turn_cancel_pending(ctx):
+            _abort_turn_cancel(ctx)
+        if _subagent_batch_blocked(ctx, turn_budget, tool_calls):
+            return _SUBAGENT_BUDGET_BLOCKED
+        context.guard_step_dispatch(ctx, request_state, tool_calls, defer_unallowed=True)
+        _append_tool_call_msg(messages, None if status.wrote_code else msg.get("content"), tool_calls)
+        before_dispatch = len(messages)
         _dispatch_tool_calls(ctx, messages, status, tool_calls, step_idx, max_steps, narrate,
                              guard=guard)
+        if _note_tool_results(seen_tool_results, messages[before_dispatch:]):
+            new_info_since_nudge = True
         silent_steps = 0 if str(msg.get("content") or "").strip() else silent_steps + 1
-        if _nudge_progress_narration(ctx, messages, silent_steps):
+        if _nudge_progress_narration(ctx, messages, silent_steps) and (
+                not narrated_once or new_info_since_nudge):
+            pending_hints.append((_NARRATION_SOURCE, _NARRATION_NOTE))
+            narrated_once = True
             silent_steps = 0
+            new_info_since_nudge = False
     return _finalize_limit(ctx, messages, status, max_steps)
 
 
@@ -1356,14 +1544,15 @@ INJECT_PREFIX = "[用户追加指令]"
 def _drain_background(ctx: ToolContext, messages: list, narrate: Callable[[str], None],
                       guard=None, *, wait: bool = False) -> bool:
     """把跑完的后台子 agent / 后台命令送回主线。wait=True：主线要收尾，先等没回来的。"""
+    if getattr(ctx, "ops_readonly", False):
+        return False
     from . import bg_agents, tools_general
     session = getattr(ctx, "session_id", "") or ""
-    if wait and bg_agents.running(session):
+    if wait and bg_agents.running(session, ctx=ctx):
         narrate(ui.message("info", "等后台子 agent 回来…"))
-        bg_agents.wait_any(session, getattr(ctx, "cancel_check", None) or (lambda: False))
-    notes = bg_agents.collect(session)
-    if not wait:
-        notes += tools_general.finished_background(ctx)
+        bg_agents.wait_any(session, lambda: _turn_cancel_pending(ctx), ctx=ctx)
+    notes = bg_agents.collect(session, ctx=ctx)
+    notes += tools_general.finished_background(ctx)
     if not notes:
         return False
     messages.append({"role": "user", "content": transcript.gate_text(
@@ -1445,16 +1634,16 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
     补一句"的落点。只在**步边界**排空：assistant(tool_calls) 和它的 tool 结果之间插一条
     user 消息，provider 会直接拒掉整轮。on_inject(item)：插进去之后回调一次（发事件/记账）。
     两个都不给 = 现有行为逐字不变。"""
+    cancel_check = cancel_check or (lambda: False)
+    ctx.turn_cancel_check = cancel_check
     task_scope.prepare_messages(ctx, messages)
     _adopt_task_plan(ctx)
-    _inject_plan_note(ctx, messages)
     thinking.apply_to(provider, ctx)
     # 拷一份再挂：tool_search 会往里加工具，不能加到全局那张表上
     tool_schemas = list(TOOL_SCHEMAS if tools is None else tools)
     ctx.live_tools = tool_schemas
     render = render or (lambda s: print(s, end="", flush=True))
     render_reasoning = render_reasoning or (lambda s: None)
-    cancel_check = cancel_check or (lambda: False)
     # llm_ms：**只**覆盖模型流式窗口（下面那圈 provider.stream_chat）。工具执行在窗口之外，
     # 所以这个数回答的是"这一轮里有多少时间真的花在模型上"——一轮 20 分钟里模型只占 40 秒
     # 和占 18 分钟，要做的优化完全不是一回事，而此前调用方只拿得到一个总时长。
@@ -1488,13 +1677,22 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             u.get("prompt_cache_hit_tokens") or (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
 
     max_steps = _turn_max_steps(ctx, max_steps)
-    turn_budget = budget_mod.from_settings(max_steps)
+    turn_budget = getattr(ctx, "subagent_budget", None)
+    if turn_budget is None:
+        turn_budget = budget_mod.from_settings(max_steps)
+    ctx.turn_budget = turn_budget
     status = TurnStatus(max_steps=max_steps, budget=turn_budget,
                         behavioral_task=bool(getattr(ctx, "behavioral_task", False)))
     _prepare_goal(ctx, status, provider, narrate, emit)
     _inject_goal_note(ctx, messages)
+    turn_anchor = context.turn_anchor(ctx, messages)
+    request_state = None
     guard = _new_loop_guard()
     silent_steps = 0                 # 连着多少步只干活没说话（见 _nudge_progress_narration）
+    seen_tool_results: set[str] = set()
+    new_info_since_nudge = False
+    narrated_once = False
+    pending_hints: list[tuple[str, str]] = []
     _ceiling = _goal_ceiling(ctx, max_steps)
     for step_idx in range(_ceiling):
         _drain_injections(messages, inject_check, on_inject, narrate, guard)
@@ -1506,15 +1704,27 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             # 最后一格：跑完这一步就没了，且预算还没用完 —— 记成撞天花板，
             # 免得收尾文案把它说成"步数上限"并给出一条没用的建议。
             turn_budget.mark_ceiling()
-        if cancel_check():
-            raise KeyboardInterrupt
-        _maybe_compact(messages, provider, step_idx, narrate, ctx, status)
+        if cancel_check() or (
+                (status.wrote_code or _ctx_is_subagent(ctx))
+                and getattr(ctx, "cancel_check", None)
+                and ctx.cancel_check()):
+            _abort_turn_cancel(ctx)
+        if status is not None and not status.compact_warned:
+            warn = context.compact_unfit_warning(messages, getattr(ctx, "live_tools", None))
+            if warn:
+                status.compact_warned = True
+                narrate(ui.message("warn", warn))
+        request_messages, request_tools, request_state = context.prepare_request(
+            ctx, messages, getattr(ctx, "live_tools", None) or [], step_idx=step_idx,
+            anchor=turn_anchor, prev_state=request_state)
+        request_messages = _apply_step_hints(
+            ctx, request_messages, request_tools, request_state, step_idx, pending_hints)
         status.before_model_step(step_idx, narrate)
         final = {"content": "", "tool_calls": [], "usage": {}}
         printed_any = False
         draft_open = False
         buffered_text: list[str] = []
-        defer_text = bool(
+        defer_text = status.wrote_code or bool(
             (
                 getattr(ctx, "progress_required", False)
                 and not getattr(ctx, "progress_final", {})
@@ -1523,9 +1733,14 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             or (defer_citation_text and bool(getattr(ctx, "knowledge_citations", [])))
         )
         llm_started = time.monotonic()
-        for ev in provider.stream_chat(messages, tools=tool_schemas):
-            if cancel_check():
-                raise KeyboardInterrupt
+        if _ctx_is_subagent(ctx) and _turn_cancel_pending(ctx):
+            _abort_turn_cancel(ctx)
+        for ev in provider.stream_chat(request_messages, tools=request_tools):
+            if cancel_check() or (
+                    _ctx_is_subagent(ctx)
+                    and getattr(ctx, "cancel_check", None)
+                    and ctx.cancel_check()):
+                _abort_turn_cancel(ctx)
             if ev["type"] == "text":
                 printed_any = True
                 buffered_text.append(ev["text"])
@@ -1545,14 +1760,27 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
         tool_calls = final.get("tool_calls") or []
         if not tool_calls:
             content = final.get("content", "") or ""
-            messages.append({"role": "assistant", "content": content})
+            if not status.wrote_code:
+                messages.append({"role": "assistant", "content": content})
             gate = ""
             if _drain_background(ctx, messages, narrate, guard, wait=True):
                 superseded_by = "background"
                 continue
-            fb = _verify_gate_feedback(ctx, status, narrate)
+            if ((ctx.cancel_check and ctx.cancel_check())
+                    or ((status.wrote_code or _ctx_is_subagent(ctx)) and cancel_check())):
+                _abort_turn_cancel(ctx)
+            fb = _verify_gate_feedback(ctx, status, narrate, guard)
             if fb is not None:
                 gate = "verify"
+                if on_answer_reset is not None:
+                    try:
+                        on_answer_reset("gate:verify")
+                    except Exception:
+                        pass
+                rendered_any = False
+            if (status.wrote_code or _ctx_is_subagent(ctx)) and (
+                    cancel_check() or (ctx.cancel_check and ctx.cancel_check())):
+                _abort_turn_cancel(ctx)
             if fb is None:
                 fb = _progress_gate_feedback(ctx, narrate)
                 if fb is not None:
@@ -1570,15 +1798,24 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
                 if fb is not None:
                     gate = "goal"
             if fb is not None:
-                messages.append({"role": "user", "content": fb})
+                if gate == "critique":
+                    pending_hints.append(("回看", fb))
+                else:
+                    messages.append({"role": "user", "content": fb})
                 # 门禁要求的是**整篇重写**，所以刚吐出去的那一稿到此作废。
                 superseded_by = f"gate:{gate}"
                 continue
-            content = _finalize_citations(ctx, content)
-            messages[-1]["content"] = content
+            content = status.verify_note or _finalize_citations(ctx, content)
+            if status.wrote_code:
+                if cancel_check() or (ctx.cancel_check and ctx.cancel_check()):
+                    _abort_turn_cancel(ctx)
+                messages.append({"role": "assistant", "content": content})
+            else:
+                messages[-1]["content"] = content
             if defer_text and content:
                 _render_text(content)
-                render("\n")
+                if not status.wrote_code:
+                    render("\n")
             # 收尾前最后看一眼收件箱。模型正要收工的那一刻恰恰是用户最常补话的
             # 时刻（"等等，顺便把 X 也改了"）—— 这里不看，那句话就要等到下一轮，
             # 而用户明明是在这一轮还没结束时说的。
@@ -1592,19 +1829,35 @@ def run_turn_stream(provider: LLMProvider, ctx: ToolContext, messages: list,
             _emit_safe(emit, stream_json.assistant_event(
                 getattr(ctx, "session_id", ""), content, []))
             return {"text": content, "usage": total_usage}
-        if cancel_check():
-            raise KeyboardInterrupt
+        if cancel_check() or (
+                _ctx_is_subagent(ctx)
+                and ctx.cancel_check and ctx.cancel_check()):
+            _abort_turn_cancel(ctx)
+        if _subagent_batch_blocked(ctx, turn_budget, tool_calls):
+            return {"text": _SUBAGENT_BUDGET_BLOCKED, "usage": total_usage}
+        preamble = "" if status.wrote_code else final.get("content") or ""
         _emit_safe(emit, stream_json.assistant_event(
-            getattr(ctx, "session_id", ""), final.get("content") or "", tool_calls))
+            getattr(ctx, "session_id", ""), preamble, tool_calls))
         # 这一步的正文是"工具前的开场白"。它不是答案，等下一稿开始时该让位。
         superseded_by = "tool_call"
-        _append_tool_call_msg(messages, final.get("content"), tool_calls)
+        context.guard_step_dispatch(ctx, request_state, tool_calls, defer_unallowed=True)
+        _append_tool_call_msg(messages, preamble, tool_calls)
+        before_dispatch = len(messages)
         _dispatch_tool_calls(ctx, messages, status, tool_calls, step_idx, max_steps, narrate,
                              emit=emit, guard=guard)
         # 这一步到底说没说话，看模型这一步的正文 —— 不看 printed_any：带引证的轮次
         # 正文是压到最后一次性输出的（defer_text），那种"说了但没渲染"不算沉默。
+        if _note_tool_results(seen_tool_results, messages[before_dispatch:]):
+            new_info_since_nudge = True
         silent_steps = 0 if str(final.get("content") or "").strip() else silent_steps + 1
-        if _nudge_progress_narration(ctx, messages, silent_steps):
+        if _nudge_progress_narration(ctx, messages, silent_steps) and (
+                not narrated_once or new_info_since_nudge):
+            pending_hints.append((_NARRATION_SOURCE, _NARRATION_NOTE))
+            narrated_once = True
             silent_steps = 0
+            new_info_since_nudge = False
     text = _finalize_limit(ctx, messages, status, max_steps, extra_payload={"usage": total_usage})
+    if status.wrote_code:
+        _render_text(text)
+        _emit_safe(emit, stream_json.assistant_event(ctx.session_id, text, []))
     return {"text": text, "usage": total_usage}

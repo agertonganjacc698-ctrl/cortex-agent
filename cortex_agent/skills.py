@@ -11,10 +11,10 @@ import os
 import re
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from . import config, knowledge, textseg
 
@@ -637,10 +637,7 @@ def _is_noise(gram: str) -> bool:
     return len(gram) == 2 and gram in _STOP_GRAMS
 
 
-_COMMON_CACHE: dict = {}
-
-
-def _library_common() -> frozenset:
+def _library_common(all_skills: list[Skill]) -> frozenset:
     """技能库自己的万能词（出现在 ≥25% 技能元信息里的片段）。
 
     实测这一层能捞出 amazon(100%)、listing(46%)、优化/分析(23%) 这类 —— 它们出现在
@@ -648,16 +645,9 @@ def _library_common() -> frozenset:
     库很小（十几条），所以配合 textseg.WEAK_TERMS 那一层用：「图片」只占 15%，
     DF 挡不住，靠语言层的弱信号词表兜住。
     """
-    all_sk = list_skills()
-    sig = (len(all_sk), tuple(sorted(sk.id for sk in all_sk))[:1])
-    hit = _COMMON_CACHE.get(sig)
-    if hit is None:
-        metas = [" ".join([sk.id, sk.title, sk.description, " ".join(sk.triggers)])
-                 for sk in all_sk]
-        hit = textseg.common_terms(metas, ratio=0.25)
-        _COMMON_CACHE.clear()
-        _COMMON_CACHE[sig] = hit
-    return hit
+    metas = [" ".join([sk.id, sk.title, sk.description, " ".join(sk.triggers)])
+             for sk in all_skills]
+    return textseg.common_terms(metas, ratio=0.25)
 
 
 def _is_signal(term: str, common: frozenset) -> bool:
@@ -670,7 +660,8 @@ def _is_signal(term: str, common: frozenset) -> bool:
     return not _is_noise(term) and not textseg.is_weak_term(term) and term not in common
 
 
-def _score_parts(sk: "Skill", terms: list[str], raw_terms: list[str], ql: str) -> tuple[int, int]:
+def _score_parts(sk: "Skill", terms: list[str], raw_terms: list[str], ql: str,
+                 common: frozenset) -> tuple[int, int]:
     """返回 (总分, 名义分)。
 
     名义分 = 命中了这条技能的 **id / 标题 / 描述 / 触发词**，也就是"这条技能就是
@@ -680,7 +671,6 @@ def _score_parts(sk: "Skill", terms: list[str], raw_terms: list[str], ql: str) -
     meta = " ".join([sk.id, sk.title, sk.description, " ".join(sk.triggers)]).lower()
     # 名义分只认**有信息量的片段**：通用疑问词/人称撞上触发词是噪音，不是命中。
     # 「有信息量」是三层判据，见 _is_signal —— 只挡虚词那一层不够，实测栽过。
-    common = _library_common()
     named = _META_WEIGHT * sum(min(meta.count(t), _META_HIT_CAP)
                                for t in terms if _is_signal(t, common))
     bonus = 0
@@ -738,10 +728,11 @@ def search(query: str, limit: int = 8, *, named_only: bool = False,
     raw_terms = [t.lower() for t in re.findall(r"[\w一-鿿+.-]+", query)]
     ql = query.lower()
     all_skills = list_skills()
+    common = _library_common(all_skills) if all_skills else frozenset()
     scored: dict[str, int] = {}
     admitted: list[Skill] = []
     for sk in all_skills:
-        score, named = _score_parts(sk, terms, raw_terms, ql)
+        score, named = _score_parts(sk, terms, raw_terms, ql, common)
         if not score or (named_only and named < _AUTO_NAMED_MIN):
             continue
         scored[sk.id] = score
@@ -822,9 +813,88 @@ def render_skill(sk: Skill, include_knowledge: bool = True) -> str:
     return "\n".join(lines).strip()
 
 
+def skill_identity(sk: Skill) -> tuple[str, str, str, str] | None:
+    """可复用身份：(scope, id, 非空版本, external 真实挂载路径)。"""
+    if not isinstance(sk, Skill):
+        return None
+    scope = str(sk.scope or "")
+    sid = str(sk.id or "")
+    version = sk.version if isinstance(sk.version, str) else str(sk.version or "")
+    if not scope or not sid or not version.strip():
+        return None
+    mount = ""
+    if scope == "external":
+        raw = str(sk.path or "").strip()
+        if not raw:
+            return None
+        mount = os.path.normcase(os.path.realpath(raw))
+    return scope, sid, version, mount
+
+
+def prepare_system_skill(selected: Skill, system_text: str,
+                         host_skills: Sequence[Skill] | None = None
+                         ) -> tuple[Skill, bool]:
+    """选同身份宿主正文；system 已含完整标准渲染时返回 (effective, True)。"""
+    target = skill_identity(selected)
+    if target is None:
+        return selected, False
+    matching: list[Skill] = []
+    if host_skills:
+        for hs in host_skills:
+            if (isinstance(hs, Skill) and skill_identity(hs) == target
+                    and isinstance(hs.body, str) and hs.body.strip()):
+                matching.append(hs)
+    effective = replace(selected, body=matching[0].body) if matching else selected
+    if not system_text:
+        return effective, False
+    candidates = [selected] + [replace(selected, body=hs.body) for hs in matching]
+    seen: set[str] = set()
+    for candidate in candidates:
+        body = candidate.body if isinstance(candidate.body, str) else ""
+        text = body.strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        if text not in system_text:
+            continue
+        if render_skill(candidate, include_knowledge=False) in system_text:
+            return effective, True
+    return effective, False
+
+
 #: 自动注入时每条技能给多少正文。**它不再是"手册全文被截断后的残骸"** —— 见下面
 #: context_for_query 的说明。
 _INJECT_BODY_CHARS = 700
+
+
+def render_context_entry(sk: Skill, score: Any) -> str:
+    """自动注入的单条技能分段；context_for_query 与宿主正文替换共用。"""
+    body = sk.body.strip()
+    truncated = len(body) > _INJECT_BODY_CHARS
+    if truncated:
+        body = body[:_INJECT_BODY_CHARS].rstrip() + "\n…"
+    # 提示写在正文**之前**：正文会被截断，跟在后面的说明进不了上下文。
+    hint = ""
+    if truncated:
+        hint = f"\n（以上只是开头。完整步骤用 `skill_view(skill_id=\"{sk.id}\")` 读全文——"
+        hint += "下面这段被截断了，不要凭这一小段就动手。）"
+    assets = list_assets(sk)
+    if assets:
+        shown = "、".join(assets[:6]) + ("…" if len(assets) > 6 else "")
+        hint += (f"\n（这个技能还带了附属文件：{shown}。"
+                 f"用 `skill_view(skill_id=\"{sk.id}\", file_path=\"…\")` 按需读。）")
+    return f"[skill:{sk.id} score={score}] {sk.title}{hint}\n{body}"
+
+
+class _ContextResult(tuple):
+    """兼容 (text, ids) 解包，附带逐条 (skill, score, segment) 与 max_chars。"""
+
+    def __new__(cls, text: str, ids: list[str],
+                entries: list[tuple[Skill, Any, str]], max_chars: int):
+        obj = super().__new__(cls, (text, ids))
+        obj.entries = entries
+        obj.max_chars = max_chars
+        return obj
 
 
 def context_for_query(query: str, limit: int = 2, max_chars: int = 1800) -> tuple[str, list[str]]:
@@ -845,25 +915,14 @@ def context_for_query(query: str, limit: int = 2, max_chars: int = 1800) -> tupl
     hits = search(query, limit=limit, named_only=True)
     if not hits:
         return "", []
-    ids = []
-    parts = []
+    ids: list[str] = []
+    parts: list[str] = []
+    entries: list[tuple[Skill, Any, str]] = []
     for sk, score in hits:
         ids.append(sk.id)
-        body = sk.body.strip()
-        truncated = len(body) > _INJECT_BODY_CHARS
-        if truncated:
-            body = body[:_INJECT_BODY_CHARS].rstrip() + "\n…"
-        # 提示写在正文**之前**：正文会被截断，跟在后面的说明进不了上下文。
-        hint = ""
-        if truncated:
-            hint = f"\n（以上只是开头。完整步骤用 `skill_view(skill_id=\"{sk.id}\")` 读全文——"
-            hint += "下面这段被截断了，不要凭这一小段就动手。）"
-        assets = list_assets(sk)
-        if assets:
-            shown = "、".join(assets[:6]) + ("…" if len(assets) > 6 else "")
-            hint += (f"\n（这个技能还带了附属文件：{shown}。"
-                     f"用 `skill_view(skill_id=\"{sk.id}\", file_path=\"…\")` 按需读。）")
-        parts.append(f"[skill:{sk.id} score={score}] {sk.title}{hint}\n{body}")
+        part = render_context_entry(sk, score)
+        parts.append(part)
+        entries.append((sk, score, part))
     text = "\n\n".join(parts)
     if len(text) > max_chars:
         text = text[:max_chars].rstrip() + "\n…"
@@ -872,11 +931,15 @@ def context_for_query(query: str, limit: int = 2, max_chars: int = 1800) -> tupl
         skill_usage.record(ids, query=query, source="inject")
     except Exception:      # noqa: BLE001 —— 统计坏了不该连累注入
         pass
-    return text, ids
+    return _ContextResult(text, ids, entries, max_chars)
 
 
-def render_search(query: str, limit: int = 8) -> str:
-    hits = search(query, limit=limit)
+def render_search(query: str, limit: int = 8, *, read_only: bool = False) -> str:
+    # 只读使用词法检索，避免技能语义检索写入 memory.db。
+    if read_only:
+        hits = search(query, limit=limit, semantic=False)
+    else:
+        hits = search(query, limit=limit)
     if not hits:
         return "（无匹配 skill）"
     lines = []

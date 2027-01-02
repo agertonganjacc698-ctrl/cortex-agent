@@ -3659,8 +3659,11 @@ def _cmd_self(args: argparse.Namespace) -> int:
         print(self_manage.render_ops_bootstrap(self_manage.ops_bootstrap(host=args.host or "127.0.0.1", port=args.port)))
         return 0
     if args.action == "service-status":
-        print(self_manage.render_service_status(self_manage.service_status(host=args.host or "127.0.0.1", port=args.port)))
-        return 0
+        status = self_manage.service_status(host=args.host or "127.0.0.1", port=args.port,
+                                            api_token=args.api_token or os.environ.get("CORTEX_API_TOKEN", ""),
+                                            timeout=max(0.01, float(args.timeout or 1.5)))
+        print(self_manage.render_service_status(status))
+        return 0 if status["health_running"] else 1
     if args.action == "service-start":
         result = self_manage.service_start(
             host=args.host or "127.0.0.1",
@@ -3668,7 +3671,7 @@ def _cmd_self(args: argparse.Namespace) -> int:
             allow_remote=args.allow_remote,
             api_token=args.api_token or "",
             wait=not args.no_wait,
-            timeout=args.timeout,
+            timeout=args.timeout or 10,
         )
         if not result.get("ok"):
             print(self_manage.render_service_status(result.get("service") or self_manage.service_status(args.host, args.port, probe=False)))
@@ -3679,7 +3682,9 @@ def _cmd_self(args: argparse.Namespace) -> int:
         print(self_manage.render_service_status(result.get("service") or self_manage.service_status(args.host, args.port)))
         return 0
     if args.action == "service-stop":
-        result = self_manage.service_stop(timeout=args.timeout, force=args.force, port=args.port)
+        result = self_manage.service_stop(timeout=args.timeout or 10, force=args.force,
+                                          port=args.port, host=args.host,
+                                          api_token=args.api_token or os.environ.get("CORTEX_API_TOKEN", ""))
         print(self_manage.render_service_status(result.get("service") or self_manage.service_status(probe=False)))
         return 0 if result.get("ok") else 1
     if args.action == "service-logs":
@@ -3708,7 +3713,7 @@ def _cmd_self(args: argparse.Namespace) -> int:
             if decision != permission.APPROVE:
                 print("已取消。")
                 return 1
-        print(self_manage.render_execution(self_manage.execute_plan(plan, timeout=args.timeout)))
+        print(self_manage.render_execution(self_manage.execute_plan(plan, timeout=args.timeout or 300)))
         return 0
     return 2
 
@@ -4294,7 +4299,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     if host not in ("127.0.0.1", "localhost", "::1") and not api_token:
         print("远程监听必须配置 API token：使用 --api-token 或 CORTEX_API_TOKEN。", file=sys.stderr)
         return 2
-    service.run(host=args.host, port=args.port, api_token=api_token)
+    service.run(host=args.host, port=args.port, api_token=api_token, allow_self_stop=True)
     return 0
 
 
@@ -4595,7 +4600,7 @@ def build_parser() -> argparse.ArgumentParser:
     pself.add_argument("--host", default="127.0.0.1", help="ops-bootstrap 建议服务监听地址")
     pself.add_argument("--port", type=int, default=8765, help="ops-bootstrap 建议服务端口")
     pself.add_argument("--allow-remote", action="store_true", help="service-start 允许监听非 localhost 地址")
-    pself.add_argument("--api-token", help="service-start 的 HTTP Bearer token；也可用 CORTEX_API_TOKEN")
+    pself.add_argument("--api-token", help="服务管理的 HTTP Bearer token；也可用 CORTEX_API_TOKEN")
     pself.add_argument("--no-wait", action="store_true", help="service-start 启动后不等待 /health")
     pself.add_argument("--force", action="store_true", help="service-stop 超时时强制结束进程")
     pself.add_argument("--lines", type=int, default=80, help="service-logs 显示行数")
@@ -4605,7 +4610,7 @@ def build_parser() -> argparse.ArgumentParser:
     pself.add_argument("--remove-data", action="store_true", help="uninstall 时同时删除 ~/.cortex 数据")
     pself.add_argument("--execute", action="store_true", help="真实执行 upgrade/uninstall；默认 dry-run")
     pself.add_argument("--yes", action="store_true", help="执行时跳过交互审批")
-    pself.add_argument("--timeout", type=int, default=300)
+    pself.add_argument("--timeout", type=int, help="服务启停默认 10 秒，升级或卸载默认 300 秒")
     pself.set_defaults(func=_cmd_self)
 
     pact = sub.add_parser("action", help="动作队列：import/list/show/report/approve/deny/done/pending/execute/clear")

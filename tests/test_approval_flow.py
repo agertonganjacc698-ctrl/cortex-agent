@@ -148,17 +148,48 @@ def test_write_failure_marks_failed(appr, monkeypatch):
 
 
 def test_exception_during_write_is_contained(appr, monkeypatch):
+    """写入阶段抛异常（如超时）：结果未知，必须停在 EXECUTING/unsettled 并关写开关，禁止标成 FAILED 诱导重放。"""
     from cortex_agent import approval_flow, approvals, lingxing_write
 
+    switches: list[bool] = []
     monkeypatch.setattr(lingxing_write, "operate_active", lambda: True)
+    monkeypatch.setattr(lingxing_write, "set_operate", lambda on: switches.append(on))
 
     def _boom(*a, **k):
         raise RuntimeError("领星超时")
 
     monkeypatch.setattr(lingxing_write, "execute", _boom)
     r = approval_flow.resolve(appr.id, "approve", chat_id="oc_1")
-    assert not r["ok"] and r["reason"] == "exception"
-    assert approvals.get(appr.id).state == approvals.FAILED
+    assert not r["ok"] and r["reason"] == "unsettled"
+    assert r["state"] == approvals.EXECUTING
+    assert approvals.get(appr.id).state == approvals.EXECUTING
+    assert switches == [False]
+    # 再次点击不会重放
+    again = approval_flow.execute_approved(appr.id)
+    assert not again["ok"] and again["reason"] == "busy"
+
+
+def test_lingxing_post_error_returns_unsettled_and_trips_breaker(cortex_home, monkeypatch):
+    """POST 抛 LingXingError（含超时/断连/5xx）：无法证明未发出，须关开关并返回 unsettled。"""
+    from cortex_agent import lingxing_write
+
+    switches: list[bool] = []
+    monkeypatch.setattr(lingxing_write, "operate_active", lambda: True)
+    monkeypatch.setattr(lingxing_write, "set_operate", lambda on: switches.append(on))
+    monkeypatch.setattr(lingxing_write, "_current_value", lambda intent: {"bid": 1.0, "state": "enabled"})
+    monkeypatch.setattr(
+        lingxing_write, "call",
+        lambda *a, **k: (_ for _ in ()).throw(lingxing_write.LingXingError("ReadTimeout")))
+
+    intent = {
+        "op_type": "keyword_bid", "sid": 1, "target_id": "123",
+        "before": {"bid": 1.0}, "change": {"bid": 1.1},
+    }
+    r = lingxing_write.execute(intent, dry_run=False)
+    assert r["ok"] is False and r["reason"] == "unsettled"
+    assert r["written"] == "unknown"
+    assert switches == [False]
+    assert "核对" in r["detail"]
 
 
 def test_rollback_happy_path(appr, monkeypatch):

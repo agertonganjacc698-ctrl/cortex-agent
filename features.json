@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "features": [
+    {
+      "id": "listing",
+      "name": "Listing 转化诊断",
+      "status": "passing",
+      "command": "python3 -B -m cortex_agent listing audit --title 'Travel Mug' --bullets 'Steel cup' --search-terms 'travel mug,leakproof' --rating 3.8 --review-count 12",
+      "location": "python3 -B scripts/verify_core.py；链路 cortex_agent/listing_audit.py audit → render"
+    },
+    {
+      "id": "review",
+      "name": "Review / Q&A / Offer 归因",
+      "status": "passing",
+      "command": "python3 -B -m cortex_agent review audit --reviews 'lid broken, leaks' --rating 3.7 --review-count 12 --price 39.99 --competitor-price 29.99",
+      "location": "python3 -B scripts/verify_core.py；链路 cortex_agent/review_audit.py audit → render"
+    },
+    {
+      "id": "offer",
+      "name": "Offer / 库存 / 利润诊断",
+      "status": "passing",
+      "command": "python3 -B -m cortex_agent offer audit --price 39.99 --margin-rate 0.30 --target-acos 0.40 --inventory-days 9 --spend 100 --sales 200",
+      "location": "python3 -B scripts/verify_core.py；链路 cortex_agent/offer_audit.py audit → render"
+    }
+  ]
+}

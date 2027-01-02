@@ -81,9 +81,9 @@ def _captured_contexts(runs: list[dict]) -> list:
     captured: list = []
     real = service._chat_messages
 
-    def _spy(message, payload, ctx, route=None):
+    def _spy(message, payload, ctx, route=None, **kwargs):
         captured.append(ctx)
-        return real(message, payload, ctx, route)
+        return real(message, payload, ctx, route, **kwargs)
 
     service._chat_messages = _spy
     try:
@@ -305,3 +305,41 @@ def test_status_says_it_is_stopping():
         assert live_turn.status("s-x")["cancelling"] is True
     finally:
         live.end()
+
+
+def test_klieop_scoped_stream_cancel_is_private(cortex_home):
+    """KLIEOP 作用域流（无 host 能力）的活轮不进公共 live_turn，但本轮自己能停。"""
+    import importlib
+    importlib.reload(sessions)
+    importlib.reload(service)
+    sid = sessions.new_id()
+    other_sid = sessions.new_id()
+    scoped = {"host_capabilities": []}
+    seen: dict = {}
+
+    def on_first_token():
+        seen["live"] = live_turn.get(sid)
+        seen["listed"] = sid in live_turn.running_ids()
+        seen["other"] = service.chat_cancel({"session_id": other_sid, "ops_context": scoped})
+        seen["own"] = service.chat_cancel({"session_id": sid, "ops_context": scoped})
+
+    events: list[tuple[str, dict]] = []
+    out = service.chat_stream(
+        {"message": "私聊里跑个长任务", "session_id": sid, "max_steps": 50,
+         "persist": True, "ops_context": scoped},
+        lambda e, d: events.append((e, d)), provider=_SlowProvider(on_first_token))
+
+    assert seen["live"] is None
+    assert seen["listed"] is False
+    assert seen["other"]["cancelled"] is False
+    assert seen["own"]["cancelled"] is True
+    assert out["cancelled"] is True
+    assert [e for e, _ in events if e == "cancelled"]
+    assert not [e for e, _ in events if e in ("final", "error")]
+    assert sessions.load(sid) is None
+    assert not sessions.path_for(sid).exists()
+    assert live_turn.get(sid) is None
+    assert list(live_turn.running_ids()) == []
+
+    again = service.chat_cancel({"session_id": sid, "ops_context": scoped})
+    assert again["cancelled"] is False and again["reason"] == "no_live_turn"

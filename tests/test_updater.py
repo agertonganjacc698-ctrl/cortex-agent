@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import time
 import types
 
@@ -37,10 +39,24 @@ def test_check_now_writes_cache(cortex_home, monkeypatch):
     assert cached["latest"] == "v9.9.9"
 
 
-def test_update_commands_source_repo():
+def test_update_commands_source_repo(tmp_path, monkeypatch):
     from cortex_agent import updater
-    cmds = updater.update_commands()          # 本仓即源码仓 → git pull
-    assert cmds and cmds[0][0] == "git" and "pull" in cmds[0]
+
+    root = tmp_path.resolve()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "remote", "add", "origin", updater.REPO_URL], cwd=root, check=True)
+    package = root / "cortex_agent"
+    package.mkdir()
+    (root / "pyproject.toml").write_text('[project]\nname = "cortex-agent"\n', encoding="utf-8")
+    (package / "__init__.py").touch()
+    source = package / "updater.py"
+    source.touch()
+    monkeypatch.setattr(updater, "__file__", str(source))
+
+    assert updater.update_commands() == [["git", "-C", str(root), "pull", "--ff-only"]]
 
 
 def test_update_commands_never_fall_back_to_pypi_or_main(monkeypatch):

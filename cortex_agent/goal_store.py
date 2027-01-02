@@ -20,14 +20,10 @@
 """
 from __future__ import annotations
 
-import json
-import os
-import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
-from . import config, security
+from . import config, session_store
 
 GOAL_NOTE_MARKER = "[目标契约]"
 
@@ -47,31 +43,18 @@ def goals_dir() -> Path:
     return config.CORTEX_DIR / "goals"
 
 
-def _now() -> float:
-    return time.time()
-
-
-def _safe_key(session_id: str) -> str:
-    """session_id → 文件名。会话 id 来自上游（serve/飞书/CLI），不能直接当路径用。"""
-    key = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in str(session_id or ""))
-    return key[:120]
+_now = session_store.now
+_safe_key = session_store.safe_key
+_clip = session_store.clip
 
 
 def path_for(session_id: str) -> Path | None:
-    key = _safe_key(session_id)
-    return (goals_dir() / f"{key}.json") if key else None
+    return session_store.session_path(goals_dir(), session_id)
 
 
 def load(session_id: str) -> dict[str, Any] | None:
     """读目标。不存在/损坏一律当作没有 —— 绝不让一个坏文件把对话卡死。"""
-    path = path_for(session_id)
-    if path is None or not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+    return session_store.load_json(path_for(session_id))
 
 
 def save(goal: dict[str, Any]) -> dict[str, Any]:
@@ -80,31 +63,12 @@ def save(goal: dict[str, Any]) -> dict[str, Any]:
     if path is None:
         return goal
     goal["updated_at"] = _now()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".goal-", suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(goal, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    except OSError:
-        return goal
+    session_store.atomic_save(path, goal, prefix=".goal-")
     return goal
 
 
 def delete(session_id: str) -> bool:
-    path = path_for(session_id)
-    if path is None or not path.is_file():
-        return False
-    try:
-        path.unlink()
-    except OSError:
-        return False
-    return True
-
-
-def _clip(text: Any, limit: int) -> str:
-    clean = " ".join(security.redact_text(str(text or "")).split())
-    return clean[:limit]
+    return session_store.delete_file(path_for(session_id))
 
 
 def _norm_criteria(items: Any) -> list[dict[str, Any]]:

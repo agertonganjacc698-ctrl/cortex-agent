@@ -21,9 +21,11 @@ def test_standalone_script_helpers():
     assert name.startswith(f"cortex-agent-{version}-")
 
 
-def test_standalone_missing_pyinstaller(monkeypatch, capsys):
+def test_standalone_missing_pyinstaller(monkeypatch, capsys, tmp_path):
     mod = _load_script()
     monkeypatch.setattr(mod, "pyinstaller_available", lambda _python: False)
-    assert mod.main([]) == 2
+    output = tmp_path / "standalone"
+    assert mod.main(["--output", str(output)]) == 2
+    assert not output.exists()
     err = capsys.readouterr().err
     assert "PyInstaller is not installed" in err

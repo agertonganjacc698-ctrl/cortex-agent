@@ -10,6 +10,8 @@
 
 状态语义：
 - ``approved`` 但未执行 = **待执行**（写开关没开时停在这里，开了可重试）
+- ``executing`` = **已原子认领**、正在写（或上次中断未收尾）。绝不自动重放：
+  并发/重放调用一律返回 busy，等人工核对
 - ``executed`` = 已写入，带 audit_id，可回滚
 - ``failed``   = 写入失败（lingxing_write 会自动熔断关掉写开关）
 """
@@ -100,12 +102,22 @@ def resolve(approval_id: str, choice: str, *, operator: str = "",
 
 def execute_approved(approval_id: str, *, operator: str = "",
                      update_card: bool = True) -> dict[str, Any]:
-    """执行一个已批准的审批项。可重复调用（写开关补开后重试）。"""
+    """执行一个已批准的审批项。
+
+    真实写入前先原子认领（approved → executing）：并发点击、重放与 CLI 重试
+    只有一个能写出去，其余返回 busy。认领后中断的记录停在 executing，不自动重放。
+    写开关没开时仍是 approved，补开后可以重试。
+    """
     from . import lingxing_write
 
     appr = approvals.get(approval_id)
     if appr is None:
         return {"ok": False, "reason": "unknown", "detail": "审批项不存在"}
+    if appr.state == approvals.EXECUTING:
+        # 上一次认领还没收尾（正在写，或进程中断）。绝不能当作可重试再写一次。
+        return {"ok": False, "reason": "busy", "state": appr.state,
+                "detail": "该审批已认领执行（或上次执行中断未收尾），本次不重复写入；"
+                          "请先人工核对领星与审计记录"}
     if appr.state != approvals.APPROVED:
         return {"ok": False, "reason": "not_approved", "state": appr.state,
                 "detail": f"当前状态 {appr.state}，不可执行"}
@@ -138,18 +150,43 @@ def execute_approved(approval_id: str, *, operator: str = "",
         return {"ok": False, "reason": "operate_off", "state": approvals.APPROVED,
                 "detail": detail, "card": card}
 
+    # 闸 4b：原子认领执行权（approved → executing）。上面的 get/判断都不是原子的，
+    # 两个并发调用可能都看到 approved；只有 CAS 认领成功的那个才允许真实写入。
+    try:
+        claimed = approvals.claim_execution(approval_id)
+    except Exception as exc:                       # 认领失败一律不写
+        return {"ok": False, "reason": "claim_failed", "state": appr.state,
+                "detail": f"无法原子认领审批执行权（{exc}），未写入；请稍后重试"}
+    if not claimed:
+        current = approvals.get(approval_id)
+        state = getattr(current, "state", "")
+        return {"ok": False, "reason": "busy", "state": state,
+                "detail": f"另一处已认领该审批（当前状态 {state}），本次不重复写入"}
+
     # 闸 7：真实写入（内部抓快照 + 审计 + 失败熔断）
     started = time.time()
     try:
         result = lingxing_write.execute(intent, dry_run=False)
-    except Exception as exc:                       # noqa: BLE001
-        approvals.mark_failed(approval_id, f"执行异常：{exc}")
-        card = feishu_card.build_failed_card(preview=appr.preview,
-                                             reason=f"执行异常：{exc}", operator=operator)
+    except Exception as exc:                       # 无法证明未发出，保留原单待核对
+        try:
+            lingxing_write.set_operate(False)
+        except Exception:                          # 关开关失败不掩盖 unsettled 结论
+            pass
+        detail = f"执行异常，写入结果未知：{exc}；请先人工核对领星后台，禁止直接重试"
+        card = feishu_card.build_text_card("⚠️ 待人工核对", detail, template="orange")
         if update_card:
             _update_card(appr, card)
-        return {"ok": False, "reason": "exception", "detail": str(exc),
-                "state": approvals.FAILED, "card": card}
+        return {"ok": False, "reason": "unsettled", "state": approvals.EXECUTING,
+                "detail": detail, "card": card}
+
+    if not result.get("ok") and result.get("reason") == "unsettled":
+        # 写入已发出但审计落账失败：事实是「可能已写」，绝不能标成 failed 诱导重试。
+        detail = str(result.get("detail") or "写入已发出但结果未落账，请人工核对")
+        card = feishu_card.build_text_card("⚠️ 待人工核对", detail, template="orange")
+        if update_card:
+            _update_card(appr, card)
+        return {"ok": False, "reason": "unsettled", "state": approvals.EXECUTING,
+                "detail": detail, "card": card}
 
     if not result.get("ok"):
         detail = str(result.get("detail") or "写入失败")
@@ -170,16 +207,30 @@ def execute_approved(approval_id: str, *, operator: str = "",
                     "建议把 settings.%s 置 true 切到异步执行", elapsed, _ASYNC_SETTING)
 
     audit_id = str(result.get("audit_id") or "")
-    approvals.mark_executed(approval_id, audit_id=audit_id,
-                            detail=str(result.get("detail") or ""))
+    detail = str(result.get("detail") or "")
+    # 写已经发生 → 状态必须落库。落库失败（返回 False 或 DB 抛异常）绝不能报成功：
+    # 停在 executing 待人工核对，不自动重放（重放会再写一次）。
+    db_err = ""
+    try:
+        settled = approvals.mark_executed(approval_id, audit_id=audit_id, detail=detail)
+    except Exception as exc:                       # noqa: BLE001
+        settled, db_err = False, f"；落库异常：{exc}"
+    if not settled:
+        msg = (f"领星写入已完成（审计 {audit_id or '无'}），但审批状态落库失败{db_err}。"
+               "已停在 executing，不会自动重放；请人工核对领星后台与审计记录后再处理。")
+        card = feishu_card.build_text_card("⚠️ 待人工核对", msg, template="orange")
+        if update_card:
+            _update_card(appr, card)
+        return {"ok": False, "reason": "unsettled", "state": approvals.EXECUTING,
+                "audit_id": audit_id, "detail": msg, "card": card}
+
     card = feishu_card.build_executed_card(
         preview=appr.preview, operator=operator, audit_id=audit_id,
-        approval_id=approval_id, detail=str(result.get("detail") or ""))
+        approval_id=approval_id, detail=detail)
     if update_card:
         _update_card(appr, card)
     return {"ok": True, "state": approvals.EXECUTED, "audit_id": audit_id,
-            "detail": result.get("detail", ""), "elapsed": round(elapsed, 3),
-            "card": card}
+            "detail": detail, "elapsed": round(elapsed, 3), "card": card}
 
 
 def rollback(approval_id: str, *, operator: str = "", chat_id: str = "",
@@ -200,7 +251,7 @@ def rollback(approval_id: str, *, operator: str = "", chat_id: str = "",
 
     try:
         result = lingxing_write.rollback(appr.audit_id)
-    except Exception as exc:                       # noqa: BLE001
+    except Exception as exc:
         return {"ok": False, "reason": "exception", "detail": f"回滚异常：{exc}"}
     if not result.get("ok"):
         return {"ok": False, "reason": "rollback_failed",

@@ -10,16 +10,73 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import time
+from contextlib import closing
 from typing import Any, Optional
 
-from . import config, memory_store, textseg
+from . import config, locking, memory_store, textseg
+from ._sqlite import connect_initialized
 
 DB_PATH = config.CORTEX_DIR / "memory.db"
 _FTS_OK: Optional[bool] = None
 _TOK_OK: Optional[bool] = None
+
+
+def _row_scope(row: Any) -> str:
+    if isinstance(row, dict):
+        if "scope" not in row:
+            return ""
+        return str(row.get("scope") or "")
+    return str(getattr(row, "scope", "") or "")
+
+
+def _entry_scope(entry: Any) -> str:
+    if isinstance(entry, dict):
+        return str(entry.get("scope") or "")
+    return str(getattr(entry, "scope", "") or "")
+
+
+def _filter_exact_scope(rows: list[dict[str, Any]], scope: str) -> list[dict[str, Any]]:
+    want = str(scope or "")
+    out: list[dict[str, Any]] = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if _row_scope(row) == want:
+            out.append(row)
+    return out
+
+
+def _strict_index_digest(scope: str, limit: int = 3500) -> str:
+    """分类记忆索引：只收与 scope 完全相同的条目（空 scope 仅本机个人），并遵守长度上限。"""
+    want = str(scope or "")
+    budget = max(0, int(limit or 0))
+    lines: list[str] = []
+    used = 0
+    try:
+        entries = memory_store.list_entries(scope=want) or []
+    except Exception:  # noqa: BLE001
+        entries = []
+    for entry in entries:
+        if _entry_scope(entry) != want:
+            continue
+        try:
+            line = str(entry.index_line() or "").strip()
+        except Exception:
+            continue
+        if not line:
+            continue
+        need = len(line) + (1 if lines else 0)
+        if used + need > budget:
+            break
+        lines.append(line)
+        used += need
+        if used >= budget:
+            break
+    return "\n".join(lines)
 
 
 def _detect_fts(conn: sqlite3.Connection) -> bool:
@@ -53,7 +110,10 @@ def _detect_tok(conn: sqlite3.Connection) -> bool:
 
 def _conn() -> sqlite3.Connection:
     config.ensure_dirs()
-    conn = sqlite3.connect(str(DB_PATH))
+    return connect_initialized(str(DB_PATH), _init_db)
+
+
+def _init_db(conn: sqlite3.Connection) -> None:
     conn.row_factory = sqlite3.Row
     from . import memory_lock
     memory_lock.tune(conn)   # WAL + busy_timeout：多端同时用时不再 'database is locked'
@@ -66,7 +126,6 @@ def _conn() -> sqlite3.Connection:
     _detect_fts(conn)
     _detect_tok(conn)
     conn.commit()
-    return conn
 
 
 def _index(conn: sqlite3.Connection, text: str, asin: str, ts: float) -> None:
@@ -87,50 +146,47 @@ def _index(conn: sqlite3.Connection, text: str, asin: str, ts: float) -> None:
 def record_decision(asin: str, term: str, kind: str, decision: str, note: str = "") -> None:
     """decision: approve | reject。"""
     ts = time.time()
-    conn = _conn()
-    conn.execute("INSERT INTO decisions (asin, term, kind, decision, ts, note) VALUES (?,?,?,?,?,?)",
-                 (asin or "", term, kind, decision, ts, note))
-    _index(conn, f"[决策] {decision} {kind} “{term}” {note}", asin or "", ts)
-    conn.commit(); conn.close()
+    with closing(_conn()) as conn:
+        conn.execute("INSERT INTO decisions (asin, term, kind, decision, ts, note) VALUES (?,?,?,?,?,?)",
+                     (asin or "", term, kind, decision, ts, note))
+        _index(conn, f"[决策] {decision} {kind} “{term}” {note}", asin or "", ts)
+        conn.commit()
 
 
 def record_run(asin: str, negatives: int = 0, scale: int = 0, reduce: int = 0, note: str = "") -> None:
     ts = time.time()
-    conn = _conn()
-    conn.execute("INSERT INTO runs (asin, ts, negatives, scale, reduce, note) VALUES (?,?,?,?,?,?)",
-                 (asin or "", ts, negatives, scale, reduce, note))
-    _index(conn, f"[巡检] {asin} 否词{negatives}/放量{scale}/降bid{reduce} {note}", asin or "", ts)
-    conn.commit(); conn.close()
+    with closing(_conn()) as conn:
+        conn.execute("INSERT INTO runs (asin, ts, negatives, scale, reduce, note) VALUES (?,?,?,?,?,?)",
+                     (asin or "", ts, negatives, scale, reduce, note))
+        _index(conn, f"[巡检] {asin} 否词{negatives}/放量{scale}/降bid{reduce} {note}", asin or "", ts)
+        conn.commit()
 
 
 def was_rejected(asin: str, term: str, kind: str) -> bool:
     """该 ASIN+词+动作 最近一次人工裁决是否为 reject。"""
-    conn = _conn()
-    row = conn.execute(
-        "SELECT decision FROM decisions WHERE asin=? AND term=? AND kind=? ORDER BY ts DESC LIMIT 1",
-        (asin or "", term, kind)).fetchone()
-    conn.close()
+    with closing(_conn()) as conn:
+        row = conn.execute(
+            "SELECT decision FROM decisions WHERE asin=? AND term=? AND kind=? ORDER BY ts DESC LIMIT 1",
+            (asin or "", term, kind)).fetchone()
     return bool(row and row["decision"] == "reject")
 
 
 def days_since_last_approve(asin: str, term: str, kinds: tuple = ("reduce_bid", "scale_up")) -> Optional[float]:
     """该 ASIN+词 最近一次被批准执行(调价类)距今天数；无则 None。"""
-    conn = _conn()
-    qs = ",".join("?" * len(kinds))
-    row = conn.execute(
-        f"SELECT ts FROM decisions WHERE asin=? AND term=? AND decision='approve' AND kind IN ({qs}) "
-        "ORDER BY ts DESC LIMIT 1", (asin or "", term, *kinds)).fetchone()
-    conn.close()
+    with closing(_conn()) as conn:
+        qs = ",".join("?" * len(kinds))
+        row = conn.execute(
+            f"SELECT ts FROM decisions WHERE asin=? AND term=? AND decision='approve' AND kind IN ({qs}) "
+            "ORDER BY ts DESC LIMIT 1", (asin or "", term, *kinds)).fetchone()
     return (time.time() - row["ts"]) / 86400.0 if row else None
 
 
 def recent_runs(asin: str = "", limit: int = 5) -> list[dict[str, Any]]:
-    conn = _conn()
-    if asin:
-        rows = conn.execute("SELECT * FROM runs WHERE asin=? ORDER BY ts DESC LIMIT ?", (asin, limit)).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM runs ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
-    conn.close()
+    with closing(_conn()) as conn:
+        if asin:
+            rows = conn.execute("SELECT * FROM runs WHERE asin=? ORDER BY ts DESC LIMIT ?", (asin, limit)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM runs ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -171,22 +227,21 @@ def search(query: str, limit: int = 10) -> list[dict[str, Any]]:
     # 池子等于 limit 的话重排就只能在已选中的几条里换顺序，等于没重排。
     # 没有 dense 后端时 hybrid_rank 原样截前 limit 条，结果与扩池前**逐条相同**（顺序未变）。
     pool = max(limit * 4, 24)
-    conn = _conn()
-    rows = []
-    try:
-        if _TOK_OK:
-            rows = _tok_search(conn, query, pool)
-        if not rows and _FTS_OK:
-            rows = conn.execute("SELECT rowid, text, asin, ts FROM search_fts WHERE search_fts MATCH ? "
-                                "ORDER BY rank LIMIT ?", (query, pool)).fetchall()
-        if not rows:
-            rows = _like_search(conn, query, pool)
-    except Exception:
+    with closing(_conn()) as conn:
+        rows = []
         try:
-            rows = _like_search(conn, query, pool)
+            if _TOK_OK:
+                rows = _tok_search(conn, query, pool)
+            if not rows and _FTS_OK:
+                rows = conn.execute("SELECT rowid, text, asin, ts FROM search_fts WHERE search_fts MATCH ? "
+                                    "ORDER BY rank LIMIT ?", (query, pool)).fetchall()
+            if not rows:
+                rows = _like_search(conn, query, pool)
         except Exception:
-            rows = []
-    conn.close()
+            try:
+                rows = _like_search(conn, query, pool)
+            except Exception:
+                rows = []
     # score 只是内部排序用，不进对外结果（调用方按 text/asin/ts 消费，多一个键会污染 JSON 输出）
     out = [{k: r[k] for k in ("rowid", "text", "asin", "ts")} for r in rows]
     # 语义重排：没配 dense 后端时 hybrid_rank 原样返回，行为与纯词法完全一致
@@ -200,12 +255,11 @@ def search(query: str, limit: int = 10) -> list[dict[str, Any]]:
 def index_rows(limit: int = 5000) -> list[dict[str, Any]]:
     """Return memory search rows for the persistent retrieval index."""
     lim = max(1, min(int(limit or 5000), 50000))
-    conn = _conn()
-    rows = conn.execute(
-        "SELECT rowid, text, asin, ts FROM search_fts ORDER BY ts DESC LIMIT ?",
-        (lim,),
-    ).fetchall()
-    conn.close()
+    with closing(_conn()) as conn:
+        rows = conn.execute(
+            "SELECT rowid, text, asin, ts FROM search_fts ORDER BY ts DESC LIMIT ?",
+            (lim,),
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -257,13 +311,12 @@ EPISODE_PREFIXES = ("[对话:", "[会话摘要]", "[记忆]", "[决策]", "[巡�
 
 def episodes_since(ts: float = 0.0, limit: int = 200) -> list[dict[str, Any]]:
     """取某时刻之后的情景记忆，按时间正序（反思要按事情发生顺序读才看得出规律）。"""
-    conn = _conn()
-    like = " OR ".join("text LIKE ?" for _ in EPISODE_PREFIXES)
-    params: list[Any] = [f"{p}%" for p in EPISODE_PREFIXES]
-    rows = conn.execute(
-        f"SELECT rowid, text, asin, ts FROM search_fts WHERE ts > ? AND ({like}) "
-        "ORDER BY ts ASC LIMIT ?", [float(ts or 0.0), *params, int(limit)]).fetchall()
-    conn.close()
+    with closing(_conn()) as conn:
+        like = " OR ".join("text LIKE ?" for _ in EPISODE_PREFIXES)
+        params: list[Any] = [f"{p}%" for p in EPISODE_PREFIXES]
+        rows = conn.execute(
+            f"SELECT rowid, text, asin, ts FROM search_fts WHERE ts > ? AND ({like}) "
+            "ORDER BY ts ASC LIMIT ?", [float(ts or 0.0), *params, int(limit)]).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -285,16 +338,41 @@ def _backup_db_once() -> str:
 
     这是整套记忆方案里**唯一不可逆**的一步。备份只做一次（认 .bak 存在就跳过）：
     目的是"改错了能回去"，不是留一串历史版本。
+
+    必须用 SQLite 在线备份（`Connection.backup`）而不是 `shutil.copy2`：库已切 WAL，
+    最新提交还躺在 `memory.db-wal` 里、没有回写主文件，只拷主文件得到的是一份缺表少行的
+    旧快照（实测备份库里连 search_fts 表都没有）。在线备份读的是数据库的一致视图，
+    天然包含 WAL 里已提交的数据，整个过程源库仍可继续读写，产出的是页一致的快照。
     """
     src = DB_PATH
     dst = src.with_name(src.name + ".bak")
     if dst.exists() or not src.exists():
         return str(dst) if dst.exists() else ""
+    tmp = dst.with_name(dst.name + ".tmp")
     try:
-        import shutil
-        shutil.copy2(str(src), str(dst))
-        return str(dst)
-    except OSError:
+        # 跨进程锁：两个进程同时启动时只能有一个在写备份；后到者看到成品直接返回。
+        with locking.exclusive_file_lock(src.with_name(src.name + ".backup.lock")):
+            if dst.exists() or not src.exists():
+                return str(dst) if dst.exists() else ""
+            # 先备份到临时文件，成功后再原子发布成 .bak：进程中途被杀只会留下 .tmp，
+            # 不会留下一个被 dst.exists() 当成"已备份"的半截 .bak。
+            tmp.unlink(missing_ok=True)
+            src_conn = sqlite3.connect(str(src))
+            try:
+                dst_conn = sqlite3.connect(str(tmp))
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+            finally:
+                src_conn.close()
+            os.replace(tmp, dst)
+            return str(dst)
+    except Exception:  # 备份失败一律返回空，由调用方中止删除
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
         return ""
 
 
@@ -325,6 +403,10 @@ def prune_episodes(days: int = 0, *, dry_run: bool = False) -> dict[str, Any]:
                     "message": (f"{len(ids)} 条对话行超过 {days} 天"
                                 + ("（dry-run，未删）" if dry_run else "，无需清理"))}
         backup = _backup_db_once()
+        if not backup:
+            # 备份失败时绝不继续删除：这是唯一不可逆的一步，宁可这次不清。
+            return {"ok": False, "deleted": 0, "candidates": len(ids), "backup": "",
+                    "message": "备份失败，已中止清理（未删除任何记录）。"}
         marks = ",".join("?" * len(ids))
         if _TOK_OK:
             conn.execute(f"DELETE FROM search_tok WHERE src IN ({marks})", ids)
@@ -350,28 +432,50 @@ def maybe_prune_episodes() -> dict[str, Any]:
 
 
 def stats() -> dict[str, Any]:
-    conn = _conn()
-    d = conn.execute("SELECT COUNT(*) c, SUM(decision='approve') a, SUM(decision='reject') r FROM decisions").fetchone()
-    n = conn.execute("SELECT COUNT(*) c FROM runs").fetchone()["c"]
-    rows = conn.execute("SELECT COUNT(*) c FROM search_fts").fetchone()["c"]
-    toks = conn.execute("SELECT COUNT(*) c FROM search_tok").fetchone()["c"] if _TOK_OK else 0
-    conn.close()
+    with closing(_conn()) as conn:
+        d = conn.execute("SELECT COUNT(*) c, SUM(decision='approve') a, SUM(decision='reject') r FROM decisions").fetchone()
+        n = conn.execute("SELECT COUNT(*) c FROM runs").fetchone()["c"]
+        rows = conn.execute("SELECT COUNT(*) c FROM search_fts").fetchone()["c"]
+        toks = conn.execute("SELECT COUNT(*) c FROM search_tok").fetchone()["c"] if _TOK_OK else 0
     return {"decisions": d["c"] or 0, "approved": d["a"] or 0, "rejected": d["r"] or 0,
             "runs": n, "fts": _FTS_OK, "db": str(DB_PATH),
             # indexed/tokenized 不等时说明分词索引漂移了，rebuild_token_index() 可修
             "indexed": rows, "tokenized": toks, "segmented_search": bool(_TOK_OK)}
 
 
+# 账户记忆文件名只允许这些字符：真实 ASIN 是 10 位大写字母+数字，天然满足。
+# 白名单而不是黑名单——`.` `/` `\` 以及 Windows 的保留字符一次挡完。
+_ASIN_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
 def note_path(asin: str = ""):
-    if asin:
-        d = config.CORTEX_DIR / "account"
-        d.mkdir(parents=True, exist_ok=True)
-        return d / f"{asin}.md"
-    return config.CORTEX_DIR / "MEMORY.md"
+    """账户记忆 markdown 的路径。非空 asin 必须是合法 ASIN，否则抛 ValueError。
+
+    旧的 `d / f"{asin}.md"` 对 asin 不做任何校验：asin="../USER" 就能落到
+    ~/.cortex/USER.md，把全局画像覆盖掉，也能读到 account 目录之外的文件。
+    """
+    if asin is None:
+        return config.CORTEX_DIR / "MEMORY.md"
+    if not isinstance(asin, str):
+        raise ValueError(f"非法 ASIN：{asin!r}（只允许字符串）")
+    if not asin:
+        return config.CORTEX_DIR / "MEMORY.md"
+    if not _ASIN_SAFE_RE.fullmatch(asin):
+        raise ValueError(f"非法 ASIN：{asin!r}（只允许 1-32 位字母/数字/下划线/连字符）")
+    d = config.CORTEX_DIR / "account"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{asin}.md"
+    # 第二道闸：即使白名单以后被放宽，解析后的真实路径也必须仍在该账户目录内。
+    if not p.resolve().is_relative_to(d.resolve()):
+        raise ValueError(f"非法 ASIN：{asin!r}（路径越界）")
+    return p
 
 
 def read_note(asin: str = "") -> str:
-    p = note_path(asin)
+    try:
+        p = note_path(asin)
+    except ValueError:
+        return ""    # 非法 asin 一律当没有，绝不读到 account/ 之外的文件
     return p.read_text(encoding="utf-8") if p.exists() else ""
 
 
@@ -380,14 +484,17 @@ def remember(text: str, asin: str = "") -> str:
     text = (text or "").strip()
     if not text:
         return "（空，未记）"
-    p = note_path(asin)
+    try:
+        p = note_path(asin)
+    except ValueError as e:
+        return f"（未记：{e}）"
     ts = time.strftime("%Y-%m-%d %H:%M")
     head = "" if p.exists() else (f"# {asin} 运营记忆\n\n" if asin else "# cortex 记忆\n\n")
     with p.open("a", encoding="utf-8") as fh:
         fh.write(f"{head}- [{ts}] {text}\n")
-    conn = _conn()
-    _index(conn, f"[记忆] {asin} {text}", asin or "", time.time())
-    conn.commit(); conn.close()
+    with closing(_conn()) as conn:
+        _index(conn, f"[记忆] {asin} {text}", asin or "", time.time())
+        conn.commit()
     return f"已记到 {p.name}"
 
 
@@ -412,18 +519,17 @@ def sync_markdown_index() -> None:
         acc = config.CORTEX_DIR / "account"
         if acc.exists():
             paths.extend(sorted(acc.glob("*.md")))
-        conn = _conn()
-        conn.execute("DELETE FROM search_fts WHERE text LIKE '[档]%'")
-        for p in paths:
-            try:
-                text = p.read_text(encoding="utf-8")
-            except Exception:
-                continue
-            asin = p.stem if p.parent.name == "account" else ""
-            for block in (b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()):
-                _index(conn, (f"[档] {asin} {block}")[:4000], asin, time.time())
-        conn.commit()
-        conn.close()
+        with closing(_conn()) as conn:
+            conn.execute("DELETE FROM search_fts WHERE text LIKE '[档]%'")
+            for p in paths:
+                try:
+                    text = p.read_text(encoding="utf-8")
+                except Exception:
+                    continue
+                asin = p.stem if p.parent.name == "account" else ""
+                for block in (b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()):
+                    _index(conn, (f"[档] {asin} {block}")[:4000], asin, time.time())
+            conn.commit()
     except Exception:
         pass
     # 上面刚删掉一批 [档] 源行，会在分词旁路索引里留下孤儿；顺手把索引对齐。
@@ -438,35 +544,50 @@ def load_memory_digest(limit: int = 3500, *, scope: str = "") -> str:
 
     索引层排在最前：它是每条记忆一行的目录，模型据此判断该取哪条正文，
     比把正文全塞进来省得多——这是整套记忆方案省 token 的关键。
+    索引严格按精确 scope 过滤：跨店只取授权 scope 自己的条目；
+    空 scope 只取本机个人的无 scope 条目，不混入任何带店铺 scope 的条目。
     """
+    scope = str(scope or "")
+    limit = max(0, int(limit or 0))
     parts: list[str] = []
+    header = "[分类记忆索引]（需要正文时用 memory_read/memory_search 取）\n"
     try:
-        from . import memory_store
-        index = memory_store.index_digest(scope=scope)
+        index = _strict_index_digest(scope, max(0, limit - len(header)))
         if index:
-            parts.append("[分类记忆索引]（需要正文时用 memory_read/memory_search 取）\n" + index)
+            parts.append(header + index)
     except Exception:
         pass
-    try:
-        p = note_path("")
-        if p.exists():
-            text = p.read_text(encoding="utf-8").strip()
-            if text:
-                if len(text) > limit:
-                    text = text[:limit].rstrip() + "\n…（记忆较长，其余用「回忆记忆」检索）"
-                parts.append(text)
-    except Exception:
-        pass
-    # 账户记忆索引：列出有哪些 account/<asin>.md，agent 知道其存在、可按需「回忆记忆」或读文件
-    try:
-        acc = config.CORTEX_DIR / "account"
-        if acc.exists():
-            asins = sorted(f.stem for f in acc.glob("*.md"))
-            if asins:
-                parts.append("已有账户记忆（account/<asin>.md，需要时用「回忆记忆」或读文件查看）："
-                             + ", ".join(asins))
-    except Exception:
-        pass
+    # 全局 MEMORY.md 与账户文件列表没有店铺 scope 隔离：只留给本机个人对话；
+    # 跨店授权 scope 不得读取全局/他店摘要。严格模式整体不超过 limit。
+    if not scope:
+        used = len("\n\n".join(parts))
+        remaining = max(0, limit - used - (2 if parts else 0))
+        try:
+            p = note_path("")
+            if p.exists() and remaining > 0:
+                text = p.read_text(encoding="utf-8").strip()
+                if text:
+                    if len(text) > remaining:
+                        suffix = "\n…（记忆较长，其余用「回忆记忆」检索）"
+                        keep = max(0, remaining - len(suffix))
+                        text = (text[:keep].rstrip() + suffix)[:remaining]
+                    if text:
+                        parts.append(text)
+        except Exception:
+            pass
+        # 账户记忆索引：列出有哪些 account/<asin>.md，agent 知道其存在、可按需「回忆记忆」或读文件
+        try:
+            acc = config.CORTEX_DIR / "account"
+            if acc.exists():
+                asins = sorted(f.stem for f in acc.glob("*.md"))
+                if asins:
+                    tail = ("已有账户记忆（account/<asin>.md，需要时用「回忆记忆」或读文件查看）："
+                            + ", ".join(asins))
+                    used = len("\n\n".join(parts))
+                    if used + 2 + len(tail) <= limit:
+                        parts.append(tail)
+        except Exception:
+            pass
     return "\n\n".join(parts).strip()
 
 
@@ -522,9 +643,9 @@ def index_turn(role: str, text: str, session_id: str = "") -> None:
     text = (text or "").strip()
     if not text:
         return
-    conn = _conn()
-    _index(conn, f"[对话:{role}] {text[:1000]}", "", time.time())
-    conn.commit(); conn.close()
+    with closing(_conn()) as conn:
+        _index(conn, f"[对话:{role}] {text[:1000]}", "", time.time())
+        conn.commit()
 
 
 _NUDGE_KEYS = ("否词", "否决", "降bid", "加bid", "调价", "收割", "加预算", "放量")
@@ -543,9 +664,9 @@ def remember_summary(text: str, session_id: str = "") -> None:
     text = (text or "").strip()
     if not text:
         return
-    conn = _conn()
-    _index(conn, f"[会话摘要] {text[:2000]}", "", time.time())
-    conn.commit(); conn.close()
+    with closing(_conn()) as conn:
+        _index(conn, f"[会话摘要] {text[:2000]}", "", time.time())
+        conn.commit()
 
 
 def annotate(actions: list, asin: str, stability_days: int = 5) -> list:
@@ -611,7 +732,7 @@ def is_trivial_prompt(text: str) -> bool:
 
 
 def recall_core(query: str, *, limit: int = 4, episodes: int = 6, scope: str = "",
-                record: bool = False) -> dict[str, Any]:
+                record: bool = False, include_episodes: bool = True) -> dict[str, Any]:
     """记忆检索的**唯一**核心。`recall` 工具和每轮自动召回都走这里。
 
     两条召回路径各写一份的话，早晚会漂移——而漂移的那条不会有人发现，直到某天
@@ -619,18 +740,26 @@ def recall_core(query: str, *, limit: int = 4, episodes: int = 6, scope: str = "
 
     `record=False` 是默认值，且自动召回**必须**用它：自动召回每轮都跑，
     把它计入"这条记忆被用到了"会让遗忘打分彻底失真（冷门记忆全变成热门）。
+
+    scope 精确匹配：非空 scope 只取该账号+店铺自己的分类记忆，不混入空 scope
+    的个人条目；空 scope 只取无 scope 个人条目。旧 CLI 默认（空 scope）保留
+    情景按 ASIN 可召回；跨店 scope 不读无隔离的情景。
     """
     query = (query or "").strip()
     if not query:
         return {"curated": [], "episodes": []}
+    scope = str(scope or "")
     try:
         curated = memory_store.search(query, limit=limit, scope=scope, record=record)
+        curated = _filter_exact_scope(curated, scope)
     except Exception:  # noqa: BLE001
         curated = []
-    try:
-        eps = search(query, limit=episodes)
-    except Exception:  # noqa: BLE001
-        eps = []
+    eps: list[dict[str, Any]] = []
+    if include_episodes and not scope:
+        try:
+            eps = search(query, limit=episodes)
+        except Exception:
+            eps = []
     return {"curated": curated, "episodes": eps}
 
 
@@ -664,6 +793,7 @@ def auto_recall_text(query: str, *, exclude=None, scope: str = "",
     这里连指针都不给，就彻底不存在"拿没登记的 [K?] 去标注结论"的风险。
     """
     exclude = exclude or set()
+    scope = str(scope or "")
     # 候选窗口就是 limit，**不为去重扩窗**。
     #
     # 扩窗（limit + len(exclude)）看着更"充分利用配额"，实测是坏的：第二轮问同一件
@@ -673,7 +803,7 @@ def auto_recall_text(query: str, *, exclude=None, scope: str = "",
     hit = recall_core(query, limit=limit, scope=scope, record=False)
     lines: list[str] = []
     names: list[str] = []
-    for h in hit["curated"]:
+    for h in _filter_exact_scope(hit.get("curated") or [], scope):
         # **自动召回必须比 recall 工具苛刻**：只收有真实词法重合的条目。
         #
         # 语义那一路是**没有相似度地板**的（刻意的：实测 bge 正确匹配只有 0.41~0.55、

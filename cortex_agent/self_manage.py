@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import math
 import json
 import shutil
 import signal
@@ -12,8 +13,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-import urllib.error
-import urllib.request
+import http.client
 
 from . import __version__, config, policy
 
@@ -147,7 +147,7 @@ def _pid_matches_service(pid: int, port: int | None = None) -> bool:
             return parts[idx + 1] == wanted
         if part.startswith("--port="):
             return part.split("=", 1)[1] == wanted
-    return True
+    return wanted == "8765"
 
 
 def _read_pid_meta() -> dict[str, Any]:
@@ -175,14 +175,34 @@ def _write_pid_meta(meta: dict[str, Any]) -> None:
     _pid_file().write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _probe_health(host: str = "127.0.0.1", port: int = 8765, timeout: float = 1.5) -> dict[str, Any]:
-    url = f"http://{host}:{int(port)}/health"
+def _probe_health(host: str = "127.0.0.1", port: int = 8765, timeout: float = 1.5,
+                  *, api_token: str = "", ready: bool = False) -> dict[str, Any]:
+    """Probe the configured local listener directly. Never proxy or follow redirects."""
+    address = {"localhost": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    if address not in ("127.0.0.1", "::1") or not 1 <= port <= 65535:
+        return {"ok": False, "error": "not_local_listener"}
+    headers = {"Authorization": f"Bearer {api_token}"} if api_token else {}
+    conn = http.client.HTTPConnection(address, port, timeout=timeout)
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        return data if isinstance(data, dict) else {"ok": False, "error": "health returned non-object JSON"}
-    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        return {"ok": False, "error": str(exc)}
+        conn.request("GET", "/health?ready=1" if ready else "/health", headers=headers)
+        with conn.getresponse() as resp:
+            if resp.status != 200:
+                return {"ok": False, "error": f"http_{resp.status}", "reachable": True}
+            data = json.loads(resp.read(1024 * 1024))
+        if not isinstance(data, dict) or data.get("ok") is not True or data.get("name", "cortex-agent") != "cortex-agent":
+            return {"ok": False, "error": "invalid_health", "reachable": True}
+        if ready and "ready" in data and data.get("ready") is not True:
+            return {"ok": False, "error": "not_ready", "reachable": True}
+        if api_token and api_token in json.dumps(data, ensure_ascii=False):
+            return {"ok": True}
+        return data
+    except ConnectionRefusedError:
+        return {"ok": False, "error": "connection_refused"}
+    except (OSError, ValueError, http.client.HTTPException):
+        # A protocol error or timeout does not establish that the port is free.
+        return {"ok": False, "error": "health_probe_failed", "reachable": True}
+    finally:
+        conn.close()
 
 
 def service_log_tail(lines: int = 80) -> dict[str, Any]:
@@ -197,28 +217,36 @@ def service_log_tail(lines: int = 80) -> dict[str, Any]:
     return {"ok": True, "path": str(path), "lines": rows, "text": "\n".join(rows)}
 
 
-def service_status(host: str = "127.0.0.1", port: int = 8765, probe: bool = True) -> dict[str, Any]:
+def service_status(host: str = "127.0.0.1", port: int = 8765, probe: bool = True, *,
+                   api_token: str = "", timeout: float = 1.5, ready: bool = False) -> dict[str, Any]:
     meta = _read_pid_meta()
     pid = int(meta.get("pid") or 0)
     pid_process_running = _pid_running(pid) if pid else False
-    pid_matches_service = _pid_matches_service(pid, int(port)) if pid_process_running else False
+    wrong_port = bool(pid_process_running and str(meta.get("port", 8765)) != str(port))
+    pid_matches_service = pid_process_running and not wrong_port and _pid_matches_service(pid, int(port))
     pid_running = bool(pid_process_running and pid_matches_service)
-    health = _probe_health(host, port) if probe else {"ok": False, "skipped": True}
+    if not probe:
+        health = {"ok": False, "skipped": True}
+    elif wrong_port:
+        health = {"ok": False, "error": "pid_port_mismatch"}
+    else:
+        health = _probe_health(host, port, timeout=timeout, api_token=api_token, ready=ready)
     health_running = bool(health.get("ok"))
     running = bool(pid_running or health_running)
-    stale_pid = bool(pid and (not pid_running or not pid_matches_service) and not health_running)
+    stale_pid = bool(pid and not wrong_port and not pid_running and not health_running)
     return {
         "ok": True,
         "running": running,
         "pid": pid if pid else None,
         "pid_process_running": pid_process_running,
         "pid_matches_service": pid_matches_service,
+        "pid_port_mismatch": wrong_port,
         "pid_running": pid_running,
         "health_running": health_running,
         "stale_pid": stale_pid,
         "host": host,
         "port": int(port),
-        "base_url": f"http://{host}:{int(port)}",
+        "base_url": f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}",
         "pid_file": str(_pid_file()),
         "log_file": str(_service_log_file()),
         "meta": meta,
@@ -234,24 +262,42 @@ def service_start(
     api_token: str = "",
     wait: bool = True,
     timeout: float = 10.0,
+    *, from_http: bool = False,
 ) -> dict[str, Any]:
     host = host or "127.0.0.1"
-    port = int(port or 8765)
+    port = int(port)
+    if not 1 <= port <= 65535:
+        return {"ok": False, "error": "invalid_port"}
     if not _is_local_host(host) and not allow_remote:
         return {"ok": False, "error": "remote_bind_requires_allow_remote", "detail": "非 localhost 监听必须设置 allow_remote=True"}
-    token = api_token or os.environ.get("CORTEX_API_TOKEN", "")
+    # A caller-provided token configures the new child. It must not be sent
+    # to whoever is already listening on a caller-selected HTTP target.
+    token = api_token or ("" if from_http else os.environ.get("CORTEX_API_TOKEN", ""))
     if not _is_local_host(host) and not token:
         return {"ok": False, "error": "remote_bind_requires_token", "detail": "非 localhost 监听必须配置 CORTEX_API_TOKEN"}
 
-    current = service_status(host, port, probe=True)
-    if current.get("running"):
+    if not math.isfinite(timeout) or timeout <= 0:
+        return {"ok": False, "error": "invalid_timeout"}
+    budget = float(timeout)
+    deadline = time.monotonic() + budget
+    current = service_status(host, port, api_token="" if from_http else token,
+                             timeout=min(budget, 1.5), ready=True)
+    health = current["health"]
+    if current["pid_port_mismatch"] or (health.get("reachable") and not current["health_running"]):
+        return {"ok": False, "error": health["error"], "service": current}
+    if current["running"]:
+        if wait and not current["health_running"]:
+            return {"ok": False, "error": "service_not_ready", "service": current}
         return {"ok": True, "already_running": True, "service": current}
+    if wait and health.get("error") == "not_local_listener":
+        return {"ok": False, "error": "nonlocal_probe_requires_no_wait"}
 
     config.ensure_dirs()
     _run_dir().mkdir(parents=True, exist_ok=True)
     _log_dir().mkdir(parents=True, exist_ok=True)
     cmd = _service_command(host, port, allow_remote=allow_remote)
     env = os.environ.copy()
+    env.pop("CORTEX_API_TOKEN", None)
     if token:
         env["CORTEX_API_TOKEN"] = token
     # 日志落文件 = stdout 不是控制台 = Windows 默认按系统代码页(GBK)编码，
@@ -291,36 +337,36 @@ def service_start(
     if not wait:
         return {"ok": True, "started": True, "pid": proc.pid, "service": service_status(host, port, probe=False)}
 
-    deadline = time.time() + max(1.0, float(timeout or 10.0))
     last_health: dict[str, Any] = {}
-    while time.time() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         if proc.poll() is not None:
-            return {
-                "ok": False,
-                "started": False,
-                "pid": proc.pid,
-                "returncode": proc.returncode,
-                "error": "process_exited",
-                "logs": service_log_tail(80),
-            }
-        last_health = _probe_health(host, port, timeout=1.0)
-        if last_health.get("ok"):
-            return {"ok": True, "started": True, "pid": proc.pid, "service": service_status(host, port, probe=True)}
-        time.sleep(0.25)
-    return {
-        "ok": False,
-        "started": False,
-        "pid": proc.pid,
-        "error": "health_timeout",
-        "health": last_health,
-        "logs": service_log_tail(80),
-    }
+            return {"ok": False, "started": False, "pid": proc.pid,
+                    "returncode": proc.returncode, "error": "process_exited"}
+        last_health = _probe_health(host, port, timeout=min(1.0, remaining), api_token=token,
+                                    ready=True)
+        if last_health.get("ok") and proc.poll() is None:
+            state = service_status(host, port, probe=False)
+            state.update(health=last_health, health_running=True, running=True)
+            return {"ok": True, "started": True, "pid": proc.pid, "service": state}
+        if last_health.get("error") in ("http_401", "http_403"):
+            return {"ok": False, "started": False, "pid": proc.pid, "error": last_health["error"]}
+        time.sleep(max(0.0, min(0.25, deadline - time.monotonic())))
+    return {"ok": False, "started": False, "pid": proc.pid,
+            "error": "health_timeout", "health": last_health}
 
 
-def service_stop(timeout: float = 10.0, force: bool = False, port: int = 8765) -> dict[str, Any]:
+def service_stop(timeout: float = 10.0, force: bool = False, port: int = 8765, *,
+                 api_token: str = "", host: str = "127.0.0.1") -> dict[str, Any]:
     # probe=True：**必须真探一下端口**。只看 pidfile 的话，pidfile 缺失或过期时会
     # 直接报"已停止"，而服务还在好好地跑（见 _discover_service_pid 的说明）。
-    current = service_status(port=port, probe=True)
+    if not math.isfinite(timeout) or timeout <= 0:
+        return {"ok": False, "error": "invalid_timeout"}
+    deadline = time.monotonic() + timeout
+    current = service_status(host, port, api_token=api_token, timeout=min(1.5, timeout))
+    health = current["health"]
+    if (current["pid_port_mismatch"] or health.get("error") == "not_local_listener"
+            or (health.get("reachable") and not current["health_running"])):
+        return {"ok": False, "error": health["error"], "service": current}
     pid = int(current.get("pid") or 0)
     discovered = 0
     if not pid or not current.get("pid_running"):
@@ -339,36 +385,41 @@ def service_stop(timeout: float = 10.0, force: bool = False, port: int = 8765) -
             return {"ok": True, "already_stopped": True, "service": current}
         pid = discovered
 
-    if os.name == "nt":
-        cmd = ["taskkill", "/PID", str(pid), "/T"]
-        if force:
-            cmd.append("/F")
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", timeout=15)
-        stopped = proc.returncode == 0
-    else:
-        os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
-        deadline = time.time() + max(1.0, float(timeout or 10.0))
-        stopped = False
-        while time.time() < deadline:
-            if not _pid_running(pid):
-                stopped = True
-                break
-            time.sleep(0.25)
-        if not stopped and force:
-            os.kill(pid, signal.SIGKILL)
-            time.sleep(0.25)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return {"ok": False, "error": "stop_timeout", "service": current}
+    try:
+        if os.name == "nt":
+            cmd = ["taskkill", "/PID", str(pid), "/T"]
+            if force:
+                cmd.append("/F")
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  text=True, encoding="utf-8", errors="replace", timeout=remaining)
+            stopped = proc.returncode == 0
+        else:
+            os.kill(pid, signal.SIGKILL if force else signal.SIGTERM)
+            while _pid_running(pid) and (remaining := deadline - time.monotonic()) > 0:
+                time.sleep(min(0.25, remaining))
             stopped = not _pid_running(pid)
-    if stopped:
-        try:
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "stop_timeout", "service": current}
+    except OSError:
+        return {"ok": False, "error": "stop_failed", "service": current}
+    if not stopped:
+        return {"ok": False, "stopped": False, "pid": pid, "error": "stop_failed", "service": current}
+    try:
+        if _read_pid_meta() == current["meta"]:
             _pid_file().unlink(missing_ok=True)
-        except OSError:
-            pass
+    except OSError:
+        pass
     # 收尾也要真探端口：systemd 托管时进程被杀会立刻拉起新的，那**不是**失败——
     # 端口照样通，且跑的是新代码。这里如实报出来，让调用方自己判断。
-    after = service_status(port=port, probe=True)
+    remaining = deadline - time.monotonic()
+    after = service_status(host, port, api_token=api_token, probe=remaining > 0,
+                           timeout=min(1.5, remaining))
     return {"ok": stopped, "stopped": stopped, "pid": pid,
             "discovered_pid": bool(discovered),
-            "port_still_serving": bool(after.get("health_running")),
+            "port_still_serving": bool(after.get("health_running")) if remaining > 0 else None,
             "service": after}
 
 

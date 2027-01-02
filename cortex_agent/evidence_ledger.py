@@ -29,10 +29,12 @@ import json
 import re
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from . import config, security
+from ._sqlite import connect_initialized
 
 DB_PATH = config.CORTEX_DIR / "evidence.db"
 
@@ -73,7 +75,10 @@ def _clip(text: Any, limit: int = _CLIP) -> str:
 
 def _conn() -> sqlite3.Connection:
     config.ensure_dirs()
-    conn = sqlite3.connect(str(DB_PATH), timeout=5)
+    return connect_initialized(str(DB_PATH), _init_db, timeout=5)
+
+
+def _init_db(conn: sqlite3.Connection) -> None:
     conn.row_factory = sqlite3.Row
     conn.execute("""CREATE TABLE IF NOT EXISTS evidence (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -87,7 +92,6 @@ def _conn() -> sqlite3.Connection:
     )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_evidence_session ON evidence(session_id, turn_id)")
     conn.commit()
-    return conn
 
 
 def _target_for(name: str, args: dict[str, Any]) -> str:
@@ -138,16 +142,15 @@ def record_tool(session_id: str, turn_id: str, name: str, args: dict[str, Any],
     target = _target_for(name, args)
     detail = _detail_for(kind, ok, text)
     try:
-        conn = _conn()
-        conn.execute(
-            "INSERT INTO evidence (session_id, turn_id, kind, target, ok, detail, ts) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (session_id or "", turn_id or "", kind, target, 1 if ok else 0, detail, time.time()),
-        )
-        conn.commit()
-        if int(time.time() * 1000) % _PRUNE_EVERY == 0:
-            _prune(conn)
-        conn.close()
+        with closing(_conn()) as conn:
+            conn.execute(
+                "INSERT INTO evidence (session_id, turn_id, kind, target, ok, detail, ts) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (session_id or "", turn_id or "", kind, target, 1 if ok else 0, detail, time.time()),
+            )
+            conn.commit()
+            if int(time.time() * 1000) % _PRUNE_EVERY == 0:
+                _prune(conn)
     except sqlite3.OperationalError:
         return   # 台账是 best-effort：锁等待超时宁可丢一条，也不炸这次工具调用
 
@@ -166,23 +169,23 @@ def rows(session_id: str = "", turn_id: str = "", limit: int = 50,
         conn = _conn()
     except sqlite3.OperationalError:
         return []
-    sql = "SELECT * FROM evidence WHERE 1=1"
-    params: list[Any] = []
-    if session_id:
-        sql += " AND session_id=?"
-        params.append(session_id)
-    if turn_id:
-        sql += " AND turn_id=?"
-        params.append(turn_id)
-    if ok_only:
-        sql += " AND ok=1"
-    sql += " ORDER BY id DESC LIMIT ?"
-    params.append(max(1, int(limit)))
-    try:
-        out = [dict(r) for r in conn.execute(sql, params).fetchall()]
-    except sqlite3.OperationalError:
-        out = []
-    conn.close()
+    with closing(conn):
+        sql = "SELECT * FROM evidence WHERE 1=1"
+        params: list[Any] = []
+        if session_id:
+            sql += " AND session_id=?"
+            params.append(session_id)
+        if turn_id:
+            sql += " AND turn_id=?"
+            params.append(turn_id)
+        if ok_only:
+            sql += " AND ok=1"
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        try:
+            out = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        except sqlite3.OperationalError:
+            out = []
     return list(reversed(out))
 
 

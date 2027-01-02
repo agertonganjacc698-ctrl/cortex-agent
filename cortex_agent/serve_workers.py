@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Optional
@@ -53,6 +55,10 @@ _HEARTBEAT_SECONDS = TICK_SECONDS / 2
 
 _state: dict[str, Any] = {"scheduler": {}, "relay": {}}
 _lock = threading.Lock()
+_run_lock = threading.Lock()
+_active: dict[str, threading.Thread] = {}
+_active_stop: Optional[threading.Event] = None
+_heartbeat: Optional[threading.Thread] = None
 
 
 def _setting(name: str, default: str = "auto") -> str:
@@ -106,25 +112,28 @@ def _scheduler_loop(stop: threading.Event) -> None:
     from . import log as agent_log
     from . import schedule
 
-    while not stop.wait(TICK_SECONDS):
-        if not _claim():
-            _note("scheduler", running=False, detail="另一个 serve 进程在跑节拍器")
-            continue
-        _renew()
-        try:
-            results = schedule.run_due()
-        except Exception as exc:                        # noqa: BLE001 —— 绝不能让节拍器死掉
-            _note("scheduler", running=True, last_error=f"{type(exc).__name__}: {exc}")
+    try:
+        while not stop.wait(TICK_SECONDS):
+            if not _claim():
+                _note("scheduler", running=False, detail="另一个 serve 进程在跑节拍器")
+                continue
+            _renew()
             try:
-                agent_log.write("serve-worker", f"run_due 异常：{exc}")
-            except Exception:                           # noqa: BLE001
-                pass
-            continue
-        if results:
-            _note("scheduler", running=True, last_run=time.time(),
-                  last_jobs=[r.get("job") for r in results])
-        else:
-            _note("scheduler", running=True, last_tick=time.time())
+                results = schedule.run_due()
+            except Exception as exc:  # 绝不能让节拍器死掉
+                _note("scheduler", running=True, last_error=f"{type(exc).__name__}: {exc}")
+                try:
+                    agent_log.write("serve-worker", f"run_due 异常：{exc}")
+                except Exception:
+                    pass
+                continue
+            if results:
+                _note("scheduler", running=True, last_run=time.time(),
+                      last_jobs=[r.get("job") for r in results])
+            else:
+                _note("scheduler", running=True, last_tick=time.time())
+    finally:
+        _note("scheduler", running=False, detail="已停止")
 
 
 # ── 飞书长连接 ──────────────────────────────────────────────────────────────
@@ -135,25 +144,58 @@ def _external_relay_running() -> bool:
     return feishu_setup.external_relay_running()
 
 
+def _stop_child(proc: Any) -> None:
+    """只收停本进程自己拉起的 relay 子进程。"""
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except Exception:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+
 def _relay_loop(stop: threading.Event) -> None:
     attempt = 0
-    while not stop.is_set():
-        try:
-            from .feishu_relay.relay import main as relay_main
-
-            _note("relay", running=True, started_at=time.time())
-            relay_main()                                # 阻塞；SDK 内部自带断线重连
-            reason = "长连接自行退出"
-        except Exception as exc:                        # noqa: BLE001
-            reason = f"{type(exc).__name__}: {exc}"
-        if stop.is_set():
-            break
-        wait = _RELAY_BACKOFF[min(attempt, len(_RELAY_BACKOFF) - 1)]
-        attempt += 1
-        _note("relay", running=False, last_error=reason, retry_in=wait)
-        if stop.wait(wait):
-            break
-    _note("relay", running=False, detail="已停止")
+    try:
+        while not stop.is_set():
+            proc: Any = None
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "cortex_agent.feishu_relay.relay"])
+                _note("relay", running=True, started_at=time.time())
+                while not stop.is_set() and proc.poll() is None:
+                    stop.wait(0.1)
+                if stop.is_set():
+                    _stop_child(proc)
+                    break
+                reason = "长连接自行退出"
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                if proc is not None:
+                    _stop_child(proc)
+            if stop.is_set():
+                break
+            wait = _RELAY_BACKOFF[min(attempt, len(_RELAY_BACKOFF) - 1)]
+            attempt += 1
+            _note("relay", running=False, last_error=reason, retry_in=wait)
+            if stop.wait(wait):
+                break
+    finally:
+        _note("relay", running=False, detail="已停止")
 
 
 def _heartbeat_loop(stop: threading.Event, threads: dict[str, threading.Thread]) -> None:
@@ -164,7 +206,7 @@ def _heartbeat_loop(stop: threading.Event, threads: dict[str, threading.Thread])
     ——线上实测踩到过。所以由这条独立的短循环按"线程还活着吗"来续。
     """
     while not stop.wait(_HEARTBEAT_SECONDS):
-        for name, th in threads.items():
+        for name, th in list(threads.items()):
             _note(name, running=th.is_alive())
 
 
@@ -221,58 +263,130 @@ def _pid_alive(pid: int) -> bool:
 
 
 # ── 启动 ────────────────────────────────────────────────────────────────────
+def _join_thread(th: Optional[threading.Thread], timeout: float = 5.0) -> None:
+    if th is not None and th is not threading.current_thread():
+        th.join(timeout)
+
+
 def start_all(stop: Optional[threading.Event] = None) -> dict[str, Any]:
     """在 serve 里拉起两个工人。返回每个工人的启动结论（供日志与自检显示）。
 
     **每一种"没启动"都要说清是哪一种**：关掉了 / 外部服务在跑 / 缺依赖 /
     没配凭据。只报"未运行"的话，用户无从判断该去装什么还是该去配什么。
     """
+    global _active_stop, _heartbeat
     stop = stop or threading.Event()
+    if stop.is_set():
+        return {
+            "scheduler": {"started": False, "reason": "启动已取消"},
+            "relay": {"started": False, "reason": "启动已取消"},
+        }
+
     out: dict[str, Any] = {}
-    threads: dict[str, threading.Thread] = {}
+    with _run_lock:
+        for name in list(_active):
+            if not _active[name].is_alive():
+                _active.pop(name, None)
+        if _heartbeat is not None and not _heartbeat.is_alive():
+            _heartbeat = None
+        alive = dict(_active)
+        if _active_stop is not None and _active_stop.is_set() and alive:
+            for name in ("scheduler", "relay"):
+                if name in alive:
+                    out[name] = {"started": False, "running": True,
+                                 "reason": "旧工人尚未退出，不重复启动"}
+                else:
+                    out[name] = {"started": False, "running": False,
+                                 "reason": "旧工人尚未退出，暂不启动"}
+            return out
+        if not alive:
+            if _heartbeat is not None:
+                _join_thread(_heartbeat, 1.0)
+            if _heartbeat is not None and not _heartbeat.is_alive():
+                _heartbeat = None
+            if _heartbeat is None:
+                _active_stop = None
 
-    mode = _setting("scheduler")
-    if mode == "off":
-        out["scheduler"] = {"started": False, "reason": "已在设置里关闭"}
-    elif _external_timer_running():
-        # 跑两份 = 同一份早报推两遍
-        out["scheduler"] = {"started": False, "reason": "系统 timer 已在跑，进程内不重复"}
-    else:
-        threads["scheduler"] = threading.Thread(
-            target=_scheduler_loop, args=(stop,), daemon=True, name="cortex-scheduler")
-        threads["scheduler"].start()
-        out["scheduler"] = {"started": True, "running": True,
-                            "reason": f"每 {TICK_SECONDS:.0f} 秒唤醒一次"}
+        existing = set(alive)
+        current_stop = _active_stop if alive else stop
 
-    mode = _setting("relay")
-    from . import feishu_client, feishu_relay
-
-    if mode == "off":
-        out["relay"] = {"started": False, "reason": "已在设置里关闭"}
-    elif not feishu_client.is_configured():
-        out["relay"] = {"started": False, "reason": "未配置飞书应用凭据"}
-    elif not feishu_relay.sdk_available():
-        out["relay"] = {"started": False, "reason": feishu_relay.SDK_HINT}
-    elif _external_relay_running():
-        # 跑两份 = 同一次按钮点击可能被执行两遍（去重表是进程内的）
-        out["relay"] = {"started": False, "reason": "独立 relay 服务已在跑，进程内不重复"}
-    else:
-        threads["relay"] = threading.Thread(
-            target=_relay_loop, args=(stop,), daemon=True, name="cortex-feishu-relay")
-        threads["relay"].start()
-        out["relay"] = {"started": True, "running": True,
-                        "reason": "飞书长连接已在 serve 内建立"}
-
-    if threads:
-        threading.Thread(target=_heartbeat_loop, args=(stop, threads), daemon=True,
-                         name="cortex-worker-heartbeat").start()
-    for k, v in out.items():
-        if not v.get("started"):
-            # 清残留：这一轮没启动，就不能让上一轮落盘的 running=True 继续骗人
-            _note(k, running=False, **{kk: vv for kk, vv in v.items() if kk != "running"})
+        mode = _setting("scheduler")
+        if "scheduler" in existing:
+            out["scheduler"] = {"started": False, "running": True,
+                                "reason": "已在运行，不重复启动"}
+        elif mode == "off":
+            out["scheduler"] = {"started": False, "reason": "已在设置里关闭"}
+        elif _external_timer_running():
+            # 跑两份 = 同一份早报推两遍
+            out["scheduler"] = {"started": False, "reason": "系统 timer 已在跑，进程内不重复"}
         else:
-            _note(k, **v)
-    return out
+            th = threading.Thread(
+                target=_scheduler_loop, args=(current_stop,), daemon=True, name="cortex-scheduler")
+            _active["scheduler"] = th
+            if _active_stop is None:
+                _active_stop = current_stop
+            th.start()
+            out["scheduler"] = {"started": True, "running": True,
+                                "reason": f"每 {TICK_SECONDS:.0f} 秒唤醒一次"}
+
+        mode = _setting("relay")
+        from . import feishu_client, feishu_relay
+
+        if "relay" in existing:
+            out["relay"] = {"started": False, "running": True,
+                            "reason": "已在运行，不重复启动"}
+        elif mode == "off":
+            out["relay"] = {"started": False, "reason": "已在设置里关闭"}
+        elif not feishu_client.is_configured():
+            out["relay"] = {"started": False, "reason": "未配置飞书应用凭据"}
+        elif not feishu_relay.sdk_available():
+            out["relay"] = {"started": False, "reason": feishu_relay.SDK_HINT}
+        elif _external_relay_running():
+            # 跑两份 = 同一次按钮点击可能被执行两遍（去重表是进程内的）
+            out["relay"] = {"started": False, "reason": "独立 relay 服务已在跑，进程内不重复"}
+        else:
+            th = threading.Thread(
+                target=_relay_loop, args=(current_stop,), daemon=True,
+                name="cortex-feishu-relay")
+            _active["relay"] = th
+            if _active_stop is None:
+                _active_stop = current_stop
+            th.start()
+            out["relay"] = {"started": True, "running": True,
+                            "reason": "飞书长连接已在 serve 内建立"}
+
+        if any(th.is_alive() for th in _active.values()):
+            if _heartbeat is None or not _heartbeat.is_alive():
+                _heartbeat = threading.Thread(
+                    target=_heartbeat_loop, args=(current_stop, _active), daemon=True,
+                    name="cortex-worker-heartbeat")
+                _heartbeat.start()
+
+        for k, v in out.items():
+            if k in existing:
+                continue
+            if not v.get("started"):
+                # 清残留：这一轮没启动，就不能让上一轮落盘的 running=True 继续骗人
+                _note(k, running=False, **{kk: vv for kk, vv in v.items() if kk != "running"})
+            else:
+                _note(k, **v)
+        return out
+
+
+def wait_stopped(timeout: float = 5.0) -> None:
+    """等待当前进程内工人随 stop 退出，供 serve 关闭时收尾。"""
+    global _active_stop, _heartbeat
+    with _run_lock:
+        for th in list(_active.values()):
+            _join_thread(th, timeout)
+        _join_thread(_heartbeat, timeout)
+        for name in list(_active):
+            if not _active[name].is_alive():
+                _active.pop(name, None)
+        if _heartbeat is not None and not _heartbeat.is_alive():
+            _heartbeat = None
+        if not _active and _heartbeat is None:
+            _active_stop = None
 
 
 def status() -> dict[str, Any]:

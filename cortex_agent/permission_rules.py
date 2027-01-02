@@ -9,11 +9,15 @@
 
 优先级 deny > ask > allow。没有文件时完全不介入，行为与以前一致。
 ``allow`` 只免去普通审批，**免不掉**板块能力的对外动作（那道闸在 ops 服务端）。
+
+带路径的工具，``allow`` 要求**每个路径**（主 ``path`` 和每个 op 的 ``path``）都过：
+规范化后的写法与解析后的真实位置都要命中规则，含 ``..`` 的路径一律不放行。
 """
 from __future__ import annotations
 
 import fnmatch
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -68,14 +72,14 @@ def identify(tool: str, args: dict[str, Any], workspace: str = "") -> tuple[str,
         return tool, [cmd, *[p for p in parts if p != cmd]]
     if tool == "web_fetch":
         return tool, [str(a.get("url") or "")]
-    paths = [str(a.get("path") or "")] + [str(o.get("path") or "") for o in a.get("ops") or [] if isinstance(o, dict)]
+    paths = _paths(a)
     cands = []
-    for p in [p for p in paths if p]:
+    for p in paths:
         full = p if Path(p).is_absolute() else str(Path(workspace or ".") / p)
         cands.append(p)
         try:
             cands.append(str(Path(full).expanduser().resolve()))
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             pass
     return tool, cands or [""]
 
@@ -90,6 +94,53 @@ def _hit(rules: list[tuple[str, str]], name: str, cands: list[str], every: bool)
         if (all(test) if every else any(test)):
             return True
     return False
+
+
+def _paths(args: dict[str, Any]) -> list[str]:
+    """一次调用里所有会落盘的路径：主 path + 每个 op 的 path。"""
+    a = args or {}
+    raw = [str(a.get("path") or "")] + [str(o.get("path") or "") for o in a.get("ops") or [] if isinstance(o, dict)]
+    return [p for p in raw if p]
+
+
+def _forms(s: str) -> list[str]:
+    """原样与 posix 分隔符两种写法（Windows 上用户习惯写 /）。"""
+    out = [s]
+    posix = Path(s).as_posix()
+    if posix not in out:
+        out.append(posix)
+    return out
+
+
+def _match_allow(rules: list[tuple[str, str]], name: str, cand: str, workspace: str) -> bool:
+    if any(_hit(rules, name, [f], every=True) for f in _forms(cand)):
+        return True
+    if not Path(cand).is_absolute():
+        return False
+    # 相对规则（如 docs/*）对绝对路径：换成相对工作区的写法再试一次
+    try:
+        rel = str(Path(cand).relative_to(Path(workspace or ".").expanduser().resolve()))
+    except (OSError, ValueError):
+        return False
+    return any(_hit(rules, name, [f], every=True) for f in _forms(rel))
+
+
+def _allow_path(rules: list[tuple[str, str]], name: str, p: str, workspace: str) -> bool:
+    """单个路径：规范化后的写法与解析后的真实位置都必须命中 allow。
+
+    含 ``..`` 的路径一律不放行（``allow`` 的 ``*`` 会匹配 ``/``，``docs/*`` 挡不住
+    ``docs/../../etc/passwd``），先由调用方自己规范化。
+    """
+    if ".." in Path(p).parts:
+        return False
+    full = p if Path(p).is_absolute() else str(Path(workspace or ".") / p)
+    try:
+        resolved = str(Path(full).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        # ValueError：含 NUL 等非法路径；一律不 allow（回退人工审批），绝不抛异常穿透。
+        return False
+    return (_match_allow(rules, name, os.path.normpath(p), workspace)
+            and _match_allow(rules, name, resolved, workspace))
 
 
 def decide(tool: str, args: dict[str, Any], workspace: str = "") -> str:
@@ -109,6 +160,10 @@ def decide(tool: str, args: dict[str, Any], workspace: str = "") -> str:
         if re.search(r"\$\(|`|[<>]", cands[0]) or not parts:
             return ""
         return "allow" if all(_hit(allow, name, [p], every=True) for p in parts) else ""
+    paths = _paths(args or {})
+    if paths:
+        # 每个路径都要过：多 op 的 code_apply_patch 不能只看第一个路径
+        return "allow" if all(_allow_path(allow, name, p, workspace) for p in paths) else ""
     if cands and all(_hit(allow, name, [c], every=True) for c in cands[:1]):
         return "allow"
     return ""

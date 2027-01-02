@@ -52,6 +52,12 @@ dependencies = [
     # 技能而不是整个崩掉），所以老环境升级上来也不会炸。
     "PyYAML>=5.4",
     "httpx>=0.27",
+    # core/llm.py 只用官方 SDK 调模型（分层路由 + 成本熔断），不手搓 HTTP。
+    "openai>=1.50.0",
+    # core/policy.py 的 ActionProposal / PolicyConfig 强契约（pydantic v2 API）。
+    "pydantic>=2.7.0",
+    # adapters/csv_loader.py 的编码回退（utf-8-sig 失败后检测真实编码）。
+    "charset-normalizer>=3.3",
     "prompt_toolkit>=3.0",
     "Pygments>=2.17",
     "cryptography>=42",
@@ -72,7 +78,7 @@ anthropic = ["anthropic>=0.69"]
 semantic = ["sentence-transformers>=3.0"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "cortex_agent/evals"]
 markers = ["slow: 真跑构建/模型的重测试，默认可用 -m 'not slow' 跳过"]
 
 [tool.ruff]
@@ -89,6 +95,10 @@ extend-exclude = ["cortex_agent/rule_engine_scripts", "build"]  # vendored 第�
 select = ["E4", "E7", "E9", "F"]
 ignore = ["E501", "E722", "E741", "E702"]
 
+[tool.ruff.lint.per-file-ignores]
+# kit-3 示范代码逐字节原样迁入，不按本仓风格改写。
+"cortex_agent/amazon/rules_ads.py" = ["F541"]
+
 [project.scripts]
 cortex = "cortex_agent.cli:main"
 
@@ -103,4 +113,4 @@ namespaces = true
 "cortex_agent.rule_engine_scripts" = ["*.csv"]
 # data/embedding_int8.onnx + 词表是"装完就有语义检索"的全部依赖（约 24MB）。
 # 漏进 wheel 的话不会报错，只会静默退回词法检索——tests/test_packaging_builtin_model.py 盯着这件事。
-"cortex_agent" = ["knowledge_base/*.json", "knowledge_base/**/*.md", "skills_builtin/**/*.json", "skills_builtin/**/*.md", "data/*.onnx", "data/*.json", "data/*.txt"]
+"cortex_agent" = ["config/*.json", "config/**/*.json", "config/**/*.md", "knowledge_base/*.json", "knowledge_base/**/*.md", "skills_builtin/**/*.json", "skills_builtin/**/*.md", "data/*.onnx", "data/*.json", "data/*.txt"]

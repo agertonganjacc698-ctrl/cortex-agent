@@ -1,6 +1,10 @@
 """Local action queue."""
 from __future__ import annotations
 
+import os
+
+import pytest
+
 from cortex_agent.actions import Action
 
 
@@ -106,3 +110,92 @@ def test_cli_bulk_approve_and_report(cortex_home, tmp_path, capsys):
     assert out_path.exists()
     assert "term one" in out_path.read_text(encoding="utf-8")
     assert "已导出报告" in capsys.readouterr().out
+
+
+@pytest.fixture
+def proposal(cortex_home, tmp_path):
+    from cortex_agent import agent_tools
+
+    csv = tmp_path / "details.csv"
+    csv.write_text("decision_tag,search_term\nnegative_candidate,waste term\n", encoding="utf-8")
+    return agent_tools.ToolContext(last_detail_csv=str(csv), asin="B0TEST",
+                                   allowed_tools={"propose_actions"})
+
+
+def _snapshot(home):
+    return {p.relative_to(home): (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None
+            for p in home.rglob("*")}
+
+
+@pytest.mark.parametrize("seeded", [False, True])
+def test_plan_proposal_previews_without_side_effects(cortex_home, proposal, seeded):
+    from cortex_agent import action_queue, agent_tools, audit
+
+    if seeded:
+        action_queue.enqueue_actions([Action(kind="negative", search_term="old")])
+        audit.record({"id": "existing"})
+    proposal.plan_mode = True
+    proposal.protected = ["protected term"]
+    with open(proposal.last_detail_csv, "a", encoding="utf-8") as f:
+        f.write("negative_candidate,protected term\n")
+        f.write("negative_candidate,long term\n" * 1600)
+    before = _snapshot(cortex_home)
+    result = agent_tools.dispatch_result("propose_actions", {}, proposal)
+    assert _snapshot(cortex_home) == before
+    assert result.ok and "预览" in result.text and "waste term" in result.text
+    assert "保护词" in result.text and "execute_actions" not in result.text
+    assert not proposal.actions
+
+
+@pytest.mark.parametrize("denied", ["readonly", "excluded"])
+def test_proposal_respects_scope(cortex_home, proposal, denied):
+    from cortex_agent import agent_tools
+
+    if denied == "readonly":
+        proposal.ops_readonly = True
+    else:
+        proposal.allowed_tools = set()
+    before = _snapshot(cortex_home)
+    result = agent_tools.dispatch_result("propose_actions", {}, proposal)
+    assert not result.ok and not proposal.actions
+    assert _snapshot(cortex_home) == before
+
+
+@pytest.mark.parametrize("cancelled_at_start", [False, True])
+def test_cancel_proposal_before_enqueue(cortex_home, proposal, monkeypatch, cancelled_at_start):
+    from cortex_agent import actions, agent_tools
+
+    cancelled = cancelled_at_start
+    proposal.cancel_check = lambda: cancelled
+    extract = actions.extract_actions
+
+    def cancel_after_extract(*args, **kwargs):
+        nonlocal cancelled
+        candidates = extract(*args, **kwargs)
+        cancelled = True
+        return candidates
+
+    monkeypatch.setattr(actions, "extract_actions", cancel_after_extract)
+    before = _snapshot(cortex_home)
+    result = agent_tools.dispatch_result("propose_actions", {}, proposal)
+    assert _snapshot(cortex_home) == before
+    assert "取消" in result.text and not proposal.actions
+
+
+def test_authorized_proposal_only_enqueues_once(cortex_home, proposal):
+    from cortex_agent import action_queue, agent_tools, audit
+
+    audit.record({"id": "existing"})
+    old_audit = audit.AUDIT_FILE.read_bytes()
+    first = agent_tools.dispatch_result("propose_actions", {}, proposal)
+    assert first.ok and "新入队 1 个" in first.text
+    item, = action_queue.list_items()
+    assert item["status"] == "pending" and item["origin"] == "chat"
+    assert action_queue.to_action(item) == proposal.actions[0]
+    queue = action_queue.QUEUE_FILE
+    os.utime(queue, (1_700_000_000, 1_700_000_000))
+    previous = queue.read_bytes(), queue.stat().st_mtime_ns
+    again = agent_tools.dispatch_result("propose_actions", {}, proposal)
+    assert again.ok and "新入队 0 个" in again.text
+    assert (queue.read_bytes(), queue.stat().st_mtime_ns) == previous
+    assert audit.AUDIT_FILE.read_bytes() == old_audit

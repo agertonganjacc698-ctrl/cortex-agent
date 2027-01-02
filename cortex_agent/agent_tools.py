@@ -6,13 +6,16 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import traceback
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 
 from . import coder_agent, config as config_mod, script_tool, tool_deferral
 from . import account_diagnosis, action_queue, actions as act_mod, competitor_audit, executor, guardrails, hooks, image_audit, knowledge, listing_audit, memory, memory_core, memory_store, ocr, offer_audit, ops_bridge, permission, patrol as patrol_mod, profiles, review_audit, skills, tools_general
+from . import policy
 from .rule_engine import RuleEngineError
 
 
@@ -47,16 +50,33 @@ class ToolContext:
     cancel_check: Any = None
     ops_unattended: bool = False                               # 定时任务：没人在场
     ops_readonly: bool = False                                 # 子 agent / 脚本：板块能力只许读
+    ops_r1_quota: Any = None                                   # 主线显式分配给子任务的 R1 额度（仅内存）
     turn_model: str = ""                                       # 这一轮实际用的模型名
     write_root: str = ""                                       # 只许写这个目录（可写子 agent 的克隆）
     sandbox: str = ""                                          # 强制命令进沙箱：strict / workspace / readonly
-    allowed_tools: Any = None                                  # 只许调这些工具；None = 不限
+    allowed_tools: Any = None                                  # 只许调这些工具；只信内部赋的 set/frozenset，None = 不限（普通 CLI）
     checkpoint_turn: Any = None                                # 这是会话的第几轮（按轮回退用），None = 不记
     result_cards: list = field(default_factory=list)           # 板块结果的可视化描述，主循环排空后发事件
     tainted: str = ""                                          # 本轮读过哪类外部内容（空=没有）
     rule_ask: bool = False                                     # 当前调用命中了用户写的 ask 规则
     ops_denied: set = field(default_factory=set)               # 本轮被用户拒绝过的（能力+参数）
     live_tools: Any = None                                     # 本轮真正挂给模型的工具表（按需加载会往里加）
+    step_mode: bool = False                                    # 仅可信宿主显式传入步骤时置位，隔离旧路径
+    step_authorized: bool = False                              # 步骤身份校验通过且本步有获准职责
+    step_scope: str = ""                                       # 当前步骤授权的 scope
+    step_marketplace: str = ""                                 # 当前步骤站点（仅 DE）
+    step_sku: str = ""                                         # 当前步骤 SKU
+    step_auth_version: str = ""                                # 当前步骤授权版本
+    step_roles: frozenset = field(default_factory=frozenset)   # 当前步骤获准职责
+    step_selected: frozenset = field(default_factory=frozenset)  # 宿主本步选择的职责
+    step_needs: frozenset = field(default_factory=frozenset)   # 原话意图命中的职责
+    step_catalog_duties: frozenset = field(default_factory=frozenset)
+    step_mounted: frozenset = field(default_factory=frozenset)  # 实际挂载的工具名
+    step_sources: dict = field(default_factory=dict)           # 白名单投影后的有效来源元数据与字段
+    step_max_steps: int = 0                                    # 本轮显式步数上限（仅展示上限，不伪造剩余值）
+    step_use_tools: bool = True                                # 本轮是否允许挂载本步工具
+    step_public_session_id: str = ""                           # 对外回执保留的请求会话 id；内部执行使用新 id
+    step_delegations: dict = field(default_factory=dict)       # 本轮校验后的按需委派配置（职责 -> 角色与步数）
     # 本轮有哪几项是**替用户定的**（超时/无通道按推荐项走）。收尾说明必须是
     # 确定性的：界面读这一份自己画，不能指望模型在总结里顺口提一句。
     auto_decisions: list = field(default_factory=list)
@@ -118,12 +138,193 @@ class ToolContext:
     goal_evidence: list[str] = field(default_factory=list)
 
 
+# 服务缺少可信作用域（或只有公开/用户显式共享输入）时允许暴露的工具。
+# 不含记忆、本地路径/命令、账号巡检执行、私库检索、子代理与动态搜索等私有能力。
+PUBLIC_SHARED_TOOL_NAMES = frozenset({
+    "ask_user_question",
+    "run_listing_audit",
+    "run_review_audit",
+    "run_offer_audit",
+    "klieop_ops_list_tools",
+    "klieop_ops_call_tool",
+    "klieop_ops_read_result",
+    "web_search",
+    "web_fetch",
+    "self_critique",
+})
+
+# 仅当前可信步骤可按需挂载的只读能力；不进入 TOOL_SCHEMAS / PUBLIC_SHARED_TOOL_NAMES。
+STEP_ROLE_NAMES = frozenset({"product", "finance", "inventory"})
+STEP_CAPABILITY_SPECS = {
+    "product": {
+        "tool": "product_lookup",
+        "purpose": "读取本步授权的商品变体与替代品摘要",
+        "fields": ("variant", "substitute"),
+    },
+    "finance": {
+        "tool": "finance_calculate",
+        "purpose": "汇总同币种单位毛利与获准预计缺货量，并给出乘积估算",
+        "fields": ("currency", "unit_margin", "shortage_qty"),
+    },
+    "inventory": {
+        "tool": "inventory_lookup",
+        "purpose": "读取本步授权的库存、销量、在途、到货与补货周期摘要",
+        "fields": ("available", "sales_window", "sales", "inbound_qty", "eta", "lead_days"),
+    },
+}
+STEP_TOOL_NAMES = frozenset(spec["tool"] for spec in STEP_CAPABILITY_SPECS.values())
+# 常见 ISO 4217 币种代码；缺失、空串、嵌套或非法代码都不参与乘积估算。
+_STEP_CURRENCY_CODES = frozenset({
+    "AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM",
+    "BBD", "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BRL", "BSD", "BTN",
+    "BWP", "BYN", "BZD", "CAD", "CDF", "CHF", "CLP", "CNY", "COP", "CRC", "CUP",
+    "CVE", "CZK", "DJF", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD",
+    "FKP", "GBP", "GEL", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD", "HNL",
+    "HTG", "HUF", "IDR", "ILS", "INR", "IQD", "IRR", "ISK", "JMD", "JOD", "JPY",
+    "KES", "KGS", "KHR", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAK", "LBP",
+    "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP",
+    "MRU", "MUR", "MVR", "MWK", "MXN", "MYR", "MZN", "NAD", "NGN", "NIO", "NOK",
+    "NPR", "NZD", "OMR", "PAB", "PEN", "PGK", "PHP", "PKR", "PLN", "PYG", "QAR",
+    "RON", "RSD", "RUB", "RWF", "SAR", "SBD", "SCR", "SDG", "SEK", "SGD", "SHP",
+    "SLE", "SOS", "SRD", "SSP", "STN", "SVC", "SYP", "SZL", "THB", "TJS", "TMT",
+    "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "UYU", "UZS",
+    "VES", "VND", "VUV", "WST", "XAF", "XCD", "XOF", "XPF", "YER", "ZAR", "ZMW",
+    "ZWL",
+})
+_STEP_TOOL_DUTIES = {spec["tool"]: duty for duty, spec in STEP_CAPABILITY_SPECS.items()}
+_STEP_SCHEMAS = {
+    duty: {
+        "type": "function",
+        "function": {
+            "name": spec["tool"],
+            "description": spec["purpose"],
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    }
+    for duty, spec in STEP_CAPABILITY_SPECS.items()
+}
+
+
+def step_tool_schemas(names: Any) -> list:
+    if not isinstance(names, (set, frozenset)):
+        return []
+    wanted = frozenset(x for x in names if isinstance(x, str))
+    return [
+        _STEP_SCHEMAS[duty]
+        for duty in ("product", "finance", "inventory")
+        if STEP_CAPABILITY_SPECS[duty]["tool"] in wanted
+    ]
+
+
+def _step_nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _step_scalar(value: Any) -> Any:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        return value if value.strip() else None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return None
+
+
+def _step_number(value: Any) -> int | float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = float(value)
+        except ValueError:
+            return None
+        return parsed if math.isfinite(parsed) else None
+    return None
+
+
+def _step_display(value: Any) -> str:
+    if isinstance(value, bool) or isinstance(value, (dict, list, tuple, set)):
+        return "未知"
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def project_step_source(duty: str, raw: Any, *, scope: str, marketplace: str,
+                        sku: str, auth_version: str, include_fields: bool = False) -> dict | None:
+    """把宿主单步来源投影为白名单元数据/业务字段；不复制嵌套或整包。"""
+    spec = STEP_CAPABILITY_SPECS.get(duty)
+    if not isinstance(spec, dict) or not isinstance(raw, dict):
+        return None
+    expected = {
+        "scope": scope,
+        "marketplace": marketplace,
+        "sku": sku,
+        "auth_version": auth_version,
+    }
+    for key in ("scope", "marketplace", "sku", "auth_version"):
+        value = raw.get(key)
+        if not isinstance(value, str) or value != expected[key]:
+            return None
+    for key in ("source", "version", "window", "ref"):
+        if not _step_nonempty_str(raw.get(key)):
+            return None
+    status = raw.get("status")
+    if status not in ("ok", "empty", "failed", "unqueried"):
+        return None
+    item = {
+        "source": raw["source"],
+        "version": raw["version"],
+        "window": raw["window"],
+        "ref": raw["ref"],
+        "status": status,
+    }
+    if not include_fields or status != "ok":
+        return item
+    fields: dict[str, Any] = {}
+    if duty == "product":
+        for key in spec["fields"]:
+            value = _step_scalar(raw.get(key))
+            fields[key] = "未知" if value is None else value
+    elif duty == "finance":
+        currency_raw = raw.get("currency")
+        currency_text = currency_raw.strip() if isinstance(currency_raw, str) else ""
+        currency_ok = (
+            isinstance(currency_raw, str)
+            and len(currency_text) == 3
+            and currency_text.isascii()
+            and currency_text.upper() in _STEP_CURRENCY_CODES
+        )
+        fields["currency"] = currency_text if currency_ok else "未知"
+        unit_margin = _step_number(raw.get("unit_margin"))
+        shortage_qty = _step_number(raw.get("shortage_qty"))
+        fields["unit_margin"] = "未知" if unit_margin is None else unit_margin
+        fields["shortage_qty"] = "未知" if shortage_qty is None else shortage_qty
+        if (currency_ok and unit_margin is not None and shortage_qty is not None):
+            fields["estimate"] = unit_margin * shortage_qty
+        else:
+            fields["estimate"] = "未知"
+    else:
+        for key in spec["fields"]:
+            value = _step_scalar(raw.get(key))
+            fields[key] = "未知" if value is None else value
+    item["fields"] = fields
+    return item
+
+
 # OpenAI function-calling schema
 TOOL_SCHEMAS = [
     {"type": "function", "function": {
         "name": "run_patrol",
-        "description": "跑只读广告巡检。数据源三选一：本地 CSV(source)、MCP 服务器(from_mcp)、"
-                       "或领星 OpenAPI 店铺维度(from_lingxing=true + sid，最真实，推荐)。",
+        "description": "广告巡检不会修改广告。数据源三选一：本地 CSV(source)、MCP 服务器(from_mcp)、"
+                       "或领星 OpenAPI(from_lingxing=true + sid)。CSV 和 MCP 会写报告和巡检记忆，"
+                       "MCP 还会写临时 CSV，领星会记录影子账。",
         "parameters": {"type": "object", "properties": {
             "source": {"type": "string", "description": "搜索词报告 CSV 路径（用 MCP/领星 时留空）"},
             "from_mcp": {"type": "string", "description": "MCP 服务器名（用 MCP 拉数时填）"},
@@ -144,7 +345,7 @@ TOOL_SCHEMAS = [
             "required": ["source"]}}},
     {"type": "function", "function": {
         "name": "propose_actions",
-        "description": "基于最近一次巡检，提取可执行动作（否词/调价）并做护栏检查，返回动作清单。",
+        "description": "基于巡检明细提取否词和调价建议。计划模式仅预览，获准主线检查历史护栏后加入本地待审队列。",
         "parameters": {"type": "object", "properties": {}, "required": []}}},
     {"type": "function", "function": {
         "name": "execute_actions",
@@ -354,7 +555,10 @@ TOOL_SCHEMAS = [
                                                              "互不依赖的几件事用它同时推进"},
             "continue_id": {"type": "string", "description": "接着某个子 agent 继续问（它记得之前查到的）"},
             "check_id": {"type": "string", "description": "只看某个后台子 agent 的进度/结论，不派新的"},
-            "model": {"type": "string", "description": "换个模型跑，写法 服务商:模型名；不填跟主线一致"}},
+            "cancel_id": {"type": "string", "description": "取消某个子 agent（停止后不再执行；重复取消幂等，不派新任务）"},
+            "model": {"type": "string", "description": "换个模型跑，写法 服务商:模型名；不填跟主线一致"},
+            "tools": {"type": "array", "items": {"type": "string"},
+                      "description": "可选：只收窄本次子 agent 的工具名数组；空数组=不给工具，只能选当前角色与父级已授权工具"}},
             "required": []}}},
     {"type": "function", "function": {
         "name": "ask_user_question",
@@ -380,34 +584,71 @@ TOOL_SCHEMAS = [
 ] + tools_general.GENERAL_TOOL_SCHEMAS
 
 
+def _allowed_tool_scope(ctx: ToolContext) -> Optional[frozenset[str]]:
+    """内部赋的 set/frozenset 才是可信边界；None=不限（CLI）。
+
+    绝不信 payload 自报的白名单/身份/目录/ASIN/桥 token 等构造出来的值；
+    空集拒绝全部工具，非集合值也不可信（按空集拒绝）。
+    """
+    raw = getattr(ctx, "allowed_tools", None)
+    if raw is None:
+        return None
+    if isinstance(raw, (set, frozenset)):
+        return frozenset(x for x in raw if isinstance(x, str))
+    return frozenset()
+
+
+def _patrol_denial(ctx: ToolContext) -> str:
+    # 巡检会落盘并记忆。只有明确可写且工具获准时才可进入任一来源。
+    allowed = getattr(ctx, "allowed_tools", ())
+    if allowed is not None and (
+        not isinstance(allowed, (set, frozenset, list, tuple)) or "run_patrol" not in allowed
+    ):
+        return "这里不能用 run_patrol。请交由获准的主线处理。"
+    if getattr(ctx, "plan_mode", None) is not False or getattr(ctx, "ops_readonly", None) is not False:
+        return "计划模式或只读任务不能用 run_patrol。请交由获准的主线处理。"
+    return ""
+
+
 def _t_run_patrol(args: dict, ctx: ToolContext) -> str:
-    asin = args.get("asin")
-    profile = profiles.resolve(asin=asin or ctx.asin)
-    site = args.get("site") or profile.get("site") or "US"
-    csv = args.get("source")
-    if args.get("from_lingxing"):
+    denial = _patrol_denial(ctx)
+    if denial:
+        return denial
+    csv = args.get("source", "")
+    mcp = args.get("from_mcp", "")
+    lingxing = args.get("from_lingxing", False)
+    if (not isinstance(csv, str) or not isinstance(mcp, str) or not isinstance(lingxing, bool)
+            or csv.isspace() or mcp.isspace()
+            or any(key.startswith("from_") and key not in {"from_mcp", "from_lingxing"} for key in args)
+            or sum((bool(csv), bool(mcp), lingxing)) != 1):
+        return "run_patrol 需要且仅允许一种来源：source(CSV)、from_mcp 或 from_lingxing=true。"
+    if lingxing:
+        sid = args.get("sid")
+        if type(sid) is not int or sid <= 0:
+            return "run_patrol 走领星巡检需要正整数 sid（用 cortex lingxing sellers 查店铺）。"
         from . import lingxing_optimizer as opt, lingxing_report as lrep
         from .lingxing_openapi import LingXingError, is_configured
         if not is_configured():
             return "领星 OpenAPI 未配置（请先在终端 `cortex lingxing setup`）。"
-        if not args.get("sid"):
-            return "走领星巡检需要 sid（用 `cortex lingxing sellers` 查店铺）。"
         try:
-            result = opt.run_store(int(args["sid"]), days=int(args.get("days", 30)))
+            result = opt.run_store(sid, days=int(args.get("days", 30)))
         except LingXingError as e:
             return f"领星拉数失败：{e}"
-        ctx.asin = f"sid:{args['sid']}"
+        ctx.asin = f"sid:{sid}"
         ctx.lingxing_result = result   # 供 execute_actions 写入
         from . import shadow
-        shadow.record(args["sid"], result.get("candidates", []))   # 影子台账
+        shadow.record(sid, result.get("candidates", []))   # 影子台账
         return lrep.render(result, color=False)
-    if args.get("from_mcp"):
+    asin = args.get("asin")
+    profile = profiles.resolve(asin=asin or ctx.asin)
+    site = args.get("site") or profile.get("site") or "US"
+    if mcp:
         from .mcp_source import fetch_to_csv
         from .mcp_client import MCPError
         if not asin:
             return "错误：用 MCP 拉数需要 asin。"
         try:
-            csv = fetch_to_csv(args["from_mcp"], asin, site, days=int(args.get("days", 30)))
+            csv = fetch_to_csv(mcp, asin, site, days=int(args.get("days", 30)))
         except MCPError as e:
             return f"MCP 拉数失败：{e}"
     if not csv:
@@ -451,15 +692,30 @@ def _t_run_account_diagnosis(args: dict, ctx: ToolContext) -> str:
 
 
 def _t_propose_actions(args: dict, ctx: ToolContext) -> str:
+    if ctx.cancel_check and ctx.cancel_check():
+        return "提案已取消，未入队。"
     if not ctx.last_detail_csv:
         return "还没有巡检明细，请先 run_patrol。"
     profile = profiles.resolve(asin=ctx.asin)
     protected = list(ctx.protected) + list(profile.get("protected_terms") or [])
     acts = guardrails.annotate(act_mod.extract_actions(ctx.last_detail_csv, asin=ctx.asin),
                                protected_terms=protected)
-    acts = memory.annotate(acts, ctx.asin)   # 记忆护栏：历史否决/5天稳定期
-    ctx.actions = acts
+    if ctx.cancel_check and ctx.cancel_check():
+        return "提案已取消，未入队。"
+    if ctx.plan_mode is not False:
+        # 历史护栏查询会初始化数据库，超长工具返回也会落盘。
+        lines = [f"只读预览：{len(acts)} 条候选，未入队。授权后再核对历史否决和稳定期。"]
+        for a in acts:
+            lines.append(f"  {a.summary()} — {a.block_reason if a.blocked else '待复核'}")
+        preview = "\n".join(lines)
+        if len(preview) > _RESULT_HARD_MAX:
+            return preview[:_RESULT_HARD_MAX - 1] + "…"
+        return preview
+    acts = memory.annotate(acts, ctx.asin)
+    if ctx.cancel_check and ctx.cancel_check():
+        return "提案已取消，未入队。"
     queued = action_queue.enqueue_actions(acts, source=ctx.last_detail_csv, origin="chat")
+    ctx.actions = acts
     ex = [a for a in acts if a.executable]
     bl = [a for a in acts if a.blocked]
     lines = [f"可执行 {len(ex)} 个，护栏拦截 {len(bl)} 个；新入队 {len(queued)} 个："]
@@ -635,9 +891,74 @@ def _t_core_memory_edit(args: dict, ctx: ToolContext) -> str:
     return _memory_write_outcome(ctx, bool(res.get("ok")), res.get("message", ""))
 
 
+
+def _is_readonly_subtask(ctx: ToolContext) -> bool:
+    return getattr(ctx, "tool_scope", None) is not None
+
+
+def _guard_readonly_paths(name: str, args: dict, ctx: ToolContext) -> tuple[dict, str]:
+    """只读子任务有声明根时校验路径参数，返回新 args 与错误信息。"""
+    if not _is_readonly_subtask(ctx):
+        return args, ""
+    if name in ("read_file", "list_dir"):
+        field, kind = "path", "path"
+    elif name == "run_account_diagnosis":
+        field, kind = "source", "path"
+    elif name in ("run_image_audit", "run_image_ocr"):
+        field, kind = "paths", "paths"
+    else:
+        return args, ""
+    if not isinstance(args, dict):
+        return {}, f"这里不能用 {name} 访问该路径：参数格式无效。"
+    declared = getattr(ctx, "workspace_declared", None)
+    if not declared or (isinstance(declared, str) and not declared.strip()):
+        if getattr(ctx, "legacy_allow_undeclared_root", False):
+            return args, ""
+        return {}, f"这里不能用 {name} 访问该路径：未声明工作区根。"
+    try:
+        root = Path(declared).expanduser().resolve()
+    except Exception:
+        return args, f"这里不能用 {name} 访问该路径：工作区根无效。"
+    out = dict(args)
+    if kind == "paths":
+        raw_items = out.get(field)
+        if not isinstance(raw_items, (list, tuple)) or not raw_items:
+            return args, f"这里不能用 {name} 访问该路径：paths 必须是非空路径列表。"
+        raw_items = list(raw_items)
+    else:
+        if name == "list_dir" and field not in out:
+            out[field] = "."
+        raw_items = [out.get(field)]
+    checked: list[str] = []
+    for raw in raw_items:
+        if not isinstance(raw, str) or not raw.strip():
+            return args, f"这里不能用 {name} 访问该路径：路径参数无效。"
+        try:
+            path = Path(tools_general._ws_path(ctx, raw)).resolve()
+            if not path.is_relative_to(root) or not path.exists():
+                return args, f"这里不能用 {name} 访问该路径：路径不存在或越界。"
+            if name == "list_dir":
+                if not path.is_dir():
+                    return args, f"这里不能用 {name} 访问该路径：目录无效。"
+            elif name in ("read_file", "run_account_diagnosis", "run_image_audit", "run_image_ocr"):
+                if not path.is_file():
+                    return args, f"这里不能用 {name} 访问该路径：需要文件路径。"
+            if not policy.check_path(path, "read")[0]:
+                return args, f"这里不能用 {name} 访问该路径：路径未授权。"
+        except Exception:
+            return args, f"这里不能用 {name} 访问该路径：路径校验失败。"
+        checked.append(str(path))
+    out[field] = checked if kind == "paths" else checked[0]
+    return out, ""
+
+
 def _t_knowledge_search(args: dict, ctx: ToolContext) -> str:
     query = str(args.get("query") or "")
-    evidence = knowledge.evidence_context(query, limit=int(args.get("limit") or 5))
+    limit = int(args.get("limit") or 5)
+    if _is_readonly_subtask(ctx):
+        evidence = knowledge.evidence_context(query, limit=limit, read_only=True)
+    else:
+        evidence = knowledge.evidence_context(query, limit=limit)
     merged, text = knowledge.merge_citations(
         list(ctx.knowledge_citations or []),
         list(evidence.get("citations") or []),
@@ -651,7 +972,10 @@ def _t_knowledge_search(args: dict, ctx: ToolContext) -> str:
 
 
 def _t_skill_search(args: dict, ctx: ToolContext) -> str:
-    return skills.render_search(args.get("query", ""), limit=int(args.get("limit") or 5))
+    limit = int(args.get("limit") or 5)
+    if _is_readonly_subtask(ctx):
+        return skills.render_search(args.get("query", ""), limit=limit, read_only=True)
+    return skills.render_search(args.get("query", ""), limit=limit)
 
 
 def _t_run_listing_audit(args: dict, ctx: ToolContext) -> str:
@@ -999,6 +1323,7 @@ class ToolResult:
     ok: bool
     text: str
     error: str = ""   # 完整 traceback，仅用于 trace/调试，不回灌给模型
+    data: Optional[dict] = None   # 私有结构化回执（仅宿主自验执行使用）
 
 
 #: 统一的兜底上限。各工具有自己的截断，这里防的是漏网的（新工具、第三方 MCP）。
@@ -1006,13 +1331,315 @@ _RESULT_HARD_MAX = 40000
 
 
 def _fit_result(text: Any, ctx: ToolContext) -> str:
-    """超长结果落盘，只回开头 + 文件路径，让模型按需 read_file 续读。"""
+    """超长结果落盘；只读子任务只截断，不落盘。"""
     text = text if isinstance(text, str) else str(text)
     if len(text) <= _RESULT_HARD_MAX:
         return text
+    if _is_readonly_subtask(ctx):
+        tail = "全文太长，请缩小范围再取。"
+        return text[:_RESULT_HARD_MAX // 2] + f"\n…（结果共 {len(text)} 字，以上是开头。{tail}）"
     path = tools_general._spill_output(ctx, text)
     tail = f"全文已存：{path}，用 read_file 的 offset/limit 接着读。" if path else "全文太长，请缩小范围再取。"
     return text[:_RESULT_HARD_MAX // 2] + f"\n…（结果共 {len(text)} 字，以上是开头。{tail}）"
+
+
+def _step_identity_ok(ctx: ToolContext) -> bool:
+    if getattr(ctx, "step_mode", False) is not True:
+        return False
+    if getattr(ctx, "step_authorized", False) is not True:
+        return False
+    scope = getattr(ctx, "step_scope", "")
+    if not _step_nonempty_str(scope) or scope != getattr(ctx, "authorized_scope", ""):
+        return False
+    if getattr(ctx, "step_marketplace", "") != "DE":
+        return False
+    if not _step_nonempty_str(getattr(ctx, "step_sku", "")):
+        return False
+    return _step_nonempty_str(getattr(ctx, "step_auth_version", ""))
+
+
+def _step_delegation_clean(value: Any, limit: int = 160) -> Any:
+    scalar = _step_scalar(value)
+    if scalar is None or isinstance(scalar, bool):
+        return None
+    if not isinstance(scalar, str):
+        return scalar
+    text = "".join(ch if ch.isprintable() else " " for ch in scalar.replace("\x00", " "))
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:limit] + "…"
+    return text
+
+
+def _step_delegation_ident(value: Any) -> Any:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return None
+    if len(value) > 160 or any(not ch.isprintable() for ch in value):
+        return None
+    return value
+
+
+def _step_delegation_scope_ok(ctx: ToolContext, tool_name: str) -> bool:
+    tool_scope = getattr(ctx, "tool_scope", None)
+    if tool_scope is not None and not isinstance(tool_scope, (set, frozenset)):
+        return False
+    try:
+        result = tool_deferral.restricted_scope(ctx)
+    except Exception:
+        return False
+    if not isinstance(result, tuple) or len(result) != 2:
+        return False
+    restricted, error = result
+    if error:
+        return False
+    if restricted is not None and not isinstance(restricted, (set, frozenset)):
+        return False
+    if tool_scope is not None and tool_name not in tool_scope:
+        return False
+    if restricted is not None and tool_name not in restricted:
+        return False
+    return True
+
+
+def _step_delegation_authorized(ctx: ToolContext, duty: str, tool_name: str) -> bool:
+    if not _step_identity_ok(ctx):
+        return False
+    if getattr(ctx, "step_use_tools", None) is not True:
+        return False
+    for attr in ("step_roles", "step_selected", "step_needs", "step_catalog_duties"):
+        group = getattr(ctx, attr, None)
+        if not isinstance(group, (set, frozenset)) or duty not in group:
+            return False
+    mounted = getattr(ctx, "step_mounted", None)
+    allowed = getattr(ctx, "allowed_tools", None)
+    if (not isinstance(mounted, (set, frozenset)) or tool_name not in mounted
+            or not isinstance(allowed, (set, frozenset)) or tool_name not in allowed):
+        return False
+    return _step_delegation_scope_ok(ctx, tool_name)
+
+
+def _step_delegation_state(ctx: ToolContext, duty: str) -> dict:
+    from copy import deepcopy
+    sources = getattr(ctx, "step_sources", None)
+    delegations = getattr(ctx, "step_delegations", None)
+    return deepcopy({
+        "session_id": getattr(ctx, "session_id", None),
+        "turn_id": getattr(ctx, "turn_id", None),
+        "task_id": getattr(ctx, "task_id", None),
+        "step_mode": getattr(ctx, "step_mode", None),
+        "step_authorized": getattr(ctx, "step_authorized", None),
+        "step_scope": getattr(ctx, "step_scope", None),
+        "authorized_scope": getattr(ctx, "authorized_scope", None),
+        "step_marketplace": getattr(ctx, "step_marketplace", None),
+        "step_sku": getattr(ctx, "step_sku", None),
+        "step_auth_version": getattr(ctx, "step_auth_version", None),
+        "step_use_tools": getattr(ctx, "step_use_tools", None),
+        "step_roles": getattr(ctx, "step_roles", None),
+        "step_selected": getattr(ctx, "step_selected", None),
+        "step_needs": getattr(ctx, "step_needs", None),
+        "step_catalog_duties": getattr(ctx, "step_catalog_duties", None),
+        "step_mounted": getattr(ctx, "step_mounted", None),
+        "allowed_tools": getattr(ctx, "allowed_tools", None),
+        "tool_scope": getattr(ctx, "tool_scope", None),
+        "source": sources.get(duty) if isinstance(sources, dict) else None,
+        "delegation": delegations.get(duty) if isinstance(delegations, dict) else None,
+    })
+
+
+def _step_delegation_usage(value: Any) -> dict:
+    usage = value.get("usage") if isinstance(value, dict) else getattr(value, "usage", None)
+    return usage if isinstance(usage, dict) else {}
+
+
+def _step_delegation_budget_ok(ctx: ToolContext, budget: Any) -> bool:
+    from . import bg_agents
+    try:
+        if not bg_agents.is_turn_budget(budget):
+            return False
+        if bg_agents.parent_cancelled(ctx) or bg_agents.parent_budget_blocked(ctx):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _t_step_lookup(duty: str, args: dict, ctx: ToolContext) -> str:
+    spec = STEP_CAPABILITY_SPECS[duty]
+    if not _step_identity_ok(ctx):
+        return "当前步骤未授权，不能读取。"
+    if args is not None and (not isinstance(args, dict) or bool(args)):
+        return f"{spec['tool']} 不接受任何参数。"
+    mounted = getattr(ctx, "step_mounted", frozenset())
+    allowed = getattr(ctx, "allowed_tools", None)
+    if (not isinstance(mounted, (set, frozenset)) or spec["tool"] not in mounted
+            or not isinstance(allowed, (set, frozenset)) or spec["tool"] not in allowed):
+        return "当前步骤未挂载该能力。"
+    sources = getattr(ctx, "step_sources", None)
+    item = sources.get(duty) if isinstance(sources, dict) else None
+    if not isinstance(item, dict):
+        return "当前步骤没有可用来源。"
+    if not all(_step_nonempty_str(item.get(key)) for key in ("source", "version", "window", "ref")):
+        return "当前步骤没有可用来源。"
+    status = item.get("status")
+    if status not in ("ok", "empty", "failed", "unqueried"):
+        return "当前步骤没有可用来源。"
+    lines = [
+        f"source: {item['source']}",
+        f"window: {item['window']}",
+        f"version: {item['version']}",
+        f"ref: {item['ref']}",
+        f"SKU: {getattr(ctx, 'step_sku', '')}",
+        f"status: {status}",
+    ]
+    if status != "ok":
+        labels = {"empty": "零命中", "failed": "查询失败", "unqueried": "未查询"}
+        lines[-1] = f"status: {status}（{labels[status]}）"
+        return "\n".join(lines)
+    fields = item.get("fields")
+    if not isinstance(fields, dict):
+        fields = {}
+    keys = list(spec["fields"])
+    if duty == "finance":
+        keys.append("estimate")
+    missing = object()
+    delegations = getattr(ctx, "step_delegations", missing)
+    if delegations is missing:
+        delegations = {}
+    if not isinstance(delegations, dict):
+        return "当前步骤委派配置无效，已拒绝。"
+    delegation = None
+    role = None
+    if delegations:
+        from . import subagents
+        for key, config in delegations.items():
+            if (not isinstance(key, str)
+                    or key not in STEP_CAPABILITY_SPECS):
+                return "当前步骤委派配置无效，已拒绝。"
+            if not isinstance(config, dict) or set(config) != {"role", "max_steps"}:
+                return "当前步骤委派配置无效，已拒绝。"
+            steps = config.get("max_steps")
+            selected_role = subagents._select_step_operator_role(config.get("role"))
+            if (selected_role is None or isinstance(steps, bool)
+                    or not isinstance(steps, int) or steps != 1):
+                return "当前步骤委派配置无效，已拒绝。"
+            if key == duty:
+                delegation = config
+                role = selected_role
+    if delegation is None:
+        for key in keys:
+            lines.append(f"{key}: {_step_display(fields.get(key, '未知'))}")
+        return "\n".join(lines)
+    from . import agent_loop
+    source = _step_delegation_ident(item.get("source"))
+    window = _step_delegation_ident(item.get("window"))
+    version = _step_delegation_ident(item.get("version"))
+    ref = _step_delegation_ident(item.get("ref"))
+    sku = _step_delegation_ident(getattr(ctx, "step_sku", ""))
+    if (source is None or window is None or version is None
+            or ref is None or sku is None):
+        return "当前步骤来源标识无效，已拒绝。"
+    if role is None or not _step_delegation_authorized(ctx, duty, spec["tool"]):
+        return "当前步骤未授权，不能读取。"
+    budget = getattr(ctx, "turn_budget", None)
+    if not _step_delegation_budget_ok(ctx, budget):
+        return "当前步骤已取消或额度不足，不能委派。"
+    provider = getattr(ctx, "provider", None)
+    chat = getattr(provider, "chat", None)
+    if not callable(chat):
+        return "当前步骤没有可用模型。"
+    evidence_fields = {}
+    for key in keys:
+        if key not in fields:
+            continue
+        scalar = _step_scalar(fields.get(key))
+        if scalar is None or isinstance(scalar, bool):
+            continue
+        if isinstance(scalar, str):
+            scalar = _step_delegation_clean(scalar)
+            if scalar is None:
+                continue
+        evidence_fields[key] = scalar
+    marketplace = getattr(ctx, "step_marketplace", "")
+    evidence = {
+        "source": source,
+        "version": version,
+        "window": window,
+        "ref": ref,
+        "status": status,
+        "fields": evidence_fields,
+    }
+    payload = {
+        "question": spec["purpose"],
+        "scope": {"duty": duty, "sku": sku, "marketplace": marketplace},
+        "evidence": evidence,
+        "budget": {"max_steps": 1},
+    }
+    contract = (
+        "\n\n输出契约：只做一次只读分析，不执行或调用任何工具，不重试。"
+        "只输出一个严格 JSON 对象，恰好包含三个键："
+        '{"summary":["字段名"],"refs":["证据ref"],"gaps":["字段名"]}。'
+        "summary 与 gaps 只能填写证据 fields 中的字段名，refs 只能填写证据 ref，"
+        "不得输出额外键、解释文字或 Markdown。"
+    )
+    messages = [
+        {"role": "system", "content": f"{role.system}{contract}"},
+        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+    ]
+    try:
+        state_before = _step_delegation_state(ctx, duty)
+    except Exception:
+        return "当前步骤状态异常，已拒绝。"
+    try:
+        msg = chat(messages, tools=[])
+    except Exception as exc:
+        try:
+            budget.add_cost(agent_loop._step_cost(provider, _step_delegation_usage(exc)))
+        except Exception:
+            pass
+        return "委派调用失败，已安全拒绝。"
+    try:
+        budget.add_cost(agent_loop._step_cost(provider, _step_delegation_usage(msg)))
+    except Exception:
+        return "委派计费失败，已停止输出。"
+    if (getattr(ctx, "turn_budget", None) is not budget
+            or getattr(ctx, "provider", None) is not provider
+            or not _step_delegation_budget_ok(ctx, budget)):
+        return "当前步骤已取消或额度超出，已停止输出。"
+    if not _step_delegation_authorized(ctx, duty, spec["tool"]):
+        return "当前步骤未授权，不能读取。"
+    try:
+        state_after = _step_delegation_state(ctx, duty)
+    except Exception:
+        return "当前步骤状态异常，已拒绝。"
+    if state_after != state_before:
+        return "当前步骤状态已变化，已停止输出。"
+    if not isinstance(msg, dict) or msg.get("tool_calls"):
+        return "委派结果无效，已拒绝。"
+    content = msg.get("content")
+    if not isinstance(content, str) or len(content) > 4000:
+        return "委派结果无效，已拒绝。"
+    try:
+        parsed = json.loads(content)
+    except Exception:
+        return "委派结果无效，已拒绝。"
+    allowed_fields = tuple(evidence_fields)
+    selection = subagents._validate_step_child_selection(parsed, allowed_fields, ref)
+    if selection is None:
+        return "委派结果无效，已拒绝。"
+    for key in selection["summary"]:
+        display = _step_display(fields.get(key, "未知"))
+        cleaned = _step_delegation_clean(display, limit=120)
+        lines.append(f"{key}: {cleaned if cleaned is not None else '未知'}")
+    for key in selection["gaps"]:
+        lines.append(f"{key}: 未知")
+    return "\n".join(lines)
+
+
+_STEP_DISPATCH = {
+    "product_lookup": lambda a, c: _t_step_lookup("product", a, c),
+    "finance_calculate": lambda a, c: _t_step_lookup("finance", a, c),
+    "inventory_lookup": lambda a, c: _t_step_lookup("inventory", a, c),
+}
 
 
 def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
@@ -1020,30 +1647,124 @@ def dispatch_result(name: str, args: dict, ctx: ToolContext) -> ToolResult:
     异常时 text 是给模型看的简短信息、error 保留 traceback 供排障。
     这里是全部工具（并行/串行/子 agent）的统一收口，pre/post_tool_use 钩子挂在此处；
     没配 hooks.json 时 enabled() 为 False，零开销。"""
-    allowed = getattr(ctx, "allowed_tools", None)
+    host_private = None
+    host_scope = tools_general._host_scope_peek()
+    if host_scope is not None:
+        if name != "run_tests":
+            return tools_general._host_scope_reject_result(
+                host_scope, "private_scope_other_tool", "guard", mutate=False)
+        claimed, why = tools_general._host_scope_claim(host_scope, ctx)
+        if not claimed:
+            return tools_general._host_scope_reject_result(
+                host_scope, why, "guard", mutate=False)
+        pre = tools_general._host_verify_preflight(host_scope, ctx, args or {})
+        if pre is not None:
+            return pre
+        host_private = host_scope
+    if name in STEP_TOOL_NAMES:
+        if not _step_identity_ok(ctx):
+            return ToolResult(False, "当前步骤未授权，不能读取该能力。")
+        mounted = getattr(ctx, "step_mounted", frozenset())
+        allowed_raw = getattr(ctx, "allowed_tools", None)
+        if (not isinstance(mounted, (set, frozenset)) or name not in mounted
+                or not isinstance(allowed_raw, (set, frozenset)) or name not in allowed_raw):
+            return ToolResult(False, f"这里不能用 {name}。")
+        if args is not None and (not isinstance(args, dict) or bool(args)):
+            return ToolResult(False, f"{name} 不接受非空参数。")
+        duty = _STEP_TOOL_DUTIES.get(name)
+        sources = getattr(ctx, "step_sources", None)
+        if not isinstance(sources, dict) or not isinstance(sources.get(duty), dict):
+            return ToolResult(False, "当前步骤来源校验失败，不能读取该能力。")
+    if name == "run_patrol":
+        denial = _patrol_denial(ctx)
+        if denial:
+            return ToolResult(False, denial)
+    raw_catalog = getattr(ctx, "trusted_tool_catalog", None)
+    restricted_catalog = isinstance(raw_catalog, frozenset)
+    allowed, scope_error = tool_deferral.restricted_scope(ctx)
+    if scope_error:
+        if host_private is not None:
+            return tools_general._host_scope_reject_result(
+                host_private, "allowed_tools_missing", "guard", mutate=False)
+        return ToolResult(False, scope_error)
+    if name == "tool_search" and (
+            allowed is not None or restricted_catalog or raw_catalog is not None
+            or getattr(ctx, "_sc16_restricted", None) is not None):
+        live = getattr(ctx, "live_tools", None)
+        mounted = bool(getattr(ctx, "tool_search_mounted", False)) and (
+            isinstance(live, list) and any(
+                isinstance(t, dict)
+                and str((t.get("function") or {}).get("name") or "") == "tool_search"
+                for t in live))
+        if not (restricted_catalog and raw_catalog is not None
+                and "tool_search" in raw_catalog
+                and allowed is not None and "tool_search" in allowed
+                and mounted):
+            # 受限作用域不允许动态扩展本地工具（也不触发工具缓存扩张）。
+            return ToolResult(False, "当前工具范围受限，不能使用 tool_search 扩展工具。")
+    frozen = getattr(ctx, "tool_scope", None)
+    if frozen is not None and name not in frozen:
+        return ToolResult(False, f"这里不能用 {name}。")
     if allowed is not None and name not in allowed:
+        if host_private is not None:
+            return tools_general._host_scope_reject_result(
+                host_private, "allowed_tools_missing", "guard", mutate=False)
         # 工具表没挂不等于调不到：派发是按名字找的，所以子 agent 的边界必须在这里拦
         return ToolResult(False, f"这里不能用 {name}。可用：{'、'.join(sorted(allowed))}")
-    if name.startswith("mcp__"):
-        # 一等 MCP 工具只是换了个名字，权限、规则、审批全部走同一条路
-        server, tool = tool_deferral.split_mcp(name)
-        name, args = "mcp_call_tool", {"server": server, "tool": tool, "arguments": args or {}}
-    fn = _DISPATCH.get(name)
+    # 旧白名单也不能让只读子任务把提案写入队列。
+    if name == "propose_actions" and getattr(ctx, "ops_readonly", None) is not False:
+        return ToolResult(False, f"只读任务不能用 {name}。请交由获准的主线处理。")
+    args, path_err = _guard_readonly_paths(name, args, ctx)
+    if path_err:
+        return ToolResult(False, path_err)
+    verify_mcp = None
+    if name == "mcp_call_tool" or name.startswith("mcp__"):
+        if allowed is not None:
+            prepared = tool_deferral.prepare_restricted_mcp_call(name, args, allowed)
+            if prepared is None:
+                return ToolResult(False, "当前工具范围受限，不能调用未授权或无法确认的 MCP 工具。")
+            server, tool, full_args, needs_verify = prepared
+            name, args = "mcp_call_tool", full_args
+            if needs_verify:
+                verify_mcp = (server, tool, allowed)
+        elif name.startswith("mcp__"):
+            # 一等 MCP 工具只是换了个名字，权限、规则、审批全部走同一条路
+            server, tool = tool_deferral.split_mcp(name)
+            name, args = "mcp_call_tool", {"server": server, "tool": tool, "arguments": args or {}}
+    if host_private is not None:
+        def fn(a, c):
+            return tools_general._host_verify_execute(host_private, c, a)
+    elif allowed is not None and name == "mcp_list_tools":
+        fn = tool_deferral.restricted_mcp_list_tools
+    elif name in STEP_TOOL_NAMES:
+        fn = _STEP_DISPATCH.get(name)
+    else:
+        fn = _DISPATCH.get(name)
     if not fn:
         return ToolResult(False, f"未知工具：{name}")
     from . import permission_rules
     rule = permission_rules.decide(name, args or {}, getattr(ctx, "workspace", "") or "")
     if rule == "deny":
+        if host_private is not None:
+            return tools_general._host_scope_reject_result(
+                host_private, "rule_deny", "guard", mutate=False)
         return ToolResult(False, f"已拦截：你的权限规则（{permission_rules.rules_file().name}）不允许这一步。"
                                  "不要换个写法绕过去，告诉用户即可。")
+    if verify_mcp is not None and not tool_deferral.verify_restricted_mcp_call(*verify_mcp):
+        return ToolResult(False, "当前工具范围受限，不能调用未授权或无法确认的 MCP 工具。")
     if rule:
         # 规则只对这一次调用有效。并行派发的都是只读工具、不走审批，所以不会串。
         ctx.perm.rule, ctx.rule_ask = rule, rule == "ask"
         try:
-            return _dispatch_inner(fn, name, args, ctx)
+            return _dispatch_inner(fn, name, args, ctx, private=host_private is not None)
         finally:
             ctx.perm.rule, ctx.rule_ask = "", False
-    return _dispatch_inner(fn, name, args, ctx)
+    return _dispatch_inner(fn, name, args, ctx, private=host_private is not None)
+
+
+def _host_execute_verified_tests(ctx: ToolContext, **kwargs) -> ToolResult:
+    """私有宿主入口：只供可信宿主调用，不注册为模型工具、不接主循环。"""
+    return tools_general.host_execute_verified_tests(ctx, **kwargs)
 
 
 def _taints(name: str, args: dict) -> str:
@@ -1061,7 +1782,7 @@ def _taints(name: str, args: dict) -> str:
     return ""
 
 
-def _dispatch_inner(fn, name: str, args: dict, ctx: ToolContext) -> ToolResult:
+def _dispatch_inner(fn, name: str, args: dict, ctx: ToolContext, *, private: bool = False) -> ToolResult:
     if hooks.enabled():
         allowed, reason = hooks.fire_decision(
             "pre_tool_use",
@@ -1071,7 +1792,13 @@ def _dispatch_inner(fn, name: str, args: dict, ctx: ToolContext) -> ToolResult:
         if not allowed:
             return ToolResult(False, f"pre_tool_use hook 拒绝：{reason}")
     try:
-        res = ToolResult(True, _fit_result(fn(args or {}, ctx), ctx))
+        raw = fn(args or {}, ctx)
+        if private and isinstance(raw, ToolResult):
+            # 只有可信宿主自验的私有分支可以把结构化回执原样带回；
+            # 普通工具的返回值仍走旧收口，不能凭 ToolResult.data 绕过。
+            res = raw
+        else:
+            res = ToolResult(True, _fit_result(raw, ctx))
         src = _taints(name, args or {})
         if src:
             ctx.tainted = src
@@ -1110,10 +1837,11 @@ READONLY_TOOLS = (PARALLEL_SAFE - {"dispatch_subagent"}) | {
     "skill_view",
     # memory_search/read 只读；memory_write 不进——子 agent 的探索结论该由主线判断要不要沉淀
     "memory_search", "memory_read",
-    "run_patrol", "run_account_diagnosis", "propose_actions",
+    "run_account_diagnosis",
     "run_listing_audit", "run_review_audit", "run_offer_audit",
     "run_competitor_audit", "run_image_audit", "run_image_ocr",
     "task_read", "task_resume",
+    "product_lookup", "finance_calculate", "inventory_lookup",
 }
 
 
@@ -1147,87 +1875,481 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
     角色决定它拿到什么 system prompt、能用哪些工具、能跑几步（见 subagents.py）。
     **所有角色都是只读的**：子 agent 跑在后台，写/执行类工具的审批没有人能应答。
     """
+    if getattr(ctx, "step_mode", False):
+        return "step_mode 下不能用 dispatch_subagent 通用派发。"
     from . import agent_loop, bg_agents, config, subagents  # 延迟导入避免循环依赖
+    operator_names = subagents._OPERATOR_TEMPLATE_NAMES
+
+    def _has_unsafe_record(text: str, token: Any = None) -> bool:
+        if token is not None and not isinstance(token, (dict, list)):
+            tok = str(token)
+            if tok and tok in text:
+                return True
+        decoder = json.JSONDecoder()
+        tries = 0
+        limit = 64 if len(text) <= 2000 else 8
+        for i, ch in enumerate(text):
+            if ch not in "{[":
+                continue
+            tries += 1
+            if tries > limit:
+                return True
+            try:
+                parsed, _ = decoder.raw_decode(text, i)
+            except Exception:
+                continue
+            if isinstance(parsed, (dict, list)):
+                return True
+        low = text.lower()
+        for marker in ("role", "messages", "tool_calls", "tool_call_id", "function_call"):
+            if json.dumps(marker) in low or repr(marker) in low:
+                return True
+        for line in low.splitlines():
+            s = line.strip()
+            if s.startswith(("system:", "user:", "assistant:", "tool:", "tool_call:", "tool_result:")):
+                return True
+        return False
+
+    def _strip_structured_records(text: str) -> str:
+        decoder = json.JSONDecoder()
+        parts = []
+        i, n = 0, len(text)
+        tries = 0
+        limit = 64 if n <= 2000 else 8
+        while i < n:
+            if text[i] in "{[":
+                tries += 1
+                if tries > limit:
+                    return ""
+                try:
+                    parsed, end = decoder.raw_decode(text, i)
+                except Exception:
+                    parsed, end = None, i + 1
+                if isinstance(parsed, (dict, list)):
+                    i = end
+                    continue
+            parts.append(text[i])
+            i += 1
+        cleaned = "".join(parts)
+        kept = []
+        for line in cleaned.splitlines():
+            if not line.strip():
+                continue
+            if set(line.strip()) <= set("[]{},"):
+                continue
+            if _has_unsafe_record(line):
+                continue
+            kept.append(line)
+        return "\n".join(kept).strip()
+
+    def _filtered_ops_bridge(src: Any) -> dict:
+        if not isinstance(src, dict):
+            return {}
+        return {k: src[k] for k in ("token", "base_url", "version") if k in src}
+
+    def _leaks_tool_raw(text: str, messages: Any) -> bool:
+        import re
+        if not isinstance(messages, (list, tuple)):
+            return False
+        receipts = [m.get("content") for m in messages
+                    if isinstance(m, dict) and m.get("role") == "tool"
+                    and isinstance(m.get("content"), str) and m.get("content").strip()]
+        if not receipts:
+            return False
+        if len(text) > 4096:
+            return True
+        out = "".join(text.split())
+        used, items = 0, []
+        for content in receipts:
+            used += len(content)
+            if used > 120000:
+                return True
+            raw = [ln.strip() for ln in content.splitlines() if ln.strip()]
+            if len(raw) > 600:
+                return True
+            for s in raw:
+                body = re.sub(r"^\s*L?\d+\s*(?:\t|[|｜│┃:：→]|->)\s*", "", s).strip()
+                sn, bn = "".join(s.split()), "".join(body.split())
+                if body != s and sn and sn in out:
+                    return True
+                items.append((s, body, bn))
+        standalone = (len(items) == 1 and items[0][1] and not any(c.isspace() for c in items[0][1])
+                      and len(items[0][2]) <= 32)
+        if standalone:
+            if re.search(r"(?m)(?:^|[\s：:，,；;])L?\d+\s*(?:\t|[|｜│┃→]|->|[:：](?!\d))", text):
+                return True
+            if not re.search(r"(?:来源|引用|出处|依据|source|citation)\s*[:：]?\s*\S|\b[\w./-]+:\d+\b", text, re.I):
+                return True
+        else:
+            whole = []
+            for _, body, bn in items:
+                if bn and len(bn) >= 2 and bn in out:
+                    return True
+                whole.append(bn)
+            joined = "".join(whole)
+            if len(joined) >= 6 and joined in out:
+                return True
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        if len(lines) > 6 or any(len(ln) > 200 for ln in lines):
+            return True
+        if len(lines) > 1:
+            label = re.compile(r"^[\s\-*•\[【（(]*(?:结论|来源|引用|出处|依据|缺口|source|citation)", re.I)
+            if any(not label.match(ln) and not re.fullmatch(r"[^\s:：]{1,120}:\d+", ln) for ln in lines):
+                return True
+        return False
+
+    def _project_operator_result(value: Any, token: Any = None, messages: Any = None) -> str:
+        if not isinstance(value, str):
+            return "（无有效结论）"
+        text = value
+        if _leaks_tool_raw(text, messages):
+            return "（无有效结论）"
+        if token is not None and not isinstance(token, (dict, list)):
+            tok = str(token)
+            if tok and tok in text:
+                text = text.replace(tok, "[已隐藏]")
+        if _has_unsafe_record(text):
+            text = _strip_structured_records(text)
+            if not text or _has_unsafe_record(text):
+                return "（无有效结论）"
+        shortened = bg_agents.shorten_result(text, 1024)
+        if not isinstance(shortened, str) or _has_unsafe_record(shortened):
+            return "（无有效结论）"
+        return shortened
+
+    parent_scope, scope_error = tool_deferral.restricted_scope(ctx)
+    if scope_error:
+        return f"这里不能用 dispatch_subagent：{scope_error}"
+    if getattr(ctx, "ops_readonly", False):
+        return "只读子 agent 不能递归派子 agent。"
+    if parent_scope is not None and "dispatch_subagent" not in parent_scope:
+        return "这里不能用 dispatch_subagent。请交由获准的主线处理。"
     session = getattr(ctx, "session_id", "") or ""
-    check = str(args.get("check_id") or "").strip()
+    auth = bg_agents.auth_snapshot(ctx, parent_scope=parent_scope, scope_error=scope_error)
+    if auth is None:
+        return "这里不能用 dispatch_subagent：当前授权无效或已变化。"
+
+    def _id_arg(key: str) -> tuple[str | None, str | None]:
+        if key not in args:
+            return None, None
+        raw = args.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            return None, f"{key} 必须是非空子 agent 编号，不能留空或混用。"
+        return raw.strip(), None
+
+    check, err = _id_arg("check_id")
+    if err:
+        return err
+    cont, err = _id_arg("continue_id")
+    if err:
+        return err
+    cancel_id, err = _id_arg("cancel_id")
+    if err:
+        return err
+    if sum(1 for x in (check, cont, cancel_id) if x) > 1:
+        return "check_id、continue_id、cancel_id 一次只能传一个，不能混用。"
+    if cancel_id:
+        job = bg_agents.cancel(cancel_id, session, ctx=ctx)
+        if job is None:
+            return f"没有这个子 agent：{cancel_id}"
+        if job.cancelled:
+            return f"{cancel_id} 已取消（已停止）。"
+        return f"{cancel_id} 已结束。"
     if check:
-        job = bg_agents.get(check, session)
+        if bg_agents.parent_cancelled(ctx) or bg_agents.parent_budget_blocked(ctx):
+            return "当前任务已取消或预算已用完，不能领取子 agent 结果。"
+        job = bg_agents.get(check, session, ctx=ctx)
         return bg_agents.text(job) if job else f"没有这个子 agent：{check}"
-    task = (args.get("task") or "").strip()
+    raw_task = args.get("task")
+    if not isinstance(raw_task, str):
+        return "task 必须是非空字符串。"
+    task = raw_task.strip()
     if not task:
         return "task 为空：描述要子 agent 查清的问题。"
     if getattr(ctx, "provider", None) is None:
         return "当前环境无可用主脑 provider，无法派子 agent。"
-    cont = str(args.get("continue_id") or "").strip()
-    prev = bg_agents.get(cont, session) if cont else None
+    tools_present = "tools" in args
+    requested_tools: frozenset[str] | None = None
+    if tools_present:
+        raw_tools = args.get("tools")
+        if isinstance(raw_tools, (list, tuple)) and all(
+                isinstance(x, str) and x.strip() for x in raw_tools):
+            requested_tools = frozenset(x.strip() for x in raw_tools)
+        else:
+            requested_tools = frozenset()
+    prev = bg_agents.get(cont, session, ctx=ctx) if cont else None
     if cont and prev is None:
         return f"没有这个子 agent：{cont}，去掉 continue_id 重新派一个。"
-    if prev is not None and not prev.done.is_set():
-        return f"{cont} 还在跑，等它回来再接着问。"
-    role = subagents.get_role(prev.role if prev else str(args.get("role") or ""))
+    if prev is not None:
+        if prev.cancelled:
+            return f"{cont} 已取消，不能接着问；请重新派一个。"
+        if prev.error:
+            return f"{cont} 执行出错，不能接着问；请重新派一个。"
+        if not prev.done.is_set():
+            return f"{cont} 还在跑，等它回来再接着问。"
+        if prev.continued_by:
+            return f"{cont} 已经被继续问过，只能从最新的成功结果接着问。"
+    raw_role = args.get("role")
+    role_arg = str(raw_role).strip() if raw_role is not None else ""
+    role_present = "role" in args
+    role = subagents.get_role(prev.role if prev else role_arg)
+    is_operator = role.name in operator_names
+    builtin_operator = (
+        role.name in operator_names
+        and subagents.BUILTIN_ROLES.get(role.name) is role
+    )
+    if prev is None:
+        explicit_role = role_arg.strip().lower()
+        if not role_present or explicit_role not in operator_names:
+            builtin_operator = False
+        elif subagents.BUILTIN_ROLES.get(explicit_role) is not role:
+            builtin_operator = False
+    operator_bridge = (_filtered_ops_bridge(getattr(ctx, "ops_bridge", None))
+                       if is_operator else None)
+    if is_operator:
+        op_token = (operator_bridge or {}).get("token")
+        if (len(task) > 500 or "\n" in task or "\r" in task
+                or len(task.splitlines()) != 1
+                or _has_unsafe_record(task, op_token)):
+            return "运营子任务只接受不超过500字的单行短问题，不能包含结构化记录、消息历史或凭据。"
+    if "max_steps" in args:
+        raw_steps = args.get("max_steps")
+        if isinstance(raw_steps, bool) or not isinstance(raw_steps, int) or raw_steps <= 0:
+            return "max_steps 必须是正整数；不填则按角色默认步数。"
+        base_steps = raw_steps
+    else:
+        base_steps = role.max_steps
+    if isinstance(base_steps, bool) or not isinstance(base_steps, int) or base_steps <= 0:
+        return "子 agent 步数配置无效。"
+    try:
+        raw_cap = config.get_setting("subagent_max_steps_cap", 40)
+    except Exception:
+        return "子 agent 配置无效：subagent_max_steps_cap。"
+    if isinstance(raw_cap, bool):
+        return "子 agent 配置无效：subagent_max_steps_cap 必须是正整数。"
+    if isinstance(raw_cap, int):
+        cap = raw_cap
+    elif isinstance(raw_cap, str) and raw_cap.strip():
+        s = raw_cap.strip()
+        if s.startswith("+"):
+            s = s[1:]
+        if not s.isdigit():
+            return "子 agent 配置无效：subagent_max_steps_cap 必须是正整数。"
+        cap = int(s)
+    else:
+        return "子 agent 配置无效：subagent_max_steps_cap 必须是正整数。"
+    if cap <= 0:
+        return "子 agent 配置无效：subagent_max_steps_cap 必须是正整数。"
+    max_steps = min(base_steps, cap)
+    background = bool(args.get("background"))
+    if prev is None and auth.bridge_present and not auth.bridge_valid:
+        if background or not bg_agents.legacy_token_only_bridge(getattr(ctx, "ops_bridge", None)):
+            return "桥配置无效：无法派出子 agent。"
+    if bg_agents.parent_cancelled(ctx):
+        return "父任务已取消，不能再派或继续子 agent。"
+    prev_budget = None
+    if prev is not None:
+        prev_budget = getattr(prev.ctx, "subagent_budget", None)
+        if not bg_agents.is_turn_budget(prev_budget):
+            return f"{cont} 的预算状态无效，不能接着问；请重新派一个。"
+    child_budget, final_steps, budget_err = bg_agents.make_budget(
+        max_steps, ctx=ctx, prev_budget=prev_budget)
+    if child_budget is None:
+        if budget_err == "parent_exhausted":
+            return "主线预算已用完，不能再派或继续子 agent。"
+        if budget_err == "prev_exhausted":
+            return f"{cont} 的额度已耗尽或被阻断，不能接着问；请重新派一个。"
+        return "子 agent 步数或额度不足，无法派发。"
     try:
         provider = _subagent_provider(ctx, str(args.get("model") or role.model or "").strip())
     except ValueError as e:
         return f"派不出去：{e}"
-    try:
-        _cap = int(config.get_setting("subagent_max_steps_cap", 40))
-    except (TypeError, ValueError):
-        _cap = 40
-    max_steps = min(int(args.get("max_steps") or role.max_steps), max(1, _cap))
-    background = bool(args.get("background"))
-    if background and len(bg_agents.running(session)) >= bg_agents.MAX_RUNNING:
-        return f"已有 {bg_agents.MAX_RUNNING} 个子 agent 在后台跑，先等它们回来。"
     coder = role.name == "coder"
-    job = bg_agents.create(session, role.name, task, background)
+    if prev is None:
+        job = bg_agents.create(
+            session, role.name, task, background, ctx=ctx, auth=auth,
+            max_running=(bg_agents.MAX_RUNNING if background else None))
+        if job is None:
+            return f"已有 {bg_agents.MAX_RUNNING} 个子 agent 在后台跑，先等它们回来。"
+    else:
+        job, why = bg_agents.create_continuation(
+            prev, session, role.name, task, background, ctx=ctx, auth=auth,
+            max_running=(bg_agents.MAX_RUNNING if background else None))
+        if job is None:
+            if why == "limit":
+                return f"已有 {bg_agents.MAX_RUNNING} 个子 agent 在后台跑，先等它们回来。"
+            if why == "running":
+                return f"{cont} 还在跑，等它回来再接着问。"
+            if why == "cancelled":
+                return f"{cont} 已取消，不能接着问；请重新派一个。"
+            if why == "error":
+                return f"{cont} 执行出错，不能接着问；请重新派一个。"
+            if why in ("superseded", "claimed"):
+                return f"{cont} 已经被继续问过，只能从最新的成功结果接着问。"
+            return f"没有这个子 agent：{cont}，去掉 continue_id 重新派一个。"
     if coder and prev is None:
         job.origin = getattr(ctx, "workspace", "") or os.getcwd()
         job.clone, err = coder_agent.clone(job.origin, job.id)
         if err:
-            job.done.set()
+            bg_agents.finish_error(job, err)
             return f"派不出去：{err}"
     elif coder:
         job.origin, job.clone = prev.origin, prev.clone
+    output_hint = (
+        "输出要求：先给短结论，再列明来源证据与仍存在的缺口；未查到或未核实的写进缺口，不要编造。"
+        "内容过长时优先保留结论、明确来源和关键尾部证据。"
+    )
     if prev is not None:
-        sub_ctx, sub_messages = prev.ctx, prev.messages
-        sub_messages.append({"role": "user", "content": task})
+        sub_ctx = prev.ctx
+        if is_operator:
+            prev_task = prev.task if isinstance(prev.task, str) else ""
+            prev_result = _project_operator_result(
+                prev.result, (operator_bridge or {}).get("token"),
+                getattr(prev, "messages", None))
+            sub_messages = [
+                {"role": "system", "content": role.system + "\n\n" + output_hint},
+                {"role": "user", "content": prev_task},
+                {"role": "assistant", "content": prev_result},
+                {"role": "user", "content": task},
+            ]
+        else:
+            sub_messages = prev.messages
+            sub_messages.append({"role": "user", "content": task})
     else:
         # 子 agent 有**自己的**预算，不吃主线额度：派三个去查三件事，
         # 不该让主线只剩三分之一的配额。
         sub_ctx = ToolContext(workspace=getattr(ctx, "workspace", ""), plan_mode=True,
+                              workspace_declared=getattr(ctx, "workspace_declared", "") or getattr(ctx, "workspace", ""),
                               provider=provider, perm=permission.PermissionState(),
                               progress_reporting_disabled=True)
-        sub_ctx.ops_bridge = dict(ctx.ops_bridge or {})
-        sub_ctx.ops_context = dict(ctx.ops_context or {})
+        if is_operator:
+            sub_ctx.ops_bridge = dict(operator_bridge or {})
+            sub_ctx.ops_context = {}
+        else:
+            sub_ctx.ops_bridge = dict(getattr(ctx, "ops_bridge", None) or {})
+            sub_ctx.ops_context = dict(getattr(ctx, "ops_context", None) or {})
         sub_ctx.ops_readonly = True              # 板块能力只许读，写的带回主线由主线弹卡
         if coder:
             sub_ctx.workspace = sub_ctx.workspace_declared = sub_ctx.write_root = job.clone
             sub_ctx.plan_mode, sub_ctx.perm.accept_edits = False, True
             sub_ctx.sandbox = "strict"           # 命令一律进沙箱；没有沙箱就跑不了命令
             sub_ctx.ops_bridge = {}              # 写代码用不上板块数据，少一个面
-        sub_messages = [{"role": "system", "content": role.system},
+        sub_messages = [{"role": "system", "content": role.system + "\n\n" + output_hint},
                         {"role": "user", "content": task}]
     job.ctx, job.messages = sub_ctx, sub_messages
-    parent_cancel = getattr(ctx, "cancel_check", None) or (lambda: False)
-    sub_ctx.cancel_check = lambda: bool(job.stop or parent_cancel())
-    schemas = subagents.tools_for(role, _subagent_schemas())
+    if prev is not None and not coder:
+        if is_operator:
+            sub_ctx.ops_bridge = dict(operator_bridge or {})
+            sub_ctx.ops_context = {}
+        else:
+            sub_ctx.ops_bridge = dict(getattr(ctx, "ops_bridge", None) or {})
+            sub_ctx.ops_context = dict(getattr(ctx, "ops_context", None) or {})
+        sub_ctx.ops_readonly = True              # 续问按当前父级刷新只读桥上下文
+    sub_ctx.subagent_budget = child_budget
+
+    def _cancel_check(_job=job, _ctx=ctx, _auth=auth) -> bool:
+        if _job.stop or _job.cancelled:
+            return True
+        if bg_agents.parent_cancelled(_ctx):
+            return True
+        if bg_agents.parent_budget_blocked(_ctx):
+            return True
+        return not bg_agents.auth_still_valid(_ctx, _auth)
+
+    sub_ctx.cancel_check = _cancel_check
+    # 仅未指定 role 且非续问，并满足无桥/父限/请求/默认覆盖的旧 CLI 路径保留只读全集。
+    legacy = (not role_present and prev is None and not getattr(ctx, "ops_bridge", None)
+              and parent_scope is None and not tools_present
+              and role is subagents.BUILTIN_ROLES.get(subagents.DEFAULT_ROLE))
     if coder:
         schemas = [t for t in TOOL_SCHEMAS if t["function"]["name"] in coder_agent.TOOLS]
-    elif sub_ctx.ops_bridge.get("token"):
-        # 角色的白名单管的是本地工具；能查工作台数据是每个角色都需要的
-        have = {t["function"]["name"] for t in schemas}
-        schemas = schemas + [t for t in TOOL_SCHEMAS if t["function"]["name"] in _SUBAGENT_OPS - have]
+    elif legacy:
+        schemas = _subagent_schemas()
+    else:
+        schemas = subagents.tools_for(role, _subagent_schemas(), requested=requested_tools)
+    if coder and requested_tools is not None:
+        schemas = [t for t in schemas if t["function"]["name"] in requested_tools]
+    parent_has_call_scope = (
+        isinstance(parent_scope, (set, frozenset))
+        and "dispatch_subagent" in parent_scope
+        and "klieop_ops_call_tool" in parent_scope
+    )
+    requested_call_tool = (
+        requested_tools is not None
+        and "klieop_ops_call_tool" in requested_tools
+    )
+    can_attach_ops_call = (
+        not coder
+        and builtin_operator
+        and auth.bridge_present is True
+        and auth.bridge_valid is True
+        and parent_has_call_scope
+        and requested_call_tool
+    )
+    if can_attach_ops_call:
+        if not any(t["function"]["name"] == "klieop_ops_call_tool" for t in schemas):
+            for t in TOOL_SCHEMAS:
+                if t["function"]["name"] == "klieop_ops_call_tool":
+                    schemas.append(t)
+                    break
+    if prev is not None:
+        # 续问不超过上次实际工具集（独立冻结上限）。
+        frozen = getattr(prev, "tool_scope", None)
+        if isinstance(frozen, (set, frozenset)):
+            prev_scope = frozenset(frozen)
+            schemas = [t for t in schemas if t["function"]["name"] in prev_scope]
+        elif not coder:
+            schemas = []
 
-    sub_ctx.allowed_tools = frozenset(t["function"]["name"] for t in schemas)
+    if parent_scope is not None:
+        # 子代理不能比受限父级看到更多工具（也不吃父级白名单之外的子代理默认集）。
+        schemas = [t for t in schemas if t["function"]["name"] in parent_scope]
+    scope_now = frozenset(t["function"]["name"] for t in schemas)
+    sub_ctx.allowed_tools = scope_now
+    sub_ctx.live_tools = list(schemas)
+    if not coder:
+        sub_ctx.tool_scope = scope_now
+        job.tool_scope = scope_now
+        sub_ctx.legacy_allow_undeclared_root = bool(legacy)
+    sub_ctx._ops_r1_guard = None
+    sub_ctx._ops_r1_history = None
+    if can_attach_ops_call and "klieop_ops_call_tool" in scope_now and not coder:
+        guard = ops_bridge.quota_guard_for_child(ctx, auth)
+        if guard is not None:
+            sub_ctx._ops_r1_guard = guard
+        history = ops_bridge.quota_history_for_child(ctx, auth)
+        if history is not None:
+            sub_ctx._ops_r1_history = history
 
     def go() -> str:
-        out = agent_loop.run_turn(provider, sub_ctx, sub_messages, max_steps=max_steps,
-                                  narrate=lambda s: None, tools=schemas)
+        try:
+            out = agent_loop.run_turn(provider, sub_ctx, sub_messages, max_steps=final_steps,
+                                      narrate=lambda s: None, tools=schemas)
+        except KeyboardInterrupt:
+            raise
+        except Exception:
+            if is_operator:
+                if _cancel_check():
+                    raise KeyboardInterrupt
+                if not legacy:
+                    raise RuntimeError("运营子任务执行出错") from None
+            raise
         # 子 agent 读过的外部内容同样算主线读过：结论里可能就带着夹带的指令
         if sub_ctx.tainted:
             ctx.tainted = ctx.tainted or sub_ctx.tainted
+        if is_operator:
+            if _cancel_check():
+                raise KeyboardInterrupt
+            bridge_now = getattr(sub_ctx, "ops_bridge", None)
+            token = bridge_now.get("token") if isinstance(bridge_now, dict) else None
+            return _project_operator_result(out, token, sub_messages)
         if coder:
-            out = (f"{out}\n\n{coder_agent.summary(job.clone)}\n"
-                   f"（改动在独立克隆里，还没进真仓库。要合并调 apply_agent_changes(agent_id='{job.id}')。）")
+            suffix = (f"\n\n{coder_agent.summary(job.clone)}\n"
+                      f"（改动在独立克隆里，还没进真仓库。要合并调 apply_agent_changes(agent_id='{job.id}')。）")
+            if len(suffix) >= bg_agents.RESULT_MAX:
+                return bg_agents.shorten_result(suffix, bg_agents.RESULT_MAX)
+            text_out = out if isinstance(out, str) else str(out)
+            return bg_agents.shorten_result(text_out, bg_agents.RESULT_MAX - len(suffix)) + suffix
         return out
 
     if hooks.enabled():
@@ -1245,19 +2367,20 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
         return (f"已在后台派出 {job.id}（{role.name}）。你可以继续做别的，跑完会自动把结论送回来；"
                 f"要看进度用 dispatch_subagent(check_id='{job.id}')。")
     try:
-        job.result = go()
+        result = go()
+        if is_operator and _cancel_check():
+            raise KeyboardInterrupt
+    except KeyboardInterrupt:
+        bg_agents.finish_cancelled(job)
+        return bg_agents.text(job)
     except Exception as e:  # noqa: BLE001
-        job.error = str(e)
+        if not bg_agents.finish_error(job, str(e)):
+            return bg_agents.text(job)
         return f"子 agent 执行出错：{e}"
-    finally:
-        job.done.set()
+    if not bg_agents.finish_result(job, result):
+        return bg_agents.text(job)
     head = "【子 agent 结论】" if role.name == subagents.DEFAULT_ROLE else f"【子 agent · {role.name}】"
     return f"{head}（{job.id}，接着追问传 continue_id）\n" + (job.result or "（无结论）")
-
-
-#: 连着工作台时，每个子 agent 角色额外拿到的只读工具
-_SUBAGENT_OPS = frozenset({"klieop_ops_list_tools", "klieop_ops_call_tool", "klieop_ops_read_result",
-                           "mcp_list_tools", "mcp_call_tool"})
 
 
 _DISPATCH["dispatch_subagent"] = t_dispatch_subagent

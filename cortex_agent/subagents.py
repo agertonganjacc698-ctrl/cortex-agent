@@ -46,9 +46,9 @@ class Role:
     name: str
     description: str
     system: str
-    #: 额外允许的工具名。**只能从 READONLY_TOOLS 里挑** —— 越界的会在 tools_for 里被丢掉。
-    #: 空 = 用只读工具全集。
-    tools: tuple[str, ...] = ()
+    #: 允许工具名；None=未声明（只读默认），()=显式空集（不回退）。
+    #: 五个运营模板另有本地只读上限，同名覆盖只能缩小。
+    tools: tuple[str, ...] | None = None
     max_steps: int = DEFAULT_MAX_STEPS
     source: str = "builtin"
     #: 指定模型（服务商:模型名）。空 = 跟主线一致。
@@ -64,6 +64,7 @@ BUILTIN_ROLES: dict[str, Role] = {
         description="通用只读调研（默认）",
         system=("你是只读调研子 agent。用只读工具把交给你的问题查清楚，"
                 "最后用简洁中文给出结论与依据(文件:行/来源)。" + _COMMON_TAIL),
+        tools=("read_file", "list_dir", "knowledge_search", "skill_search"),
     ),
     "coder": Role(
         name="coder",
@@ -88,8 +89,8 @@ BUILTIN_ROLES: dict[str, Role] = {
                 "明确区分「归因销售」和「增量销售」、「账户观测」和「平台规则」。"
                 "数据不足以支撑结论时，直接说数据不够以及还缺什么。"
                 "**你不能执行代码**，需要计算就把关键数字列出来带回主线。" + _COMMON_TAIL),
-        tools=("run_patrol", "run_account_diagnosis", "propose_actions", "read_file",
-               "list_dir", "knowledge_search", "memory_search", "memory_read"),
+        tools=("run_account_diagnosis", "read_file",
+               "list_dir", "knowledge_search"),
         max_steps=16,
     ),
     "listing_auditor": Role(
@@ -108,8 +109,7 @@ BUILTIN_ROLES: dict[str, Role] = {
         system=("你是只读广告复核子 agent。任务不是提动作，是**挑毛病**：样本量够不够支撑这个判断、"
                 "否词会不会误伤品牌词或核心词、调价步长和预算变动有没有越过阈值、这笔钱花错了多久能发现、"
                 "能不能回滚。每条都给出你的依据。" + _COMMON_TAIL),
-        tools=("run_patrol", "propose_actions", "run_account_diagnosis",
-               "knowledge_search", "memory_search", "memory_read", "read_file"),
+        tools=("run_account_diagnosis", "knowledge_search", "read_file"),
         max_steps=16,
     ),
     "knowledge_auditor": Role(
@@ -118,11 +118,60 @@ BUILTIN_ROLES: dict[str, Role] = {
         system=("你是只读知识核查子 agent。对给定结论逐条核：这是亚马逊官方事实、账户数据推断，"
                 "还是运营经验假设？来源是否真实可查？站点/类目/时间会不会改变结论？"
                 "算法未被官方披露的东西不得包装成官方规则。核不实的直接说核不实。" + _COMMON_TAIL),
-        tools=("knowledge_search", "skill_search", "skill_view", "web_fetch", "web_search", "web_images",
-               "read_file", "memory_search", "memory_read"),
+        tools=("knowledge_search", "skill_search", "read_file"),
         max_steps=16,
     ),
 }
+
+
+#: 五个内置运营模板：上限取自各自声明的本地只读能力。
+_OPERATOR_TEMPLATE_NAMES = frozenset({
+    "researcher", "data_analyst", "listing_auditor", "ads_reviewer", "knowledge_auditor",
+})
+
+
+def _select_step_operator_role(name):
+    """仅从原装内置运营模板表中选择角色，不走 get_role 或未知回落。"""
+    if not isinstance(name, str) or name not in _OPERATOR_TEMPLATE_NAMES:
+        return None
+    role = BUILTIN_ROLES.get(name)
+    if role is None or getattr(role, "name", None) != name:
+        return None
+    system = getattr(role, "system", None)
+    max_steps = getattr(role, "max_steps", None)
+    if not isinstance(system, str) or not system.strip():
+        return None
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
+        return None
+    return role
+
+
+def _validate_step_child_selection(data, allowed_keys, ref):
+    """校验子任务三键结果：字段只能来自子证据真实键，refs 只能是本职责真实 ref。"""
+    if not isinstance(data, dict) or set(data.keys()) != {"summary", "refs", "gaps"}:
+        return None
+    summary = data.get("summary")
+    refs = data.get("refs")
+    gaps = data.get("gaps")
+    if not isinstance(summary, list) or not isinstance(refs, list) or not isinstance(gaps, list):
+        return None
+    if not isinstance(ref, str) or not ref:
+        return None
+    allowed = tuple(allowed_keys)
+    allowed_set = set(allowed)
+    if not all(isinstance(key, str) and key in allowed_set for key in summary + gaps):
+        return None
+    if len(summary) != len(set(summary)) or len(gaps) != len(set(gaps)):
+        return None
+    if set(summary) & set(gaps):
+        return None
+    if len(refs) != 1 or not isinstance(refs[0], str) or refs[0] != ref:
+        return None
+    return {
+        "summary": [key for key in allowed if key in summary],
+        "refs": [ref],
+        "gaps": [key for key in allowed if key in gaps],
+    }
 
 
 # ── 用户自定义角色：~/.cortex/agents/*.md ──────────────────────────────────────
@@ -142,13 +191,17 @@ def _parse_agent_file(path: Path) -> Role | None:
     m = _FRONTMATTER_RE.match(text)
     fm: dict[str, Any] = {}
     body = text
+    yaml_bad = False
     if m:
         try:
             import yaml
             loaded = yaml.safe_load(m.group(1))
-            fm = loaded if isinstance(loaded, dict) else {}
-        except Exception:      # noqa: BLE001 —— frontmatter 坏了就当没有，正文照用
-            fm = {}
+            if isinstance(loaded, dict):
+                fm = loaded
+            elif loaded is not None:
+                yaml_bad = True
+        except Exception:  # frontmatter 坏了保留正文，工具按空集
+            yaml_bad = True
         body = m.group(2)
     name = str(fm.get("name") or path.stem).strip().lower()
     if not _NAME_RE.match(name) or not body.strip():
@@ -157,7 +210,16 @@ def _parse_agent_file(path: Path) -> Role | None:
         steps = int(fm.get("max_steps") or DEFAULT_MAX_STEPS)
     except (TypeError, ValueError):
         steps = DEFAULT_MAX_STEPS
-    tools = tuple(str(t).strip() for t in (fm.get("tools") or []) if str(t).strip())
+    tools: tuple[str, ...] | None
+    if "tools" not in fm:
+        tools = () if yaml_bad else None
+    else:
+        raw_tools = fm.get("tools")
+        if isinstance(raw_tools, (list, tuple)) and all(
+                isinstance(t, str) and t.strip() for t in raw_tools):
+            tools = tuple(t.strip() for t in raw_tools)
+        else:
+            tools = ()           # 显式空/非法配置按空集，不回退默认
     return Role(name=name, description=str(fm.get("description") or "").strip() or f"自定义角色 {name}",
                 system=body.strip(), tools=tools, max_steps=max(1, steps), source="user",
                 model=str(fm.get("model") or "").strip())
@@ -187,25 +249,45 @@ def get_role(name: str) -> Role:
     return all_roles().get((name or "").strip().lower()) or BUILTIN_ROLES[DEFAULT_ROLE]
 
 
-def tools_for(role: Role, readonly_schemas: list) -> list:
-    """这个角色能用的工具 schema。
+def tools_for(role: Role, readonly_schemas: list, *, requested=None) -> list:
+    """筛选角色实际可用的只读工具 schema（保持输入顺序）。
 
-    `readonly_schemas` 已经是只读集（`agent_tools._subagent_schemas()`），所以这里做的是
-    **在只读集内部再收窄**：角色声明的工具越界（写工具、不存在的工具）一律丢掉，
-    收窄后为空则退回只读全集 —— 一个工具都没有的子 agent 只会白跑一轮。
+    role.tools 为 None 表示未声明，走只读默认；显式空元组、非法声明或无交集
+    均不回退。五个运营模板以各自声明的本地只读能力为上限，同名覆盖只能缩小。
+    requested 仅接受 set/frozenset/list/tuple；省略不收窄，显式空集/畸形返回 []。
     """
     allowed = {t["function"]["name"] for t in readonly_schemas}
-    wanted = {t for t in role.tools if t in allowed}
-    if not wanted:
-        return list(readonly_schemas)
-    return [t for t in readonly_schemas if t["function"]["name"] in wanted]
+    role_key = (role.name or "").strip().lower()
+    if role_key in _OPERATOR_TEMPLATE_NAMES:
+        cap_role = BUILTIN_ROLES.get(role_key)
+        allowed &= set(cap_role.tools or ()) if cap_role is not None else set()
+    if role.tools is not None:
+        if not isinstance(role.tools, tuple) or any(
+                not isinstance(t, str) or not t.strip() for t in role.tools):
+            return []
+        allowed &= {t.strip() for t in role.tools}
+    if requested is not None:
+        if not isinstance(requested, (set, frozenset, list, tuple)):
+            return []
+        wanted: set[str] = set()
+        for name in requested:
+            if not isinstance(name, str) or not name.strip():
+                return []
+            wanted.add(name.strip())
+        allowed &= wanted
+    return [t for t in readonly_schemas if t["function"]["name"] in allowed]
 
 
 def render_list() -> str:
     rows = []
     for name, role in sorted(all_roles().items()):
         mark = "*" if role.source == "user" else " "
-        scope = "只读全集" if not role.tools else f"{len(role.tools)} 个工具"
+        if role.tools is None:
+            scope = "默认只读"
+        elif not role.tools:
+            scope = "0 个工具"
+        else:
+            scope = f"{len(role.tools)} 个工具"
         rows.append(f"{mark} {name:<20} {scope:<10} 步数上限 {role.max_steps:<4} {role.description}")
     tail = f"\n\n（* = 你自己在 {agents_dir()} 定义的；同名会覆盖内置）"
     return "\n".join(rows) + tail

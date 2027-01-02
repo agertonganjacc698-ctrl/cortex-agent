@@ -1,0 +1,9 @@
+{
+  "max_change_pct": 0.20,
+  "operate_ttl_minutes": 120,
+  "max_batch_size": 20,
+  "min_dos_for_scale_up": 14,
+  "max_cost_per_run": 2.0,
+  "max_daily_cost": 50.0,
+  "dry_run": true
+}

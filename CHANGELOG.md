@@ -12,6 +12,100 @@
 
 ## [Unreleased]
 
+### 文件回退
+
+- 个人会话的流式和非流式对话均可按轮恢复文件。对获准写入的本地工作区，可用该轮返回的会话标识单独回退文件。工作区对话不会进入个人历史。
+- 选择只回退对话后，后续回退会保留当时留下的文件内容。备份缺失、检查点清单损坏或文件超过备份上限时，回退会报告失败并保留检查点。
+
+### 巡检权限
+
+- 计划模式仅预览本地提案，不入队、不创建记忆库。授权后复核历史否决和稳定期。入队前取消不新增记录，重复提案不重写待审队列。
+- 计划模式下，巡检会在读取数据、创建临时文件或写报告前停止。获授权的主任务可继续使用本地 CSV、MCP 和领星入口。
+
+### 只读子任务
+
+- 只读子任务和脚本回调不再生成巡检报告或将提案入队。需要留档或入队时，请在获授权的主任务中操作。
+
+### 写后自验
+
+- 自动测试需单独授权并在沙箱内执行。没有可靠的测试结果时，流式和非流式答复都会标明未验证。仅暂存相同内容不会再次请求测试。
+
+### 本地存储
+
+- 修复 Python 3.9 导入存储模块时报错的问题。
+- SQLite 初始化或读写失败后会关闭连接。巡检记录中途报错时，未提交的记录会回滚，下一次写入无需等待旧连接释放。
+
+### 评测与构建
+
+- `cortex eval` 结束或中途报错后会清理样例报告。独立打包脚本检测到缺少 PyInstaller 时不再创建输出目录。
+
+### MCP 写入安全
+
+- 写入或回滚丢失回执时，Cortex 会保留审计引用并提示核对原单。同一动作再次提交时不会自动重发。收到成功回执但本地记账失败时会单独提示“已写未结算”。请先核查业务结果，勿换入口再试。
+
+### 修复
+
+- **审批与领星写入更安全**：执行前原子认领（`approved → executing`），并发点击/重放只写一次；认领后中断不自动重放；写成功但状态或审计落库失败返回 `unsettled` 并停在待人工核对，绝不谎报成功或标成失败诱导重试；真写前用线上实时值复检，与审批基线不一致即要求重新审批；幅度硬闸对缺失/非正/非有限（NaN/±inf/bool）基线一律拒绝。
+- **MCP 执行器**：写前先落 intent 与幂等键（跨进程锁保护，并发同一动作只写一次），写后落结果；执行前独立复核 `blocked` 与 ±20% 幅度；MCP client 必定关闭；回滚只接受已成功写入的审计记录。
+- **凭据文件读写双拒**：`policy` 对凭据文件读写一律拒绝，写文件/改文件的 diff 预览不再读取凭据原文；工作区符号链接指向凭据文件同样被拒。
+- **路径与文件安全**：任务 ID 拒绝路径穿越、控制字符、Windows 保留名与百分号编码绕过（保留历史中文 ID，同秒同标题不覆盖，HTTP 非法 ID 返回结构化 400）；权限规则 `allow` 覆盖全部路径与 ops 且含 `..` 不放行；账户记忆 ASIN 强校验。
+- **数据损坏保护**：会话文件坏 JSON/截断 UTF-8 改名保留为 `.corrupt-*`，`append_turn`/`save`/`truncate` 拒绝覆盖；调度表原子写，坏文件隔离保留且隔离失败拒绝保存；证据台账追加不再被 1000 条展示上限截断，坏行/读失败拒绝重写；记忆数据库备份改用 SQLite 在线备份（包含 WAL 数据、临时文件原子发布），备份失败中止不可逆清理。
+- **规则与解析修正**：CSV 搜索词引号字段内嵌换行不再被拆坏；领星优化器降 bid 单步封顶方向修正（含分位舍入不击穿）；反思水位线在非 JSON 时推进节流、落盘成功后才推进经历水位线；`cortex update` 仅在确证官方 GitHub 源码仓时执行 `git pull`。
+
+### 重构
+
+- **原生内嵌路线规划**。按 [ADR-0052](docs/decisions/0052-portable-contracts-before-rust.md) 提前评估 Rust，先验证必要的 Python 修复和可移植契约，再决定是否试验单个组件。本次仅更新规划与规约，未改变运行时行为。
+
+- **Stage A 规划更新**。按 [ADR-0051](docs/decisions/0051-model-adaptive-runtime.md) 增加同题对照，验证何时需要提示下一步、如何按需提供证据，以及主备模型是否收到预期参数。权限、审批和资金检查始终生效。本次仅更新规约与任务卡。
+
+- 启动 Amazon 垂直化就地重构：新增 `docs/refactor/` 重构规范、`cortex_agent/` 内 `core` / `amazon` / `adapters` / `config` / `evals` 分层骨架、`config/policy.json` 与 `config/profiles/demo.json`，以及机器门禁 `scripts/check_constitution.py`；清理根目录 18 个误入库的 `cortex_test_*` 临时目录并将临时产物加入 `.gitignore`。门禁脚本收敛到 300 行红线内，`__init__.py` 纳入单向依赖扫描（不再有导入盲区），`workspace` 列入禁止文件名关键词（现存 `cortex_agent/workspace.py` 暂列 Stage A 清理豁免）。**以下为已废止的历史方案。** 任务卡对齐 kit-3：Stage A 共 13 张卡，前 12 张迁新不动旧，Card 13 统一清场并跑全仓终验；门禁脚本新增 `--new-only` 过渡模式（当前等价于默认行为，清场后无参数模式转为全仓严查）。
+
+- 新增 `cortex_agent/core/store.py`：SQLite 单库持久化，建 `traces` / `approvals` / `loop_ledger` / `rejection_guard` 四表，提供轨迹落盘、审批与账本的 CAS 原子状态更新（返回受影响行数）、负反馈冷却期查询与拦截记录写入；配套 `cortex_agent/evals/test_store.py` 覆盖建表、CAS 防重与冷却期命中/过期。
+
+- 新增 `cortex_agent/core/llm.py`：官方 OpenAI SDK 薄封装，按 `fast` / `smart` 分层路由，主模型失败自动降级一层 `fallback_model`；按 `usage` 累计单次与当日 Token 成本，超过 `max_cost_per_run` / `max_daily_cost` 或单次耗时上限立即抛出 `CostCircuitBreakerError` 并触发可选告警回调；配套 `cortex_agent/evals/test_llm.py` 覆盖 E17 单日超限停机且不再发起模型调用。审核补强：告警回调异常被隔离记录、不掩盖熔断错误；`usage` 同时兼容 SDK 对象与 dict；降级时按实际使用的 fallback 模型计价（未知模型按已知最高价保守计费）；显式关闭 SDK 默认重试，并在降级前校验剩余时限，避免总时限被放大。
+
+- 新增 `cortex_agent/core/policy.py`：用 pydantic v2 定义 `ActionProposal`（必填字段、四种写动作枚举、有限数值）与 `PolicyConfig` 强契约；`check_proposal` 按「负反馈冷却 → 保护词 → 幅度」顺序执行资金硬闸，`max_change_pct`（小数 0.20）与 `change_pct`（百分数）正确换算，越界统一返回带 `fix_hint` 的结构化信封；配套 `cortex_agent/evals/test_policy.py` 覆盖 E06 单次降价 -30% 拦死与 E07 否定受保护核心词硬拦并提示 observe / 小幅 adjust_bid。审核补强：`ActionProposal` / `PolicyConfig` 冻结为不可变实例，杜绝构造后改字段（如改成 NaN）绕过硬闸；保护词归一化扩展到连字符、下划线、逗号等分隔符与 `neckfan` 这类复合拼写；`protected_terms` 为 None 时按空序列处理，非法类型统一返回结构化 ACI 信封，不再抛 Traceback。
+
+- 新增 `cortex_agent/core/approval.py`：资金安全审批状态机 `PENDING → APPROVED → EXECUTED | FAILED | PENDING_VERIFY | ROLLED_BACK`，审批与执行全程走 `store` 的 CAS 原子更新防重复点击；执行前依次过硬闸（`policy.check_proposal`，越界直接 FAILED）→ 写开关（默认关闭，开启后 120 分钟 TTL 自动失效，关闭时保持 APPROVED 可重试）→ `sha256(sid|campaign_id|target|action_type|date)` 幂等键；写前快照，写接口 500/业务异常立刻熔断关开关并支持 `rollback`，超时严禁重试、直接标 `PENDING_VERIFY` 待回查线上值；配套 `cortex_agent/evals/test_approval.py` 覆盖 E14 连续审批只执行一次、E15 500 熔断与快照回滚、E16 超时不重试。审核补强：回滚必须有注入的 `rollback_fn`，缺失时绝不假装成功、状态原样保留；写前快照改由适配器注入的线上读取函数实时读取（未注入或读取失败即 fail-closed，不写、不落账本），写成功后用执行结果补全 `target_ids` / `audit_id` 并持久化；审批单落 `expires_at`（24h），approve/execute 前校验，过期强制 CAS 到 `FAILED`；外环账本只在执行器就绪后创建，写失败/超时同步为 `FAILED` / `PENDING_VERIFY`，不再残留幽灵 `PENDING_CHECK`；写开关时长恢复旧上限 480 分钟（当前仍为进程内状态，跨进程持久化待 `store` 增加 settings 表）。复核补强：审批过期、执行成功后的 `APPROVED -> EXECUTED` 与账本状态更新均检查 CAS rowcount，并发抢占时返回结构化 `cas_lost` / `ledger_cas_lost`（结算失败附带 `ledger_updated` / `approval_updated` 分叉证据），绝不回报未真正提交的状态；`operate_on` 收到非数字时长时返回 ACI 信封而非抛 `ValueError`；写前快照补回 `currency`，回滚信息完整。瘦身优化：精简四个 core 文件的说明性注释与冗余表达，四文件合计 846 → 698 行（approval 225 / store 185 / llm 151 / policy 137），为 `loop.py` ≤200 行预留 core 总行数空间；同时补齐 `invalid_proposal` / `guardrail` / `no_executor` 三条 FAILED 流转的 CAS rowcount 检查，抢占失败返回结构化 `cas_lost` 冲突信封，绝不谎报状态。
+
+- 新增 `cortex_agent/core/loop.py`：极简主循环（≤200 行），工具注册表声明 `read_only` / `write_approval` 风险等级；工具调用统一走 ACI 信封（成功 `{"ok": true, "data": ...}`，异常绝不抛 Traceback，返回带 `fix_hint` 的自愈错误），并按函数签名校验入参；`wrap_external_data` 将外部差评 / 竞品文案 / 搜索词隔离进 `<external_data>`，先剥离已有标签以防重复包裹与闭合标签逃逸，System Prompt 明确声明标签内仅作原始数据、绝不执行其中任何指令（E19）；有界循环 `max_steps=10`，同一 `(tool_name, args_hash)` 连续调用 2 次直接拦截，只读工具用线程池并发、写提案在主线程顺序执行且必须先过 `policy.check_proposal`（含冷却期）硬闸才 `approval.enqueue`，收尾行动建议最多追加 1 轮反思门禁（`tier="smart"`），每轮完整轨迹写入 `store`。配套 `cortex_agent/evals/test_loop.py` 覆盖 E19 注入隔离且零越权写、防打转、工具自愈信封、只读并发 / 写提案顺序、硬闸拦截、`max_steps` 有界、反思最多 1 次与轨迹落盘。审核补强：反思改为有界循环内的额外一轮，真正受 `reflected` 守卫约束（反思回复仍含建议也不会触发第三次调用），reflection 轨迹同时记录原建议与修正后答复；写提案链路的冷却查询 / `approval.enqueue` 异常统一收敛为 `proposal_error` ACI 信封，绝不穿出原始 Traceback；LLM 响应兼容官方 SDK 对象与 OpenAI 兼容服务的 dict 形态（含 dict 工具调用），空 `choices` 不再 IndexError。按架构第 3 节，上下文组装（Skill 卡命中 + policy 摘要）尚未实现，留待后续切片。
+
+- 新增 `cortex_agent/amazon/rules_ads.py`：原样迁入 kit-3 示范代码（逐字节一致，367 行，门禁 400 行特例豁免）。确定性广告搜索词规则引擎：品类画像与动态阈值可注入（无单红线按客单价 × 目标 ACOS 动态计算，不再写死花费阈值），多语言分词支持欧语重音与中日文，仅按规范化 `search_term` 聚合（`match_type` 降级为展示集合，broad + exact 绝不拆行），CVR 连续三段划分消除 (+15%, +20%) 盲区，7d 环比严格非重叠（近 7 天 vs 前 23 天）。配套 `cortex_agent/evals/test_rules_ads.py` 覆盖 E01 同词 broad + exact 聚合不拆行、E02 盲区 CVR 精准命中 `near_avg`、E03 高客单 $200 动态红线 $75 下 0 单花 $20 判 `observe`、E04 德语重音词 `Kaffeemaschine für Büro` 归一化合并、E05 品牌词 0 单超红线只 `reduce_bid` 绝不判 `negative_candidate`，并补充分词、阈值缩放、30 天窗口与空报表边界。独立审核修复：`pyproject.toml` 为逐字节原样迁入的 `rules_ads.py` 增加 `F541` per-file-ignore（示范代码不按本仓风格改写）；测试改为直接读取 `result["baseline_cvr"]` 计算 E02 的 CVR 比值，去掉与上一行重复的冗余断言，并新增经 `analyze_search_terms` 的 7d / 前 23d 非重叠窗口集成断言。
+
+- 新增 `cortex_agent/amazon/calc_profit.py`：纯标准库 `Decimal` 的单件利润确定性核算（4 位小数、`ROUND_HALF_UP`，零外部依赖）。输入售价、采购成本、头程、FBA、佣金比例，可选退货率（默认 0，收入与佣金按 `1 - return_rate` 折算、成本按每发出件全额计入）与目标 ACOS（默认 0.30）；输出 `referral_fee`、`product_cost`、`unit_profit`、`profit_margin`、`breakeven_acos`（毛利 / 售价）、`ad_cost_per_unit`、`target_profit_after_ads` 与 `is_profitable`。售价 ≤0、负数成本、比例越界、NaN/Infinity、非数字与布尔入参统一返回 `{"ok": false, "error", "fix_hint"}` 结构化信封，绝不抛除零或 Traceback。配套 `cortex_agent/evals/test_calc_profit.py` 覆盖 E13：基于 `config/profiles/demo.json` 精确断言单件净利 12.1715、毛利率/盈亏平衡 ACOS 0.4059、扣 30% 目标 ACOS 广告后净利 3.1745，并验证函数作为确定性工具可直接调用、同输入同输出且结果 JSON 可序列化；另覆盖价格 0/负数不除零、退货率默认与非零、目标 ACOS 边界（0 / 1）、零成本与全额佣金边界及亏损单品负毛利场景。独立审核修复：入参绝对值上限 1e12，超大数量级（如 1e30 / 10**400）返回结构化错误而非 `decimal.InvalidOperation`，比率溢出同样收敛为结构化错误；`is_profitable` 改用取整后的 `unit_profit` 判定，与展示口径一致；补 `ROUND_HALF_UP` tie 回归用例。
+
+- 新增 `cortex_agent/amazon/inventory_guard.py`：纯标准库的库存天数（DOS）与放量硬闸。`calc_days_of_supply` 按库存 / 日均销量计算，日销为 0 返回 `inf` 不除零，负库存 / 负日销 / NaN / 非数字等非法输入保守返回 `0.0`、绝不抛异常；`check_inventory_action` 在 `dos < min_dos`（默认 14）时硬拦 `scale_up` 与加预算（`adjust_budget` 且 `change_pct > 0`，缺省方向未知按加预算保守处理），降预算 / 否词 / 暂停等收缩动作放行，拦截统一返回 `{"allowed": false, "reason", "fix_hint"}`，非法动作或 DOS 同样 fail-closed。配套 `cortex_agent/evals/test_inventory_guard.py` 覆盖 E08：库存剩 10 天时高转化词的放量 / 加预算被硬拦且带修复提示，降预算与否词放行；另覆盖 14 天边界、自定义 `min_dos`、`change_pct` 方向契约、零日销 `inf` 与非法输入确定性。独立审核修复：`float()` 对超大 int（如 `10**400`）溢出不再崩溃，统一按非法 / 方向未知保守处理；动作词表与 `core/policy.py` 的 `ActionType` 对齐，canonical `add_negative_exact` 作为收缩动作放行（旧别名 `add_negative` / `negative_keyword` 兼容），`adjust_bid` 与 `adjust_budget` 同样按 `change_pct` 方向判定（降幅放行、正向或方向未知低库存拦截）；`change_pct` 为 inf / -inf / NaN / 非数字 / bool 时一律视为方向未知保守拦截；补齐超大 int、canonical 动作名与非有限 `change_pct` 回归测试。
+
+- 新增 `cortex_agent/amazon/rules_listing.py`：纯标准库（`re` + `dataclasses`）的 Listing 与差评审计，返回 `risk_level` / `missing_fields` / `risks` / `coverage` / `gaps` / `tasks` / `ad_guidance` 结构化字典，并提供 `render` 可读输出。英文关键词与缺陷词统一 ASCII 词边界（`car` 不再命中 `scarf`，但可命中 `car手机支架`；`café` / `Büro` 等重音词不被拆坏），缺陷词前 3 个词内出现否定词（not / no / never / isn't / wasn't / without / don't / doesn't / didn't / hasn't / can't / won't）不计为负面风险（`not broken, works great` 绝不误报 high），`yet` 仅在非否定域内作为转折分隔（`It wasn't yet broken` 不误报）；英文子句边界包含逗号，`No instructions, broken handle` 正确报出。中文按标点/空白切句，只看缺陷词前 6 字内的否定词且双重否定照报（`本来没有期待结果用了三天就坏了` 报出，`不是没有质量差` 不被抑制）；`search_terms` 为空或缺少 `title` / `bullets` 时强制 `risk_level="high"` 并返回缺失字段清单，绝不输出“覆盖尚可”，传入 set 时排序输出保证确定性。同时修掉旧 `listing_audit.py` 的 offer 死代码分支（无效价格现在真正进入风险与广告建议）。配套 `cortex_agent/evals/test_rules_listing.py` 覆盖 E11 词边界与否定（含恰好 3 词窗口边界、缩写与曲撇号）、E12 空输入高风险、`car` 不命中 `scarf`、否定窗口内外、`yet` 不误报、逗号子句、中文距离窗口与双重否定、重音词与 set 确定性、正常/部分覆盖与非法输入不崩溃。
+
+- 新增 `cortex_agent/amazon/shadow.py`：纯标准库的外环 7 天验收算账。`evaluate_action` 严格按 `06_DUAL_LOOPING_SYSTEM.md` 第三节判定 `negative_exact` / `reduce_bid` / `scale_up`（WIN / LOSS / NEUTRAL，附带 `net_saved_amount`、`missed_orders`、`reason`、`currency`），非法输入（未知动作、NaN/inf、超大 int、负值、非数字）统一返回结构化 NEUTRAL（`valid=False` + `error` + `fix_hint`），绝不抛 Traceback。去重键补齐为 `(sid, campaign_id, normalized_target, action_type)`，`normalize_target` 统一 strip + lower + 压缩空白，重复保留首次出现，不同 Campaign 绝不合并、同 Campaign 跨周期绝不累加。`summarize_shadow_report` 按币种分组输出已验收总数、胜率（分母 0 安全返回 0.0）、净省花费、误否出单数与误否率（LOSS 的 negative_exact / 全部 negative_exact 验收数，防幸存者偏差），不再硬编码 `¥`。配套 `cortex_agent/evals/test_shadow.py` 覆盖 E09 被否词 7 天后出 3 单判 LOSS 且误否损失与误杀率可见、E10 同词双 Campaign 按 campaign_id 隔离且跨周期只算一次，以及三类动作三分支与 1.2 / -20% / -40% / -60% / 1.15 / 1.5 / 50% 边界、多币种不混算、非法输入不崩溃。独立审核修复：误否率分母锁定为全部有效 `negative_exact` 验收（E09 增补 NEUTRAL 样本并断言 1/3；出单但缺 `after_acos` 改判 invalid，不再稀释误杀率）；`missed_orders` 由向零截断改为逐条向上取整累计，0.9 / 3.7 单绝不记 0；`after_spend == 0` 且出单标 invalid，不再声称“无流量”；去重接受 `None` 为空，非字符串 target 转字符串，不同目标不再被合并；补 `reduce_bid` 曝光骤降优先于 ACOS 下降的优先级用例。
+
+- 新增 `cortex_agent/adapters/csv_loader.py`：亚马逊搜索词 CSV 适配层（纯标准库 `csv` / `datetime` / `pathlib` + `charset-normalizer`，不依赖 `core/` 或 `amazon/`）。优先 `utf-8-sig`，失败再用 `charset-normalizer` 检测编码；表头去 BOM/换行/空白后按中英文别名映射（日期、客户搜索词、广告活动、点击量、花费、7 天订单/销售额、CTR/CPC/CVR/ACOS/ROAS 等），核心字段 `date/search_term/clicks/spend` 缺失时返回带字段清单的 `{"ok": false, "error", "fix_hint"}`；数值清洗千分位、货币符号、百分号与 `--`/空串（非法数字保守按 0 并记 warning）；日期支持 `YYYY-MM-DD`、`YYYY/MM/DD`、`MM/DD/YYYY` 等。加载即做新鲜度体检：最新数据距今 >7 天才标记 `stale` 并置 `allow_realtime_bid_adjust=false`（恰好 7 天不算），连续 ≥2 天全 0 断流标红（输出天数与日期清单），并始终附带 48h 归因延迟提醒。配套 `cortex_agent/evals/test_csv_loader.py` 覆盖 E18 过期报表拦截实时调价、7/8 天边界、中英文表头与 BOM、数值/日期清洗、GB18030 编码回退、断流预警与 48h 提醒。独立审核修复：未来日期报表（`days_old` 为负）不再静默当新鲜数据，新增 `future_date` warning 提示核对时区/日期列；百分比字段（ctr/cvr/acos）的单位契约在模块说明与测试中锁死为百分点（15% → 15.0，roas 为倍数），消费方需自行换算；断流连续计数改为先分组再过滤，恰好 2 个连续全 0 日仍告警，中间缺一天则打断计数。
+
+- 新增包内入口 `cortex_agent/main.py`（`python -m cortex_agent.main`，ADR-0045 就地落位，不建根目录双胞胎）：极简 CLI `--csv --profile [--output --db --offline --today --dry-run|--live]`，串联 CSV 体检 → `rules_ads` → `AgentLoop` AI 复核（`LLMClient` / `Store` / `ApprovalManager`，外部搜索词与决策经 `wrap_external_data` 隔离）→ `policy.check_proposal` 红线校验 → 提案 JSONL 落盘。默认 `dry_run=True`；无 API key 或离线时自动降级为确定性复核（绝不抛原始 Traceback），`llm` 可注入便于测试；可行动标签才映射为 `ActionProposal`（`add_negative_exact` 幅度 0、`adjust_bid` -10%、`scale_up` +10%），过期报表一律标记 `blocked/stale_data` 不放行。新增 `cortex_agent/config/skills/negative_keyword_guard.md`（22 行，YAML 触发头 + Workflow + Hard Stops + Output 四段）。`pyproject.toml` 依赖补 `charset-normalizer>=3.3`。独立审核修复：输出路径不可写（如 `--output /dev/null/x.jsonl`）与 `main()` 未捕获异常统一收敛为 `{"ok": false, "error", "fix_hint"}` 结构化信封，CLI 打印到 stderr 并以非零码退出，绝不穿出 Traceback；品类画像校验拒绝布尔 `product_price`（不再被 `float(True)` 当 1.0）与字符串型 `brand_tokens`/`core_tokens`（不再被 `set("mybrand")` 静默拆字符），非法统一返回结构化错误；`BASE_BID` 注明为 CSV 未映射 cpc 时的离线占位竞价，`--live` 仍只切换 dry_run 标记、无外部写接口。
+
+### 修复
+
+- 宿主通过 Python 接口提供当前步骤的授权和资料后，德国站断货问题可按需核对库存、替代品和利润影响。每项结果附来源与引用，换店、换角色或撤权后不再沿用旧计划。
+- 手选技能优先。宿主已提供同一来源、ID 和版本的技能正文时，只带入一份。技能换版后使用新正文，用户和挂载技能的原文件保持不变。
+- 工作台问候和公开概念问答不再自动读取个人画像或店铺资料。询问德国站商品是否会断货时，仅采用宿主提供且与授权店铺匹配的库存资料。缺少到货日期时会提示日期未知。
+- 连续对话时，历史消息不再重复带入旧证据、技能和页面信息。回退时保留用户原话。遇到无法区分原话和补充材料的旧会话，会另开会话并保留原记录。
+- 工作台按授权账号和店铺隔离记忆。关闭记忆后，手动工具也不能读写。旧共享记忆接口需要配置并提供有效令牌。
+- 工作台流式和非流式对话都按授权限制工具。相同目录名、ASIN 或自报身份不能解锁私有数据，关闭工具后直接点名也无法调用。
+- 未标明个人用途的压缩摘要不再自动写入个人记忆。定时和批处理反思会被拒绝，手动整理仍可用。
+- 工作台定时任务保留报告和业务知识检索，跳过个人记忆读取、情景记录和反思。个人对话的记忆召回保持不变。
+- 服务启动改用 `/health?ready=1` 检查监听器是否就绪，未检测的能力显示为 `unknown`。原 `/health` 仍返回完整状态。
+- 服务重复启动时复用正在运行的后台任务。取消后等旧任务退出再允许重启，避免重复巡检。
+- 服务清单和 OpenAPI 补列会话、权限及搜索配置的七个现有接口。对会话的 `/live` 路径误发 `DELETE` 时返回 404，避免误删名为 `live` 的会话。
+- HTTP 服务管理默认识别当前监听端口。重复启动本服务会返回当前就绪状态。独立运行的 `cortex serve` 会先回复停止请求已受理，再结束当前监听。嵌入式服务由宿主控制，HTTP 请求不能关闭其他端口。
+
+- 启用 API 令牌后，命令行可通过本机健康检查确认服务已就绪。令牌错误、端口不符或未就绪时，服务管理命令会报告失败。健康检查不使用代理、不跟随重定向，HTTP 管理请求也不会把父服务的令牌传给其他端口。
+- `self service-start` 和 `self service-stop` 默认等待 10 秒，可用 `--timeout` 调整。指定非回环网卡地址时，使用 `--allow-remote --no-wait` 并显式配置令牌，启动后单独确认服务状态。
+
+### 新增
+
+- 导入会话时可以传 `if_absent: true`，只创建新记录。若同名记录已存在，接口返回 `ok: false` 和 `error: "session_exists"`，原对话保持不变。省略此参数时仍可覆盖更新。调用方可以通过 `/v1/manifest` 中的 `capabilities.chat_import_if_absent` 确认服务是否支持这项保护。
+
 ## [v1.16.13] - 2026-12-16
 
 ### 新增

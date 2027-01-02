@@ -182,6 +182,7 @@ def test_a_real_turn_persists_its_execution_steps(cortex_home):
         {"message": "看一下目录", "max_steps": 3, "inject_retrieval": False},
         lambda ev, data: events.append((ev, data)),
         provider=_ToolThenDone(),
+        trusted_tools=frozenset({"list_dir"}),
     )
     sid = out["session_id"]
 
@@ -194,3 +195,12 @@ def test_a_real_turn_persists_its_execution_steps(cortex_home):
     detail = service.chat_session_detail(sid)["session"]
     assert [s["name"] for s in detail["steps"]] == ["list_dir"]
     assert [m["content"] for m in detail["messages"] if m["role"] == "user"] == ["看一下目录"]
+
+    denied_out = service.chat_stream(
+        {"message": "看一下目录", "max_steps": 3, "inject_retrieval": False},
+        lambda ev, data: None,
+        provider=_ToolThenDone(),
+    )
+    denied = sessions.load(denied_out["session_id"])
+    assert [s["name"] for s in denied["steps"]] == ["list_dir"]
+    assert denied["steps"][0]["status"] == "error"

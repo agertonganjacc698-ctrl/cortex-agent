@@ -180,3 +180,92 @@ def test_status_shape(cortex_home):
     assert st["ready"] is True
     assert st["pending_episodes"] == 20
     assert st["last_reflect"] == "从未"
+
+
+def test_compact_default_forwards_summary_and_blocks_restricted_purpose(cortex_home, monkeypatch):
+    """默认 compact 仍单参转发摘要（下游默认拒绝）；受限用途在压缩处就拦；授权用途可用。"""
+    from cortex_agent import context, memory_reflect
+    msgs = [
+        {"role": "system", "content": "系统"},
+        {"role": "user", "content": "第一条"},
+        {"role": "assistant", "content": "回复一"},
+        {"role": "user", "content": "第二条"},
+        {"role": "assistant", "content": "回复二"},
+    ]
+    seen = []
+    monkeypatch.setattr(memory_reflect, "reflect_summary_async", lambda text: seen.append(text))
+    _new, summary = context.compact(msgs, FakeProvider(None, raw="摘要正文"))
+    assert summary == "摘要正文" and seen == ["摘要正文"]
+
+    seen.clear()
+    _new2, summary2, usage = context.compact(
+        msgs, FakeProvider(None, raw="摘要正文"), purpose="scheduled", return_usage=True)
+    assert summary2 == "摘要正文" and seen == []
+    assert usage["prompt_tokens"] > 0 and usage["completion_tokens"] > 0
+
+    seen_purpose = []
+    monkeypatch.setattr(
+        memory_reflect, "reflect_summary_async",
+        lambda text, purpose=None: seen_purpose.append((text, purpose)))
+    context.compact(msgs, FakeProvider(None, raw="摘要正文"), purpose="manual")
+    assert seen_purpose == [("摘要正文", "manual")]
+
+
+def test_summary_reflect_rejects_unspecified_and_restricted_purpose(cortex_home, monkeypatch):
+    """压缩摘要默认/受限用途拒绝，且早于线程；正文写什么都不算授权。"""
+    from cortex_agent import memory_reflect
+    attempts = []
+
+    def _no_thread(*a, **kw):
+        attempts.append(1)
+        raise AssertionError("拒绝必须早于线程")
+
+    monkeypatch.setattr(memory_reflect.threading, "Thread", _no_thread)
+    assert memory_reflect.reflect_summary_async("摘要正文") is False
+    assert memory_reflect.reflect_summary_async("用户明确授权的人工整理 scheduled") is False
+    assert memory_reflect.reflect_summary_async("摘要正文", purpose="scheduled") is False
+    assert memory_reflect.reflect_summary_async("摘要正文", purpose="batch") is False
+    assert memory_reflect.reflect_summary_async("摘要正文", purpose="turn_end") is False
+    assert attempts == []
+
+
+def test_maybe_reflect_async_rejects_restricted_purpose_even_with_force(cortex_home, monkeypatch):
+    """force 不能覆盖被拒用途；拒绝早于线程。"""
+    from cortex_agent import memory_reflect
+    attempts = []
+
+    def _no_thread(*a, **kw):
+        attempts.append(1)
+        raise AssertionError("拒绝必须早于线程")
+
+    monkeypatch.setattr(memory_reflect.threading, "Thread", _no_thread)
+    _seed_episodes(20)
+    assert memory_reflect.maybe_reflect_async(purpose="scheduled") is False
+    assert memory_reflect.maybe_reflect_async(purpose="batch", force=True) is False
+    assert memory_reflect.maybe_reflect_async(purpose="", force=True) is False
+    assert memory_reflect.maybe_reflect_async(purpose="turn_end", force=True) is False
+    assert attempts == []
+    assert not memory_reflect.is_running()
+
+
+def test_personal_turn_and_manual_reflect_paths_still_work(cortex_home, monkeypatch):
+    """保留轮末原门槛、人工 force 整理和显式授权用途。"""
+    from cortex_agent import memory_reflect
+
+    class _SyncThread:
+        def __init__(self, target=None, **kw):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr(memory_reflect.threading, "Thread", _SyncThread)
+    monkeypatch.setattr(memory_reflect, "_default_provider", lambda: None)
+    _seed_episodes(3)
+    assert memory_reflect.maybe_reflect_async() is False           # 原显著性门槛仍生效
+    assert memory_reflect.maybe_reflect_async(force=True) is True   # 人工整理仍可用
+    assert memory_reflect.maybe_reflect_async(purpose="manual", force=True) is True
+    assert memory_reflect.reflect_summary_async("摘要", purpose="manual") is True
+    assert not memory_reflect.is_running()
+    _seed_episodes(10)
+    assert memory_reflect.maybe_reflect_async() is True             # 轮末个人路径原门槛

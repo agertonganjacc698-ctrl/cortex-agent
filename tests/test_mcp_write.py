@@ -3,6 +3,15 @@ from __future__ import annotations
 
 import io
 import json
+import multiprocessing
+import os
+import sys
+
+import pytest
+
+from cortex_agent import audit, config, executor, locking, memory_lock
+from cortex_agent.actions import Action
+from cortex_agent.mcp_client import MCPError
 
 
 def test_mcp_write_template_validates():
@@ -129,7 +138,7 @@ def test_mcp_stdio_client(tmp_path):
         "    print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':result}), flush=True)\n",
         encoding="utf-8",
     )
-    client = MCPClient({"transport": "stdio", "command": "python", "args": [str(server)]})
+    client = MCPClient({"transport": "stdio", "command": sys.executable, "args": [str(server)]})
     try:
         assert client.initialize()["serverInfo"]["name"] == "fake"
         assert client.list_tools()[0]["name"] == "echo"
@@ -142,7 +151,7 @@ def test_mcp_doctor(cortex_home, capsys):
     from cortex_agent import config, mcp_status, mcp_write
     from cortex_agent.cli import build_parser
 
-    config.mcp_set_server("stdio", {"transport": "stdio", "command": "python", **mcp_write.WRITE_ACTIONS_TEMPLATE})
+    config.mcp_set_server("stdio", {"transport": "stdio", "command": sys.executable, **mcp_write.WRITE_ACTIONS_TEMPLATE})
     config.mcp_set_server("broken", {"transport": "http"})
 
     rows = mcp_status.status()
@@ -290,3 +299,344 @@ def test_cli_mcp_self_config(cortex_home, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["transport"] == "stdio"
     assert data["args"] == ["mcp", "serve"]
+
+
+# SC28 执行层。唯一的外部执行器是下面的内存桩，账本仍使用真实临时文件。
+class _Gateway:
+    def __init__(self):
+        self.requests = self.effects = self.queries = 0
+        self.apply = True
+        self.reply = {"content": [{"type": "text", "text": "done"}]}
+
+    def initialize(self):
+        pass
+
+    def call_tool(self, name, args):
+        self.requests += 1
+        self.effects += int(self.apply)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return self.reply
+
+    def close(self):
+        pass
+
+    def query(self):
+        self.queries += 1
+        return self.effects
+
+
+@pytest.fixture
+def gateway(cortex_home, monkeypatch):
+    config.mcp_set_server("mock", {
+        "transport": "http", "url": "http://127.0.0.1:9/mcp",
+        "writeActions": {
+            "negative": {"tool": "deny", "args": {"q": "{search_term}"}},
+            "negative_rollback": {"tool": "undo", "args": {"q": "{search_term}"}},
+        },
+    })
+    fake = _Gateway()
+    monkeypatch.setattr(executor, "MCPClient", lambda spec: fake)
+    return fake
+
+
+def _submit(term="item", **kwargs):
+    return executor.execute(Action(kind="negative", search_term=term, **kwargs), "mock", dry_run=False)
+
+
+@pytest.mark.parametrize("acquired", [True, False])
+def test_executor_fallback_lock(gateway, monkeypatch, acquired):
+    # 模拟没有 fcntl 的平台。能取得 OS 锁才可以写。
+    from contextlib import nullcontext
+
+    attempts = []
+
+    def lock(path, timeout):
+        attempts.append(path)
+        return nullcontext(acquired)
+
+    monkeypatch.setattr(locking, "fcntl", None)
+    monkeypatch.setattr(memory_lock, "_flock", lock)
+    result = _submit()
+    assert result["ok"] is acquired
+    assert attempts and len(set(attempts)) == 1
+    assert gateway.requests == gateway.effects == int(acquired)
+    if not acquired:
+        assert result["reason"] == "audit_failed" and not audit.load_all()
+
+
+class TestSingleSubmission:
+
+    def test_oauth_challenge_does_not_repeat_write(self, cortex_home, monkeypatch):
+        import httpx
+        from cortex_agent import mcp_client, mcp_oauth
+
+        config.mcp_set_server("mock", {"url": "http://127.0.0.1:9/mcp",
+                                      "writeActions": {"negative": {"tool": "deny"}}})
+        sent = []
+
+        def challenge(self, body):
+            sent.append(body["method"])
+            if len(sent) == 1:
+                return httpx.Response(401)
+            return {"result": {"content": [{"type": "text", "text": "done"}]}}
+
+        monkeypatch.setattr(mcp_client.MCPClient, "initialize", lambda self: {})
+        monkeypatch.setattr(executor.MCPClient, "_stream_call", challenge)
+        monkeypatch.setattr(mcp_oauth, "token", lambda url: "mock")
+        monkeypatch.setattr(mcp_oauth, "refresh", lambda url: True)
+        result = _submit()
+        assert sent == ["tools/call"]
+        assert not result["ok"] and result["requires_recheck"]
+
+    @pytest.mark.parametrize("transport,case", [
+        (transport, case)
+        for transport in ("http", "sse")
+        for case in ("valid", "missing", "different", "float", "missing_text")
+    ] + [("http", "redirect")])
+    def test_write_response_envelope(self, cortex_home, monkeypatch, transport, case):
+        import httpx
+        from cortex_agent import mcp_client
+
+        config.mcp_set_server("mock", {"url": "http://127.0.0.1:9/mcp",
+                                      "writeActions": {"negative": {"tool": "deny"}}})
+        sent = []
+
+        def respond(self, body):
+            sent.append(body["method"])
+            block = {"type": "text", "text": "done"}
+            data = {"jsonrpc": "2.0", "id": body["id"], "result": {"content": [block]}}
+            if case == "missing":
+                del data["id"]
+            elif case == "different":
+                data["id"] += 1
+            elif case == "float":
+                data["id"] = float(data["id"])
+            elif case == "missing_text":
+                del block["text"]
+            if transport == "sse":
+                return data
+            return httpx.Response(302 if case == "redirect" else 200, json=data)
+
+        monkeypatch.setattr(mcp_client.MCPClient, "initialize", lambda self: {})
+        monkeypatch.setattr(executor.MCPClient, "_stream_call", respond)
+        first, second = _submit(), _submit()
+        if case == "valid":
+            assert first["ok"] and second["reason"] == "duplicate"
+        else:
+            self._assert_unknown(first, second)
+        assert sent == ["tools/call"]
+
+    @pytest.mark.parametrize("sse", [False, True])
+    @pytest.mark.parametrize("status", [200, 201, 302, 401])
+    def test_write_http_status_before_body(self, cortex_home, monkeypatch, sse, status):
+        from contextlib import contextmanager
+
+        import httpx
+        from cortex_agent import mcp_oauth
+
+        config.mcp_set_server("mock", {"url": "http://127.0.0.1:9/mcp",
+                                      "writeActions": {"negative": {"tool": "deny"}}})
+        sent = []
+
+        @contextmanager
+        def stream(method, url, **kwargs):
+            body = kwargs["json"]
+            sent.append(body["method"])
+            assert not kwargs.get("follow_redirects")
+            reply = {"jsonrpc": "2.0", "id": body["id"],
+                     "result": {"content": [{"type": "text", "text": "done"}]}}
+            if sse:
+                progress = {"jsonrpc": "2.0", "method": "notifications/progress"}
+                events = f"data: {json.dumps(progress)}\n\ndata: {json.dumps(reply)}\n\n"
+                yield httpx.Response(status, headers={"Content-Type": "text/event-stream"}, text=events)
+            else:
+                yield httpx.Response(status, json=reply)
+
+        monkeypatch.setattr(executor.MCPClient, "initialize", lambda self: {})
+        monkeypatch.setattr(mcp_oauth, "token", lambda url: "mock")
+        monkeypatch.setattr(mcp_oauth, "refresh", lambda url: True)
+        monkeypatch.setattr(httpx, "stream", stream)
+        first, second = _submit(), _submit()
+        if status in (200, 201):
+            assert first["ok"] and second["reason"] == "duplicate"
+        else:
+            self._assert_unknown(first, second)
+        assert sent == ["tools/call"]
+
+    @staticmethod
+    def _assert_unknown(first, second):
+        for res in (first, second):
+            assert not res["ok"] and res["write_state"] == "unknown" and res["requires_recheck"]
+        assert first["intent_id"] == second["intent_id"]
+        intent, result = audit.load_all()
+        assert not executor.rollback(intent["id"])["ok"]
+        assert not executor.rollback(result["id"])["ok"]
+
+    def test_success(self, gateway):
+        first, second = _submit(), _submit()
+        assert gateway.requests == gateway.effects == 1
+        assert first["ok"] and second["reason"] == "duplicate"
+        assert first["idempotency_key"] == second["idempotency_key"]
+        assert audit.get(first["audit_id"])["intent_id"] == first["intent_id"]
+        assert executor.rollback(first["audit_id"])["ok"]
+        assert executor.rollback(first["audit_id"])["reason"] == "duplicate"
+        assert gateway.requests == gateway.effects == 2
+
+    @pytest.mark.parametrize("applied", [False, True])
+    def test_lost_receipt(self, gateway, applied):
+        gateway.apply = applied
+        gateway.reply = MCPError("lost receipt")
+        first, second = _submit(), _submit()
+        assert (gateway.requests, gateway.effects, gateway.queries) == (1, int(applied), 0)
+        intent, result = audit.load_all()
+        assert result["intent_id"] == intent["id"] and result["write_state"] == "unknown"
+        for response in (first, second):
+            assert not response["ok"] and response["write_state"] == "unknown"
+            assert response["requires_recheck"] and "禁止重发" in response["detail"]
+            assert response["intent_id"] == intent["id"]
+            assert response["idempotency_key"] == intent["idem"]
+        assert not executor.rollback(intent["id"])["ok"]
+        assert not executor.rollback(result["id"])["ok"]
+        # 由测试模拟另行授权的回查，不能拿桩的内部状态替执行器决定成功或失败。
+        assert gateway.query() == int(applied)
+        assert not _submit()["ok"]
+        assert gateway.requests == gateway.queries == 1
+
+    @pytest.mark.parametrize("reply", [
+        None, {}, {"isError": True, "content": []}, {"content": [None]},
+        {"content": [], "structuredContent": {"ok": False}},
+        {"content": [{"type": "text", "text": 123}]}, {"content": [{"type": "image"}]},
+    ])
+    def test_untrusted_reply(self, gateway, reply):
+        gateway.reply = reply
+        self._assert_unknown(_submit(), _submit())
+        assert gateway.requests == 1
+
+    def test_no_dispatch(self, gateway, monkeypatch):
+        assert executor.execute(Action(kind="negative", search_term="item"), "mock")["dry_run"]
+        assert not _submit(blocked=True)["ok"]
+
+        def fail(entry):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(audit, "record", fail)
+        assert _submit()["reason"] == "audit_failed"
+        assert gateway.requests == gateway.effects == 0
+        assert not audit.load_all()
+
+    def test_init_failure_is_proven_before_send(self, gateway, monkeypatch):
+        def fail():
+            raise MCPError("offline")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(gateway, "initialize", fail)
+            assert _submit()["write_state"] == "not_sent"
+        assert gateway.requests == 0
+        assert _submit()["ok"]
+        assert gateway.requests == 1
+
+    def test_written_but_audit_unavailable(self, gateway, monkeypatch):
+        record = audit.record
+
+        def fail_after_write(entry):
+            if entry["phase"] == "result":
+                raise OSError("disk full")
+            return record(entry)
+
+        monkeypatch.setattr(audit, "record", fail_after_write)
+        first = _submit()
+        assert first["write_state"] == "written_unsettled" and first["requires_recheck"]
+        assert not first["ok"] and first["result"] == gateway.reply
+        assert audit.get(first["intent_id"])["phase"] == "intent"
+        assert not _submit()["ok"]
+        assert gateway.requests == gateway.effects == 1
+
+    def test_rollback_lost_receipt(self, gateway):
+        aid = _submit()["audit_id"]
+        gateway.reply = TimeoutError("late")
+        first, second = executor.rollback(aid), executor.rollback(aid)
+        assert first["write_state"] == second["write_state"] == "unknown"
+        assert first["intent_id"] == second["intent_id"]
+        assert gateway.requests == gateway.effects == 2  # 一次正向，一次补偿，无重复补偿
+
+    def test_later_init_failure_cannot_cancel_uncertainty(self, gateway):
+        key = executor._idem_key("execute", "mock", "deny", {"q": "item"})
+        earlier = audit.record({"phase": "intent", "idem": key})
+        later = audit.record({"phase": "intent", "idem": key})
+        audit.record({"phase": "result", "idem": key, "intent_id": later,
+                      "outcome": "failed", "write_state": "not_sent"})
+        assert _submit()["intent_id"] == earlier
+        assert gateway.requests == 0
+
+    def test_lost_receipt_and_audit_failure(self, gateway, monkeypatch):
+        record = audit.record
+
+        def fail_result(entry):
+            if entry["phase"] == "result":
+                raise OSError("disk full")
+            return record(entry)
+
+        monkeypatch.setattr(audit, "record", fail_result)
+        gateway.reply = TimeoutError("lost")
+        first, second = _submit(), _submit()
+        assert first["write_state"] == second["write_state"] == "unknown"
+        assert first["intent_id"] == second["intent_id"]
+        assert gateway.requests == 1
+
+    def test_legacy_success_and_rollback(self, gateway):
+        aid = audit.record({"server": "mock", "kind": "negative", "tool": "deny",
+                            "args": {"q": "item"}, "fields": {"search_term": "item"}})
+        assert _submit()["reason"] == "duplicate"
+        audit.record({"server": "mock", "kind": "rollback", "tool": "undo",
+                      "args": {"q": "item"}, "rollback_of": aid})
+        assert executor.rollback(aid)["reason"] == "duplicate"
+        assert gateway.requests == 0
+        assert _submit("other")["ok"] and gateway.requests == 1
+
+    def test_legacy_failure_and_corrupt_audit(self, gateway):
+        key = executor._idem_key("execute", "mock", "deny", {"q": "item"})
+        audit.record({"phase": "result", "idem": key, "intent_id": "old", "outcome": "failed"})
+        assert _submit()["write_state"] == "unknown"
+        with audit.AUDIT_FILE.open("a", encoding="utf-8") as stream:
+            stream.write('{"idem":')
+        assert _submit("other")["reason"] == "audit_failed"
+        assert gateway.requests == 0
+
+    @pytest.mark.parametrize("mode,count", [("parallel", 1), ("before", 0), ("after", 1)])
+    def test_process_restart(self, gateway, mode, count):
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(2) if mode == "parallel" else None
+        requests = ctx.Value("i", 0)
+        workers = [ctx.Process(target=_worker, args=(mode, barrier, requests))
+                   for _ in range(2 if barrier else 1)]
+        for proc in workers:
+            proc.start()
+        for proc in workers:
+            proc.join(timeout=15)
+            assert proc.exitcode == (0 if barrier else 42)
+        again = _submit()
+        assert not again["ok"] and gateway.requests == 0
+        assert requests.value == count
+        if not barrier:
+            assert again["write_state"] == "unknown" and again["requires_recheck"]
+
+
+def _worker(mode, barrier, requests):
+    # spawn 继承当前用例的独立 CORTEX_HOME。模拟执行器进程突然退出，不运行 finally。
+    class WorkerGateway(_Gateway):
+        def initialize(self):
+            if mode == "before":
+                os._exit(42)
+
+        def call_tool(self, name, args):
+            with requests.get_lock():
+                requests.value += 1
+            if mode == "after":
+                os._exit(42)
+            return super().call_tool(name, args)
+
+    executor.MCPClient = lambda spec: WorkerGateway()
+    if barrier:
+        barrier.wait(timeout=10)
+    _submit()

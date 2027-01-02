@@ -1,0 +1,16 @@
+{
+  "asin": "B09X7K2M1P",
+  "site": "US",
+  "currency": "USD",
+  "product_price": 29.99,
+  "cogs": 5.80,
+  "first_leg_shipping": 2.10,
+  "fba_fee": 5.42,
+  "referral_fee_pct": 0.15,
+  "target_acos": 0.30,
+  "brand_tokens": ["mybrand"],
+  "core_tokens": ["neck", "fan", "bladeless"],
+  "competitor_tokens": ["jisulife", "torras"],
+  "protected_terms": ["neck fan", "portable neck fan"],
+  "synonyms": {"usb-c": "typec"}
+}

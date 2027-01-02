@@ -62,6 +62,15 @@ git log 记得住「改了什么」，记不住「为什么不选另一条路」
 | [0042](./0042-permissions-live-on-the-ops-side.md) | 工作台的权限由 ops 服务端判，agent 只负责弹卡 | 2026-11-30 |
 | [0043](./0043-command-sandbox-and-checkpoints.md) | 命令沙箱、可写子 agent 与按轮回退 | 2026-11-30 |
 | [0044](./0044-keepalive-pings.md) | 保活行要往上传，单次调用有总时长 | 2026-11-30 |
+| [0045](./0045-in-place-refactor-package-layout.md) | Amazon 垂直化重构就地落在 cortex_agent 包内 | 2026-12-23 |
+| [0046](./0046-money-writes-claim-and-report-truthfully.md) | 资金写路径先认领/幂等再写，失败按事实上报 | 2026-12-24 |
+| [0047](./0047-task-id-path-safety-keeps-legacy-unicode.md) | 任务 ID 用路径安全校验，保留历史中文 ID | 2026-12-24 |
+| [0048](./0048-consumer-driven-stage-a.md) | Stage A 按消费证据精简 Cortex 运营运行时 | 2026-12-26 |
+| [0049](./0049-cortex-as-an-external-agent.md) | Cortex 是可替换的 Amazon 运营 Agent | 2026-12-26 |
+| [0050](./0050-native-runtime-and-capability-building.md) | Cortex 原生内嵌目标与能力构建边界 | 2026-12-26 |
+| [0051](./0051-model-adaptive-runtime.md) | 按模型实测选择必要的运行时引导 | 2026-12-27 |
+| [0052](./0052-portable-contracts-before-rust.md) | 前移 Rust 评估，先冻结可移植契约 | 2026-12-27 |
+| [0053](./0053-apply-baseline-findings.md) | 先阻断未知写入重发，按实际调用验收减负 | 2026-12-27 |
 
 相关的工作台侧决策见
 [KLIEOP 的 ADR 目录](https://github.com/agertonganjacc698-ctrl/klieop/tree/main/docs/decisions)，
