@@ -11,6 +11,7 @@ import pytest
 
 from cortex_agent import agent_loop, service, tool_deferral
 from cortex_agent.agent_tools import ToolContext
+from tests import test_service_routing as _sr
 from tests.test_service_routing import (
     G0_BRIDGE,
     G0_BRIDGES,
@@ -18,8 +19,9 @@ from tests.test_service_routing import (
     G0_PARAMETERS,
     G0_QUESTIONS,
     _EchoProvider,
-    g0_env as g0_env,  # noqa: F401, F811
 )
+
+g0_env = _sr.g0_env
 
 
 class _Prov:

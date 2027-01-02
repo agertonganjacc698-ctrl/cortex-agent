@@ -200,7 +200,7 @@ def _parse_agent_file(path: Path) -> Role | None:
                 fm = loaded
             elif loaded is not None:
                 yaml_bad = True
-        except Exception:      # noqa: BLE001 —— frontmatter 坏了保留正文，工具按空集
+        except Exception:  # frontmatter 坏了保留正文，工具按空集
             yaml_bad = True
         body = m.group(2)
     name = str(fm.get("name") or path.stem).strip().lower()

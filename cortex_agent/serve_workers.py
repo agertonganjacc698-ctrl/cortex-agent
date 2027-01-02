@@ -120,11 +120,11 @@ def _scheduler_loop(stop: threading.Event) -> None:
             _renew()
             try:
                 results = schedule.run_due()
-            except Exception as exc:                        # noqa: BLE001 —— 绝不能让节拍器死掉
+            except Exception as exc:  # 绝不能让节拍器死掉
                 _note("scheduler", running=True, last_error=f"{type(exc).__name__}: {exc}")
                 try:
                     agent_log.write("serve-worker", f"run_due 异常：{exc}")
-                except Exception:                           # noqa: BLE001
+                except Exception:
                     pass
                 continue
             if results:
@@ -149,22 +149,22 @@ def _stop_child(proc: Any) -> None:
     try:
         if proc.poll() is not None:
             return
-    except Exception:                                   # noqa: BLE001
+    except Exception:
         return
     try:
         proc.terminate()
-    except Exception:                                   # noqa: BLE001
+    except Exception:
         pass
     try:
         proc.wait(timeout=2.0)
         return
-    except Exception:                                   # noqa: BLE001
+    except Exception:
         pass
     try:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=2.0)
-    except Exception:                                   # noqa: BLE001
+    except Exception:
         pass
 
 
@@ -183,7 +183,7 @@ def _relay_loop(stop: threading.Event) -> None:
                     _stop_child(proc)
                     break
                 reason = "长连接自行退出"
-            except Exception as exc:                        # noqa: BLE001
+            except Exception as exc:
                 reason = f"{type(exc).__name__}: {exc}"
                 if proc is not None:
                     _stop_child(proc)

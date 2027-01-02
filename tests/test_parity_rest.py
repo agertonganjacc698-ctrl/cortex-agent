@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1759,7 +1760,7 @@ def test_host_verify_real_remote_approval_channel_timeout_and_disconnect(tmp_pat
             if slot is not None:
                 try:
                     slot.put("approve")
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
 
         thread = threading.Thread(target=_later)
@@ -1960,7 +1961,7 @@ def _host_macos_scratch_from_cmd(cmd) -> str:
     return ""
 
 
-@pytest.mark.skipif(os.uname().sysname != "Darwin", reason="macOS Seatbelt 专项")
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt 专项")
 def test_host_verify_real_macos_two_nodes_isolation_and_node_report(tmp_path, monkeypatch):
     import socket
     from cortex_agent import budget as budget_mod, hooks, permission_rules
@@ -2111,7 +2112,7 @@ def test_host_verify_real_macos_two_nodes_isolation_and_node_report(tmp_path, mo
         server.close()
 
 
-@pytest.mark.skipif(os.uname().sysname != "Darwin", reason="macOS Seatbelt 专项")
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt 专项")
 def test_host_verify_real_macos_node_outcomes_never_claim_verified(tmp_path, monkeypatch):
     from cortex_agent import budget as budget_mod, hooks, permission_rules
     monkeypatch.setattr(hooks, "enabled", lambda: False)
@@ -2176,7 +2177,7 @@ def test_host_verify_real_macos_node_outcomes_never_claim_verified(tmp_path, mon
             assert by_id["test_case.py::test_err"]["phases"]["setup"] == "failed"
 
 
-@pytest.mark.skipif(os.uname().sysname != "Darwin", reason="macOS Seatbelt 专项")
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt 专项")
 def test_host_verify_real_macos_timeout_and_cancel_cleanup(tmp_path, monkeypatch):
     from cortex_agent import budget as budget_mod, hooks, permission_rules
     monkeypatch.setattr(hooks, "enabled", lambda: False)
@@ -2236,7 +2237,7 @@ def test_host_verify_real_macos_timeout_and_cancel_cleanup(tmp_path, monkeypatch
         os.kill(d2["pid"], 0)
 
 
-@pytest.mark.skipif(os.uname().sysname != "Darwin", reason="macOS Seatbelt 专项")
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS Seatbelt 专项")
 def test_host_verify_real_macos_rejections_zero_spawn_and_no_shell_fallback(tmp_path, monkeypatch):
     from cortex_agent import budget as budget_mod, hooks, permission_rules
     monkeypatch.setattr(hooks, "enabled", lambda: False)

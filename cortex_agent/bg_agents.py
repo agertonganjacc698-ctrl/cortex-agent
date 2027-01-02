@@ -169,7 +169,7 @@ def auth_snapshot(ctx: Any, *, parent_scope: Any = None, scope_error: Any = None
             step_vals = (getattr(ctx, "step_sku", None), getattr(ctx, "step_marketplace", None),
                          getattr(ctx, "step_scope", None), getattr(ctx, "step_auth_version", None),
                          frozenset(roles))
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
     return _AuthSnapshot(
         scope=vals["authorized_scope"],
@@ -196,7 +196,7 @@ def snapshot_now(ctx: Any) -> _AuthSnapshot | None:
     try:
         from . import tool_deferral
         parent_scope, scope_error = tool_deferral.restricted_scope(ctx)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
     return auth_snapshot(ctx, parent_scope=parent_scope, scope_error=scope_error)
 
@@ -220,7 +220,7 @@ def parent_cancelled(ctx: Any) -> bool:
                 return True
         except KeyboardInterrupt:
             return True
-        except Exception:  # noqa: BLE001
+        except Exception:
             return True
     return False
 
@@ -586,7 +586,7 @@ def _cancel_requested(cancelled: Callable[[], bool], ctx: Any) -> bool:
                 return True
         except KeyboardInterrupt:
             return True
-        except Exception:  # noqa: BLE001
+        except Exception:
             return True
     return ctx is not None and parent_cancelled(ctx)
 

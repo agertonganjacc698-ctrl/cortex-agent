@@ -1900,7 +1900,7 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
             and not getattr(ctx, "checkpoint_isolated", False)):
         try:
             ctx.checkpoint_turn = sessions.current_turn_index(ctx.session_id) + 1
-        except Exception:  # noqa: BLE001 — 绑定失败不影响这一轮
+        except Exception:  # 绑定失败不影响这一轮
             pass
 
     tool_route = routing.classify(
@@ -1952,7 +1952,7 @@ def chat_run(payload: dict[str, Any], provider: Any | None = None, *,
                         _replace_turn_user(persisted_user, messages[turn_base:]),
                         model=model_cfg.get("model", ""), usage={}, created=created_at,
                         message_format=sessions.SEPARATED_USER_FORMAT)
-                except Exception:  # noqa: BLE001 —— 落盘失败不能盖掉真正的报错
+                except Exception:  # 落盘失败不能盖掉真正的报错
                     pass
         return {"ok": False, "error": "model_error", "detail": str(exc), "events": events,
                 "session_id": _public_session_id(ctx), **failure}
@@ -2581,7 +2581,7 @@ def _chat_stream(payload: dict[str, Any], send_to_client: Any, provider: Any | N
             confirm = memory_reflect.maybe_confirm_pending(getattr(ctx, "ask_fn", None))
             if confirm.get("asked"):
                 data["memory_confirm"] = {k: confirm.get(k) for k in ("decision", "name")}
-        except Exception:  # noqa: BLE001 —— 记忆是副作用，绝不能吃掉这一轮的回答
+        except Exception:  # 记忆是副作用，绝不能吃掉这一轮的回答
             pass
 
     ended_at = time.time()
@@ -4952,7 +4952,7 @@ def _memory_confirm_on(payload: dict[str, Any], ctx: ToolContext, *,
         return False
     try:
         pending = memory_store.list_pending()
-    except Exception:  # noqa: BLE001 —— 读取失败就不自动确认
+    except Exception:  # 读取失败就不自动确认
         return False
     for entry in pending or []:
         if _entry_scope(entry):

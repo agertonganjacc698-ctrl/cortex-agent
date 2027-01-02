@@ -1896,7 +1896,7 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
                 return True
             try:
                 parsed, _ = decoder.raw_decode(text, i)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 continue
             if isinstance(parsed, (dict, list)):
                 return True
@@ -1923,7 +1923,7 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
                     return ""
                 try:
                     parsed, end = decoder.raw_decode(text, i)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     parsed, end = None, i + 1
                 if isinstance(parsed, (dict, list)):
                     i = end
@@ -2123,7 +2123,7 @@ def t_dispatch_subagent(args: dict, ctx: ToolContext) -> str:
         return "子 agent 步数配置无效。"
     try:
         raw_cap = config.get_setting("subagent_max_steps_cap", 40)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return "子 agent 配置无效：subagent_max_steps_cap。"
     if isinstance(raw_cap, bool):
         return "子 agent 配置无效：subagent_max_steps_cap 必须是正整数。"

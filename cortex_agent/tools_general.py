@@ -1658,7 +1658,7 @@ def t_skill_view(args: dict, ctx) -> str:
     try:
         from . import skill_usage
         skill_usage.record(sk.id, query=rel or "全文", source="view")
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     if rel:
         try:
@@ -1977,7 +1977,7 @@ def _host_redact_text(value) -> str:
     text = str(value)
     try:
         return security.redact_text(text)
-    except Exception:  # noqa: BLE001 — 脱敏失败时不能把原值带出去
+    except Exception:  # 脱敏失败时不能把原值带出去
         return "[redacted]"
 
 
@@ -2156,7 +2156,7 @@ class _HostVerifyScope:
         if self.audit_sink is not None:
             try:
                 self.audit_sink(dict(rec))
-            except Exception as exc:  # noqa: BLE001 — 审计槽失败只留证，不替它掩盖
+            except Exception as exc:  # 审计槽失败只留证，不替它掩盖
                 self.audit_sink_error = _host_redact_text(f"{type(exc).__name__}: {exc}")
 
     def sandbox_executable(self) -> str:
@@ -2258,7 +2258,7 @@ def _host_early_audit(events: list, sink, event: str, **fields):
     if sink is not None:
         try:
             sink(dict(rec))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             err = _host_redact_text(f"{type(exc).__name__}: {exc}")
     return err
 
@@ -2424,7 +2424,7 @@ def _host_rule_decision(scope, ctx) -> str:
     try:
         tool_rule = permission_rules.decide("run_tests", {"command": scope.command_text}, scope.root)
         cmd_rule = permission_rules.decide("run_command", {"command": scope.command_text}, scope.root)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return "__error__"
     if tool_rule == "deny" or cmd_rule == "deny":
         return "deny"
@@ -2496,7 +2496,7 @@ def _host_channel_timeout(prompt_fn):
     for attr in ("_timeout", "timeout"):
         try:
             value = getattr(owner, attr, None)
-        except Exception:  # noqa: BLE001
+        except Exception:
             continue
         if (isinstance(value, (int, float)) and not isinstance(value, bool)
                 and math.isfinite(float(value)) and float(value) > 0):
@@ -2512,7 +2512,7 @@ def _host_channel_gone_check(prompt_fn):
         event = getattr(owner, "client_gone", None)
         if event is None:
             event = getattr(owner, "_client_gone", None)
-    except Exception:  # noqa: BLE001
+    except Exception:
         event = None
     if event is None:
         return None
@@ -2556,12 +2556,12 @@ def _host_wait_stop_problem(scope):
     try:
         if bool(scope.cancel_check()):
             return "cancelled", "cancelled"
-    except Exception:  # noqa: BLE001
+    except Exception:
         return "rejected", "cancel_check_error"
     try:
         if bool(scope.disconnect_check()):
             return "rejected", "disconnected"
-    except Exception:  # noqa: BLE001
+    except Exception:
         return "rejected", "disconnect_check_error"
     if _host_time_exceeded(scope):
         return "timeout", "deadline_expired"
@@ -2740,7 +2740,7 @@ def _host_select_backend(sandbox_mod) -> tuple[str, str]:
     try:
         if sandbox_mod.available():
             return "bwrap", ""
-    except Exception:  # noqa: BLE001
+    except Exception:
         return "", "isolation_check_error"
     if not _host_is_orig_sandbox_available(sandbox_mod):
         return "", "isolation_unavailable"
@@ -3014,7 +3014,7 @@ def _host_validate_masks(root: str, snap: dict):
     from . import sandbox
     try:
         masks = sandbox.masks(Path(root))
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None, None, "mask_scan_error"
     if masks is None:
         return None, None, "mask_scan_failed"
@@ -3051,7 +3051,7 @@ def _host_seatbelt_plan(scope, snap, interp_info):
     try:
         if not sandbox.workspace_ok(scope.root):
             return None, "workspace_unsafe", None
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None, "isolation_check_error", None
     if not _host_seatbelt_available():
         return None, "isolation_unavailable", None
@@ -3078,7 +3078,7 @@ def _host_mount_plan(scope, snap):
         if not sandbox.workspace_ok(scope.root):
             return None, "workspace_unsafe", None, None
         base = list(sandbox.base_args(network=False))
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None, "isolation_check_error", None, None
     if not base or base[0] != "bwrap":
         return None, "base_args_invalid", None, None
@@ -3200,7 +3200,7 @@ def _host_tree_snapshot(root: str):
                     return None, "root_snapshot_limit"
                 try:
                     secret = policy.is_secret_path(p)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     return None, "root_snapshot_failed"
                 if secret:
                     secrets.append(os.path.abspath(p))
@@ -3240,7 +3240,7 @@ def _host_tree_snapshot(root: str):
                         pass
     except OSError:
         return None, "root_snapshot_failed"
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None, "root_snapshot_failed"
     if errors:
         return None, "root_snapshot_failed"
@@ -3354,12 +3354,12 @@ def _host_runtime_problem(scope, ctx, args, *, stage: str, initial: bool,
     try:
         if bool(scope.cancel_check()):
             return "cancelled", "cancelled"
-    except Exception:  # noqa: BLE001
+    except Exception:
         return "rejected", "cancel_check_error"
     try:
         if bool(scope.disconnect_check()):
             return "rejected", "disconnected"
-    except Exception:  # noqa: BLE001
+    except Exception:
         return "rejected", "disconnect_check_error"
     if _host_time_exceeded(scope):
         return "timeout", "deadline_expired"
@@ -3367,7 +3367,7 @@ def _host_runtime_problem(scope, ctx, args, *, stage: str, initial: bool,
         try:
             if not bool(scope.budget_check()):
                 return "rejected", "budget_exhausted"
-        except Exception:  # noqa: BLE001
+        except Exception:
             return "rejected", "budget_check_error"
     return None
 
@@ -3490,13 +3490,13 @@ def _host_resource_bootstrap(timeout: float):
     if os.name == "nt":
         return None, "resource_limit_unavailable"
     try:
-        import resource  # noqa: F401 — 确认当前宿主具备 POSIX 资源限额接口
+        __import__("resource")  # 确认当前宿主具备 POSIX 资源限额接口
     except ImportError:
         return None, "resource_limit_unavailable"
     try:
         mem_mb = int(config.get_setting("exec_memory_limit_mb", 2048))
         fsize_mb = int(config.get_setting("exec_file_limit_mb", 512))
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None, "resource_limit_config_error"
     cpu_s = max(1, int(timeout)) + 5
     limits = [f"(resource.RLIMIT_CPU,{cpu_s},{cpu_s + 5})", "(resource.RLIMIT_CORE,0,0)"]
@@ -3578,7 +3578,7 @@ def _host_release_budget_reservation(scope) -> tuple[bool, str]:
         return False, "budget_release_unavailable"
     try:
         release()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         scope.budget_charged = True
         return False, _host_redact_text(f"{type(exc).__name__}: {exc}")
     scope.budget_reservation = None
@@ -3591,7 +3591,7 @@ def _host_terminate_process_group(proc):
            "target": "wrapper_process_group"}
     try:
         code = proc.poll()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         code = None
         out["error"] = _host_redact_text(f"poll:{type(exc).__name__}: {exc}")
     group_proven = code is not None
@@ -3615,7 +3615,7 @@ def _host_terminate_process_group(proc):
                 proc.kill()
                 out["signal_sent"] = True
                 out["target"] = "direct_child_fallback"
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 out["error"] += _host_redact_text(f" kill:{type(exc).__name__}: {exc}")
     try:
         code2 = proc.wait(timeout=1.0)
@@ -3624,15 +3624,15 @@ def _host_terminate_process_group(proc):
     except subprocess.TimeoutExpired:
         try:
             proc.kill()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         try:
             code2 = proc.wait(timeout=1.0)
             out["returncode"] = code2
             out["verified"] = group_proven
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             out["error"] += _host_redact_text(f" wait:{type(exc).__name__}: {exc}")
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         if code is not None:
             out["returncode"] = code
             out["verified"] = group_proven
@@ -3672,7 +3672,7 @@ def _host_start_output_reader(proc, sink: dict):
                         truncated = True
                 else:
                     truncated = True
-        except BaseException as exc:  # noqa: BLE001 — 线程异常不会自动回传，必须落证
+        except BaseException as exc:  # 线程异常不会自动回传，必须落证
             error = _host_redact_text(f"{type(exc).__name__}: {exc}")
         sink.update({"chunks": chunks, "truncated": truncated, "error": error})
 
@@ -3758,7 +3758,7 @@ def _host_remove_scratch(scratch_base: str) -> tuple[bool, str]:
         if os.path.exists(scratch_base):
             return False, "scratch_still_exists"
         return True, ""
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return False, _host_redact_text(f"{type(exc).__name__}: {exc}")
 
 
@@ -3825,7 +3825,7 @@ def _host_read_node_report(report_path: str, returncode) -> dict:
             pass
     try:
         raw = json.loads(b"".join(chunks).decode("utf-8", "strict"))
-    except Exception:  # noqa: BLE001
+    except Exception:
         return _empty("node_report_json_invalid")
     if not isinstance(raw, dict):
         return _empty("node_report_malformed")
@@ -3962,7 +3962,7 @@ def _host_verify_spawn(scope, ctx, args):
         return _host_finish_scope(scope, status, reason, "launch")
     try:
         reservation = scope.budget_reserve()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         err = _host_redact_text(f"{type(exc).__name__}: {exc}")
         scope.emit("budget_reserve_error", error=err)
         return _host_finish_scope(scope, "error", "budget_reserve_error", "launch", error=err)
@@ -4048,7 +4048,7 @@ def _host_verify_spawn(scope, ctx, args):
             close_fds=True,
             start_new_session=True,
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         if scratch is not None:
             _host_remove_scratch(scratch["base"])
             scope.scratch_dir = ""
@@ -4095,7 +4095,7 @@ def _host_verify_spawn(scope, ctx, args):
             if scope.cleanup is None:
                 try:
                     scope.cleanup = _host_terminate_process_group(proc)
-                except BaseException as exc:  # noqa: BLE001 — 清理异常只标未验，不重试
+                except BaseException as exc:  # 清理异常只标未验，不重试
                     scope.cleanup = {"verified": False, "signal_sent": False, "returncode": None,
                                      "target": "wrapper_process_group",
                                      "error": _host_redact_text(f"{type(exc).__name__}: {exc}")}
@@ -4109,7 +4109,7 @@ def _host_verify_spawn(scope, ctx, args):
             reader = _host_start_output_reader(proc, sink)
             if reader is None:
                 raise RuntimeError("output_reader_unavailable")
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             err = _host_redact_text(f"{type(exc).__name__}: {exc}")
             scope.read_error = _host_redact_text(f"output_reader_start:{type(exc).__name__}")
             scope.emit("reader_error", error=err, stage="started")
@@ -4127,7 +4127,7 @@ def _host_verify_spawn(scope, ctx, args):
         while True:
             try:
                 code = proc.poll()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 outcome, reason, check_error = "error", "poll_error", _host_redact_text(str(exc))
                 break
             if code is not None:
@@ -4137,14 +4137,14 @@ def _host_verify_spawn(scope, ctx, args):
                 if bool(scope.cancel_check()):
                     outcome, reason = "cancelled", "cancelled"
                     break
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 outcome, reason, check_error = "error", "cancel_check_error", _host_redact_text(str(exc))
                 break
             try:
                 if bool(scope.disconnect_check()):
                     outcome, reason = "cancelled", "disconnected"
                     break
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 outcome, reason, check_error = "error", "disconnect_check_error", _host_redact_text(str(exc))
                 break
             if _host_time_exceeded(scope) or time.monotonic() >= end_mono:
@@ -4198,11 +4198,11 @@ def _host_verify_spawn(scope, ctx, args):
         if cleanup_ok:
             return _host_finish_scope(scope, "error", reason, "running", error=check_error, cleanup=scope.cleanup)
         return _host_finish_scope(scope, "unverified", reason, "running", error=check_error, cleanup=scope.cleanup)
-    except BaseException as exc:  # noqa: BLE001
+    except BaseException as exc:
         if not cleanup_done or not scratch_cleaned:
             try:
                 _ensure_cleanup()
-            except Exception as cexc:  # noqa: BLE001
+            except Exception as cexc:
                 scope.cleanup = {"verified": False, "signal_sent": False, "returncode": None,
                                  "target": "wrapper_process_group",
                                  "error": _host_redact_text(f"{type(cexc).__name__}: {cexc}")}
@@ -4211,7 +4211,7 @@ def _host_verify_spawn(scope, ctx, args):
                 reader.join(timeout=1.5)
                 if reader.is_alive():
                     scope.read_error = "output_reader_alive"
-            except Exception as jexc:  # noqa: BLE001
+            except Exception as jexc:
                 scope.read_error = _host_redact_text(f"join:{type(jexc).__name__}: {jexc}")
         if not isinstance(exc, Exception):
             raise
@@ -4264,7 +4264,7 @@ def _host_verify_execute(scope, ctx, args):
         raw_box["calls"] += 1
         try:
             choice = scope.prompt_fn("私有自验执行确认", body, safe_options, enriched_meta)
-        except BaseException as exc:  # noqa: BLE001 — 问询通道异常必须转为拒绝
+        except BaseException as exc:  # 问询通道异常必须转为拒绝
             raw_box["error"] = _host_redact_text(f"{type(exc).__name__}: {exc}")
             return "deny"
         raw_box["value"] = choice
@@ -4277,14 +4277,14 @@ def _host_verify_execute(scope, ctx, args):
     )
     try:
         decision = permission.request_intent(intent, preview, fresh)
-    except BaseException as exc:  # noqa: BLE001
+    except BaseException as exc:
         decision = permission.DENY
         raw_box["error"] = _host_redact_text(f"{type(exc).__name__}: {exc}")
     raw = raw_box["value"]
     if decision == permission.ABORT or raw == "abort":
         try:
             ctx.perm.aborted = True
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         scope.emit("rejected", stage="approval", reason="user_abort", spawned=False, returncode=None)
         rec = scope.receipt("rejected", "user_abort", "approval",
@@ -4592,7 +4592,7 @@ def host_execute_verified_tests(ctx, *, root, interpreter, argv, timeout, deadli
             res = agent_tools.dispatch_result("run_tests", scope.tool_args, ctx)
             res = _host_finalize_dispatch(scope, res)
             return res
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             status = "unverified" if scope.spawned else "error"
             reason = f"host_exception:{type(exc).__name__}"
             err = _host_redact_text(str(exc)[:1000])

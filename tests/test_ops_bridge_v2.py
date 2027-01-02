@@ -339,7 +339,7 @@ def _sc19_subagent_ctx(ops, provider, tmp_path, allowed_tools=_SC19_PARENT_TOOLS
 
 def _sc19_operator_role():
     from cortex_agent import subagents
-    return sorted(subagents._OPERATOR_TEMPLATE_NAMES)[0]  # noqa: SLF001
+    return sorted(subagents._OPERATOR_TEMPLATE_NAMES)[0]
 
 
 def _sc19_dispatch(ctx, task, *, role=None, tools=None, extra=None):

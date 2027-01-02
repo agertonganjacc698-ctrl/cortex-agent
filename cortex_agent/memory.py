@@ -65,7 +65,7 @@ def _strict_index_digest(scope: str, limit: int = 3500) -> str:
             continue
         try:
             line = str(entry.index_line() or "").strip()
-        except Exception:  # noqa: BLE001
+        except Exception:
             continue
         if not line:
             continue
@@ -758,7 +758,7 @@ def recall_core(query: str, *, limit: int = 4, episodes: int = 6, scope: str = "
     if include_episodes and not scope:
         try:
             eps = search(query, limit=episodes)
-        except Exception:  # noqa: BLE001
+        except Exception:
             eps = []
     return {"curated": curated, "episodes": eps}
 
